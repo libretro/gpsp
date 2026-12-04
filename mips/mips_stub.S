@@ -214,7 +214,7 @@ symbol:
 
 # PIC ABI mandates to jump to target via $t9
 
-#ifdef PIC
+#if defined(PIC) || defined(__PIC__)
 .macro cfncall target, targetid
   lw $t9, (FNPTRS_BASE + \targetid * 4)($16)
   jalr $t9
