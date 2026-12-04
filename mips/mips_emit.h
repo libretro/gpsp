@@ -2081,7 +2081,7 @@ static void emit_mem_access_loadop(
   };
 }
 
-#ifdef PIC
+#if defined(PIC) || defined(__PIC__)
   #define genccall(fn)                                         \
     mips_emit_lui(mips_reg_t9, ((u32)fn) >> 16);               \
     mips_emit_ori(mips_reg_t9, mips_reg_t9, ((u32)fn));        \
