@@ -433,6 +433,15 @@ static const ini_t gbaover[] = {
       0,                           /* translation_gate_target_3 */
    },
    {
+      // Golden Sun: L'Age Perdu French Edition, same loop but earlier in IWRAM
+      "AGFF",                      /* gamepak_code         */
+      0,                           /* flags                */
+      0x0801356E,                  /* idle_loop_target_pc  */
+      0x30009a4,                   /* translation_gate_target_1 */
+      0,                           /* translation_gate_target_2 */
+      0,                           /* translation_gate_target_3 */
+   },
+   {
       /* Badly coded game with several idle loops. This one works for level
        * one at least.
        */
