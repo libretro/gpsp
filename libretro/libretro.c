@@ -867,7 +867,6 @@ bool retro_serialize(void* data, size_t size)
    if (size != GBA_STATE_MEM_SIZE)
       return false;
 
-   memset (data,0, GBA_STATE_MEM_SIZE);
    gba_save_state(data);
 
    return true;

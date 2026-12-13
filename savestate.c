@@ -189,6 +189,7 @@ void gba_save_state(void* dst)
     bson_write_cstring(wrptr, "zpadding");
     bson_write_u32(wrptr, padsize);
     *wrptr++ = 0;
+    memset(wrptr, 0, padsize);
     wrptr += padsize;
   }
 
