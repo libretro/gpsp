@@ -1497,30 +1497,39 @@ s32 rtc_bit_count;
  * rate, which would rewind the in-game clock every few minutes.
  * frame_counter wraps after ~2.27 years of continuous emulation. */
 static s64 rtc_base_time = 0;
+/* Frames run before the last reset; the clock keeps running across one. */
+static s64 rtc_frame_bias = 0;
 static rtc_time_source_type rtc_time_source = RTC_TIME_SOURCE_DETERMINISTIC;
 static const struct retro_calendar_time_interface *rtc_calendar = NULL;
 /* Seconds east of UTC from the frontend's clock, kept in savestates. */
 static s32 rtc_utc_offset = 0;
 static bool rtc_utc_offset_valid = false;
-/* The offset at content load, for states saved without one. */
+/* The frontend's clock at content load. */
 static s32 rtc_start_utc_offset = 0;
-static bool rtc_start_utc_offset_valid = false;
-/* System Clock mode: the frontend's time, read once per frame. */
-static s64 rtc_frame_time = 0;
-static s32 rtc_frame_utc_offset = 0;
-static bool rtc_frame_time_valid = false;
+static bool rtc_start_valid = false;
+/* System Clock mode: filled by the frontend once per frame. */
+static struct retro_calendar_time rtc_frame_now;
+static bool rtc_frame_now_valid = false;
+
+/* Past any real zone (UTC-12 .. UTC+14), with margin. */
+#define RTC_MAX_UTC_OFFSET (26 * 3600)
+/* 9999-12-31 23:59:59 UTC. */
+#define RTC_MAX_TIME       ((s64)253402300799LL)
 
 void rtc_set_time_source(rtc_time_source_type source)
 {
   if (source != RTC_TIME_SOURCE_SYSTEM)
     source = RTC_TIME_SOURCE_DETERMINISTIC;
 
+  if (source != rtc_time_source)
+    rtc_frame_now_valid = false;
   rtc_time_source = source;
 }
 
 void rtc_set_calendar(const struct retro_calendar_time_interface *calendar)
 {
-  rtc_calendar = calendar;
+  rtc_calendar        = calendar;
+  rtc_frame_now_valid = false;
 }
 
 /* Cycles per frame at the native rate; same divisor at the 60FPS
@@ -1530,84 +1539,124 @@ void rtc_set_calendar(const struct retro_calendar_time_interface *calendar)
 
 static s64 rtc_elapsed_seconds(void)
 {
-  return (s64)((double)frame_counter * GBA_FRAME_SECONDS);
+  return (s64)((double)(rtc_frame_bias + (s64)frame_counter) *
+               GBA_FRAME_SECONDS);
 }
 
 static void rtc_init_base_time(void)
 {
   struct retro_calendar_time start;
-  time_t t;
 
-  if (rtc_calendar && rtc_calendar->get_start_time &&
-      rtc_calendar->get_start_time(&start))
+  rtc_frame_bias      = 0;
+  rtc_frame_now_valid = false;
+  rtc_start_valid     = rtc_calendar && rtc_calendar->get_start_time &&
+                        rtc_calendar->get_start_time(&start) &&
+                        start.sec >= 0 && start.sec <= RTC_MAX_TIME &&
+                        start.utc_offset >= -RTC_MAX_UTC_OFFSET &&
+                        start.utc_offset <=  RTC_MAX_UTC_OFFSET;
+  if (rtc_start_valid)
   {
-    rtc_base_time              = start.sec;
-    rtc_start_utc_offset       = start.utc_offset;
-    rtc_start_utc_offset_valid = true;
+    rtc_base_time        = start.sec;
+    rtc_start_utc_offset = start.utc_offset;
   }
   else
   {
-    time(&t);
-    rtc_base_time              = (s64)t;
-    rtc_start_utc_offset_valid = false;
+    rtc_base_time        = (s64)time(NULL);
+    rtc_start_utc_offset = 0;
   }
 
   rtc_utc_offset       = rtc_start_utc_offset;
-  rtc_utc_offset_valid = rtc_start_utc_offset_valid;
+  rtc_utc_offset_valid = rtc_start_valid;
 }
 
-static struct tm *rtc_local_time(void)
+/* UTC seconds to a calendar date, without libc's shared buffer. */
+static void rtc_civil_time(s64 t, struct tm *out)
 {
-  time_t t;
+  s64 days = t / 86400;
+  s64 secs = t % 86400;
+  s64 z, era, doe, yoe, doy, mp, y;
+
+  if (secs < 0)
+  {
+    secs += 86400;
+    days--;
+  }
+
+  z   = days + 719468;
+  era = (z >= 0 ? z : z - 146096) / 146097;
+  doe = z - era * 146097;
+  yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  mp  = (5 * doy + 2) / 153;
+  y   = yoe + era * 400 + (mp >= 10);
+
+  memset(out, 0, sizeof(*out));
+  out->tm_year = (int)(y - 1900);
+  out->tm_mon  = (int)(mp < 10 ? mp + 2 : mp - 10);
+  out->tm_mday = (int)(doy - (153 * mp + 2) / 5 + 1);
+  out->tm_wday = (int)(((days % 7) + 11) % 7);
+  out->tm_hour = (int)(secs / 3600);
+  out->tm_min  = (int)(secs / 60 % 60);
+  out->tm_sec  = (int)(secs % 60);
+}
+
+/* Host zone, for frontends without the calendar interface. */
+static void rtc_host_local_time(s64 t, struct tm *out)
+{
+  time_t    host = (time_t)t;
+  struct tm *tm  = localtime(&host);
+
+  if (tm)
+    *out = *tm;
+  else
+    rtc_civil_time(t, out);
+}
+
+static void rtc_local_time(struct tm *out)
+{
+  s64 t;
 
   if (rtc_time_source == RTC_TIME_SOURCE_SYSTEM)
   {
     if (!rtc_calendar)
     {
-      t = time(NULL);
-      return localtime(&t);
+      rtc_host_local_time((s64)time(NULL), out);
+      return;
     }
     /* Invalid while the frontend holds its clock: stay deterministic. */
-    if (rtc_frame_time_valid)
+    if (rtc_frame_now_valid)
     {
-      t = (time_t)(rtc_frame_time + rtc_frame_utc_offset);
-      return gmtime(&t);
+      rtc_civil_time(rtc_frame_now.sec + rtc_frame_now.utc_offset, out);
+      return;
     }
   }
 
-  t = (time_t)(rtc_base_time + rtc_elapsed_seconds());
+  t = rtc_base_time + rtc_elapsed_seconds();
   if (rtc_utc_offset_valid)
-  {
-    t += rtc_utc_offset;
-    return gmtime(&t);
-  }
-
-  return localtime(&t);
+    rtc_civil_time(t + rtc_utc_offset, out);
+  else
+    rtc_host_local_time(t, out);
 }
 
 void rtc_frame_update(void)
 {
-  struct retro_calendar_time now;
-
   if (!rtc_enabled || rtc_time_source != RTC_TIME_SOURCE_SYSTEM ||
-      !rtc_calendar)
+      !rtc_calendar || !rtc_calendar->get_current_time)
     return;
 
-  rtc_frame_time_valid = rtc_calendar->get_current_time &&
-                         rtc_calendar->get_current_time(&now);
-  if (rtc_frame_time_valid)
-  {
-    rtc_frame_time       = now.sec;
-    rtc_frame_utc_offset = now.utc_offset;
-  }
+  rtc_frame_now_valid = rtc_calendar->get_current_time(&rtc_frame_now) &&
+                        rtc_frame_now.sec >= 0 &&
+                        rtc_frame_now.sec <= RTC_MAX_TIME &&
+                        rtc_frame_now.utc_offset >= -RTC_MAX_UTC_OFFSET &&
+                        rtc_frame_now.utc_offset <=  RTC_MAX_UTC_OFFSET;
 }
 
 /* Before retro_reset zeroes frame_counter: with the frontend's clock the
  * RTC keeps running across reset, like a battery-backed one. */
 void rtc_carry_elapsed_time(void)
 {
-  if (rtc_utc_offset_valid)
-    rtc_base_time += rtc_elapsed_seconds();
+  if (rtc_start_valid)
+    rtc_frame_bias += frame_counter;
 }
 
 
@@ -1689,30 +1738,30 @@ static void write_rtc(u8 old, u8 new)
           break;
         case RTC_COMMAND_OUTPUT_TIME_FULL:
           {
-            struct tm *current_time;
-            current_time = rtc_local_time();
+            struct tm current_time;
+            rtc_local_time(&current_time);
 
             rtc_state = RTC_OUTPUT_DATA;
             rtc_data_bits = 56;
-            rtc_data = ((u64)encode_bcd(current_time->tm_year)) |
-                       ((u64)encode_bcd(current_time->tm_mon+1)<< 8) |
-                       ((u64)encode_bcd(current_time->tm_mday) << 16) |
-                       ((u64)encode_bcd(current_time->tm_wday) << 24) |
-                       ((u64)encode_bcd(current_time->tm_hour) << 32) |
-                       ((u64)encode_bcd(current_time->tm_min)  << 40) |
-                       ((u64)encode_bcd(current_time->tm_sec)  << 48);
+            rtc_data = ((u64)encode_bcd(current_time.tm_year)) |
+                       ((u64)encode_bcd(current_time.tm_mon+1)<< 8) |
+                       ((u64)encode_bcd(current_time.tm_mday) << 16) |
+                       ((u64)encode_bcd(current_time.tm_wday) << 24) |
+                       ((u64)encode_bcd(current_time.tm_hour) << 32) |
+                       ((u64)encode_bcd(current_time.tm_min)  << 40) |
+                       ((u64)encode_bcd(current_time.tm_sec)  << 48);
           }
           break;
         case RTC_COMMAND_OUTPUT_TIME:
           {
-            struct tm *current_time;
-            current_time = rtc_local_time();
+            struct tm current_time;
+            rtc_local_time(&current_time);
 
             rtc_state = RTC_OUTPUT_DATA;
             rtc_data_bits = 24;
-            rtc_data = (encode_bcd(current_time->tm_hour)) |
-                       (encode_bcd(current_time->tm_min) << 8) |
-                       (encode_bcd(current_time->tm_sec) << 16);
+            rtc_data = (encode_bcd(current_time.tm_hour)) |
+                       (encode_bcd(current_time.tm_min) << 8) |
+                       (encode_bcd(current_time.tm_sec) << 16);
           }
           break;
         };
@@ -2835,10 +2884,15 @@ bool memory_read_savestate(const u8 *src)
       rtc_base_time = (s64)((u64)base_words[0] | (((u64)base_words[1]) << 32));
   }
 
+  if (rtc_base_time < 0 || rtc_base_time > RTC_MAX_TIME)
+    rtc_base_time = 0;
+
   /* Absent when the offset was unknown at save time; use the load-time one. */
   {
     u32 utc_offset;
-    if (bson_read_int32(bakdoc, "rtc-utc-offset", &utc_offset))
+    if (bson_read_int32(bakdoc, "rtc-utc-offset", &utc_offset) &&
+        (s32)utc_offset >= -RTC_MAX_UTC_OFFSET &&
+        (s32)utc_offset <=  RTC_MAX_UTC_OFFSET)
     {
       rtc_utc_offset       = (s32)utc_offset;
       rtc_utc_offset_valid = true;
@@ -2846,8 +2900,19 @@ bool memory_read_savestate(const u8 *src)
     else
     {
       rtc_utc_offset       = rtc_start_utc_offset;
-      rtc_utc_offset_valid = rtc_start_utc_offset_valid;
+      rtc_utc_offset_valid = rtc_start_valid;
     }
+  }
+
+  /* Absent when no reset has carried time yet. */
+  {
+    u32 bias_words[2] = {0, 0};
+    rtc_frame_bias = 0;
+    if (bson_read_int32_array(bakdoc, "rtc-frame-bias", bias_words, 2))
+      rtc_frame_bias = (s64)((u64)bias_words[0] |
+                             (((u64)bias_words[1]) << 32));
+    if (rtc_frame_bias < 0)
+      rtc_frame_bias = 0;
   }
 
   for (i = 0; i < DMA_CHAN_CNT; i++)
@@ -2919,6 +2984,13 @@ unsigned memory_write_savestate(u8 *dst)
   if (rtc_utc_offset_valid)
   {
     bson_write_int32(dst, "rtc-utc-offset", (u32)rtc_utc_offset);
+  }
+  if (rtc_frame_bias)
+  {
+    u32 bias_words[2];
+    bias_words[0] = (u32)(u64)rtc_frame_bias;
+    bias_words[1] = (u32)(((u64)rtc_frame_bias) >> 32);
+    bson_write_int32array(dst, "rtc-frame-bias", bias_words, 2);
   }
   bson_finish_document(dst, wbptr);
 
