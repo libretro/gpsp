@@ -503,6 +503,8 @@ static void netpacket_start(uint16_t client_id, retro_netpacket_send_t send_fn, 
 static void netpacket_stop() {
   netpacket_send_fn_ptr = NULL;
   netpacket_pollrcv_fn_ptr = NULL;
+  if (serial_mode == SERIAL_MODE_RFU)
+    rfu_net_disconnect(-1);
 }
 
 static void netpacket_receive(const void* buf, size_t len, uint16_t client_id) {
@@ -541,7 +543,10 @@ static bool netpacket_connected(uint16_t client_id) {
 }
 
 static void netpacket_disconnected(uint16_t client_id) {
-  netplay_num_clients--;
+  if (netplay_num_clients)
+    netplay_num_clients--;
+  if (serial_mode == SERIAL_MODE_RFU)
+    rfu_net_disconnect(client_id);
 }
 
 const struct retro_netpacket_callback netpacket_iface = {
