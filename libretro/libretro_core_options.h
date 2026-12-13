@@ -115,7 +115,7 @@ struct retro_core_option_definition option_defs_us[] = {
    {
       "gpsp_rtc_time_source",
       "RTC Time Source",
-      "Selects the clock used by RTC-enabled cartridges. Deterministic advances with emulated frames and is preserved in save states. System Clock follows the host clock, including time elapsed while content is not running.",
+      "Selects the clock used by RTC-enabled cartridges. Deterministic advances with emulated frames and is preserved in save states. System Clock follows the frontend's clock in the time zone from content load; during netplay and replays it advances with emulated frames.",
       {
          { "deterministic", "Deterministic" },
          { "system",        "System Clock" },

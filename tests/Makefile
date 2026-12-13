@@ -17,3 +17,24 @@ all:
 	@ cmp bytecoderef.bin bytecode.bin && echo "Test passed!"
 
 
+
+# Core RTC test against the C sources in Makefile.common.
+# make rtc SANITIZE=address,undefined for a sanitizer run.
+CORE_DIR := ..
+include ../Makefile.common
+
+RTC_CC      ?= gcc
+RTC_CFLAGS  := -O1 -g -DHAVE_STDINT_H -DHAVE_INTTYPES_H -D__LIBRETRO__ \
+               -DINLINE=inline -Wall
+RTC_MODES   := cal sys nocal oldstate crafted state
+ifneq ($(SANITIZE),)
+RTC_CFLAGS  += -fsanitize=$(SANITIZE) -fno-sanitize-recover=all
+endif
+
+rtc_test: rtc_test.c $(SOURCES_C) $(SOURCES_CC) $(SOURCES_ASM)
+	$(RTC_CC) $(RTC_CFLAGS) $(INCFLAGS) -o $@ $^ -lm
+
+rtc: rtc_test
+	@for m in $(RTC_MODES); do echo "== $$m"; ./rtc_test $$m || exit 1; done
+
+.PHONY: rtc
