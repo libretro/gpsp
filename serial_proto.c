@@ -87,6 +87,7 @@ static union {
       u8 pstate;                 // Parsing state (packet parsing FSM)
       u16 data[MAX_FPACK];
       u16 count;                 // Number of queued bytes (full packets
+      u16 rdpos;                 // Start of the oldest queued frame
       u8 recvd;                  // Whether we are sending any data
       u8 timeout;                // Number of frames since last heard from.
     } peer[4];                   // One of them not used really
@@ -464,6 +465,26 @@ static bool empty_awpeers() {
   return true;
 }
 
+// A remote peer's queue holds whole frames in data[rdpos..count): a frame is
+// unpacked once where it arrives and sent from there. Consuming one only
+// moves rdpos; the queue goes back to the start of the buffer once empty,
+// and its frames move there only if an arriving one would not fit.
+static void serialaw_peer_pop(u32 i, u32 words) {
+  serstate.aw.peer[i].rdpos += words;
+  if (serstate.aw.peer[i].rdpos >= serstate.aw.peer[i].count)
+    serstate.aw.peer[i].rdpos = serstate.aw.peer[i].count = 0;
+}
+
+static void serialaw_peer_make_room(u32 i, u32 words) {
+  if (serstate.aw.peer[i].count + words >= MAX_FPACK && serstate.aw.peer[i].rdpos) {
+    serstate.aw.peer[i].count -= serstate.aw.peer[i].rdpos;
+    memmove(&serstate.aw.peer[i].data[0],
+            &serstate.aw.peer[i].data[serstate.aw.peer[i].rdpos],
+            serstate.aw.peer[i].count * sizeof(u16));
+    serstate.aw.peer[i].rdpos = 0;
+  }
+}
+
 static u16 process_awpeer_val(u32 i) {
   // Send pending or ongoing frames.
   if (!serstate.aw.peer[i].recvd && serstate.aw.peer[i].count)
@@ -472,17 +493,16 @@ static u16 process_awpeer_val(u32 i) {
   if (serstate.aw.peer[i].recvd) {
     // Buffer contains: Packet-Size + payload (cmd, internal-size, word0, word1... wordN-1, wordN)
 
-    const u16 numw = serstate.aw.peer[i].data[0];
+    const u16 *frame = &serstate.aw.peer[i].data[serstate.aw.peer[i].rdpos];
+    const u16 numw = frame[0];
     if (serstate.aw.peer[i].recvd >= numw) {
-      u16 ret = serstate.aw.peer[i].data[serstate.aw.peer[i].recvd];
+      u16 ret = frame[serstate.aw.peer[i].recvd];
       serstate.aw.peer[i].recvd = 0;
-      serstate.aw.peer[i].count -= (numw+1);
-      memmove(&serstate.aw.peer[i].data[0], &serstate.aw.peer[i].data[numw+1],
-              serstate.aw.peer[i].count * sizeof(u16));
+      serialaw_peer_pop(i, numw + 1);
       return ret;
     }
     else
-      return serstate.aw.peer[i].data[serstate.aw.peer[i].recvd++];
+      return frame[serstate.aw.peer[i].recvd++];
   }
 
   return 0;
@@ -496,16 +516,15 @@ static u16 process_awpeer(u32 i) {
   if (serstate.aw.peer[i].recvd) {
     // Buffer contains: Packet-Size + payload (cmd, internal-size, word0, word1... wordN-1, wordN)
 
-    const u16 numw = serstate.aw.peer[i].data[0];
+    const u16 *frame = &serstate.aw.peer[i].data[serstate.aw.peer[i].rdpos];
+    const u16 numw = frame[0];
     if (serstate.aw.peer[i].recvd > numw) {
       serstate.aw.peer[i].recvd = 0;
-      serstate.aw.peer[i].count -= (numw+1);
-      memmove(&serstate.aw.peer[i].data[0], &serstate.aw.peer[i].data[numw+1],
-              serstate.aw.peer[i].count * sizeof(u16));
+      serialaw_peer_pop(i, numw + 1);
       return CMD_NONE;
     }
     else
-      return serstate.aw.peer[i].data[serstate.aw.peer[i].recvd++];
+      return frame[serstate.aw.peer[i].recvd++];
   }
   else
     return (serstate.aw.peer[0].pstate == PSTATE_COMMANDS &&
@@ -734,6 +753,7 @@ void serialaw_net_receive(const void* buf, size_t len, uint16_t client_id) {
 
     if (ste == STATE_INTERSYNC) {
       if (cnt >= 2 && len == cnt * 2 + 8) {
+        serialaw_peer_make_room(client_id, cnt + 1);
         if (serstate.aw.peer[client_id].count + cnt + 1 < MAX_FPACK) {
           serstate.aw.peer[client_id].data[serstate.aw.peer[client_id].count++] = cnt;
           unpack16(&serstate.aw.peer[client_id].data[serstate.aw.peer[client_id].count], &pkt[2], cnt);
@@ -745,6 +765,7 @@ void serialaw_net_receive(const void* buf, size_t len, uint16_t client_id) {
     }
     else if (ste == STATE_PACKETXG) {
       if (cnt >= 2 && len == cnt * 2 + 8) {
+        serialaw_peer_make_room(client_id, cnt + 2);
         if (serstate.aw.peer[client_id].count + cnt + 2 < MAX_FPACK) {
           // We insert this in the queue, adding a header for length.
           // Also the command value (should be 0x4FFF) is inserted too.
