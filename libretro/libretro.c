@@ -500,7 +500,7 @@ static void netpacket_start(uint16_t client_id, retro_netpacket_send_t send_fn, 
 }
 
 // Netplay session ends.
-static void netpacket_stop() {
+static void netpacket_stop(void) {
   netpacket_send_fn_ptr = NULL;
   netpacket_pollrcv_fn_ptr = NULL;
   if (serial_mode == SERIAL_MODE_RFU)
@@ -800,10 +800,10 @@ void retro_deinit(void)
    audio_samples_accumulator = 0.0f;
 }
 
-static retro_time_t retro_perf_dummy_get_time_usec() { return 0; }
-static retro_perf_tick_t retro_perf_dummy_get_counter() { return 0; }
-static uint64_t retro_perf_dummy_get_cpu_features() { return 0; }
-static void retro_perf_dummy_log() {}
+static retro_time_t retro_perf_dummy_get_time_usec(void) { return 0; }
+static retro_perf_tick_t retro_perf_dummy_get_counter(void) { return 0; }
+static uint64_t retro_perf_dummy_get_cpu_features(void) { return 0; }
+static void retro_perf_dummy_log(void) {}
 static void retro_perf_dummy_counter(struct retro_perf_counter *counter) {};
 
 void retro_set_environment(retro_environment_t cb)
