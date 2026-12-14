@@ -317,6 +317,12 @@ u32 arm_to_mips_reg[] =
     generate_indirect_branch_arm();                                           \
   }                                                                           \
 
+/* (see arm_test_spsr_restore_check) */
+#define arm_test_spsr_restore()                                               \
+  generate_load_pc(reg_a0, (pc + 4));                                         \
+  generate_function_call(execute_spsr_restore);                               \
+  generate_indirect_branch_dual()                                             \
+
 #define check_store_reg_pc_flags(reg_index)                                   \
   if(reg_index == REG_PC)                                                     \
   {                                                                           \

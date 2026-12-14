@@ -674,6 +674,17 @@ u32 thumb_prepare_load_reg_pc(u8 **tptr, u32 scratch_reg, u32 reg_index, u32 pc_
   }                                                                           \
 }                                                                             \
 
+/* (see arm_test_spsr_restore_check; execute_spsr_restore does not return) */
+#define arm_test_spsr_restore()                                               \
+{                                                                             \
+  generate_load_pc(reg_a0, (pc + 4));                                         \
+  if(condition == 0x0E)                                                       \
+  {                                                                           \
+    generate_cycle_update();                                                  \
+  }                                                                           \
+  generate_function_far_call(armfn_spsr_restore);                             \
+}                                                                             \
+
 #define arm_complete_store_reg_pc_flags(scratch_reg, reg_index)               \
 {                                                                             \
   if(reg_index == 15)                                                         \

@@ -1127,6 +1127,12 @@ u32 function_cc execute_spsr_restore(u32 address)
   return address;
 }
 
+/* (see arm_test_spsr_restore_check) */
+#define arm_test_spsr_restore()                                               \
+  generate_load_pc(arg0, (pc + 4));                                           \
+  generate_c_function_call(execute_spsr_restore);                             \
+  generate_indirect_branch_dual()                                             \
+
 #define generate_store_reg_pc_flags(ireg, reg_index)                          \
   generate_store_reg(ireg, reg_index);                                        \
   if(reg_index == 15)                                                         \

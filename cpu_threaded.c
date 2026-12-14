@@ -218,6 +218,16 @@ typedef struct
 #define arm_data_proc_rn_pc()                                                 \
   ((((opcode) & 0x02000010) == 0x10) ? 12 : 8)
 
+/* A TST, TEQ, CMP or CMN with Rd = PC (the ARMv3 "P" forms, such as
+   cmp pc, pc, r0) also copies the SPSR into the CPSR, as a data processing
+   instruction with S set that writes the PC does; it carries on with the
+   next instruction (no pipeline flush). */
+#define arm_test_spsr_restore_check()                                         \
+  if(((opcode >> 12) & 0x0F) == REG_PC)                                       \
+  {                                                                           \
+    arm_test_spsr_restore();                                                  \
+  }                                                                           \
+
 /* Include the right emitter headers */
 #if defined(MIPS_ARCH)
   #include "mips/mips_emit.h"
@@ -778,6 +788,7 @@ void translate_icache_sync() {
       {                                                                       \
         /* TST rd, rn, reg_op */                                              \
         arm_data_proc_test(tst, reg_flags);                                   \
+        arm_test_spsr_restore_check();                                        \
       }                                                                       \
       break;                                                                  \
                                                                               \
@@ -827,6 +838,7 @@ void translate_icache_sync() {
       {                                                                       \
         /* TEQ rd, rn, reg_op */                                              \
         arm_data_proc_test(teq, reg_flags);                                   \
+        arm_test_spsr_restore_check();                                        \
       }                                                                       \
       break;                                                                  \
                                                                               \
@@ -876,6 +888,7 @@ void translate_icache_sync() {
       {                                                                       \
         /* CMP rn, reg_op */                                                  \
         arm_data_proc_test(cmp, reg);                                         \
+        arm_test_spsr_restore_check();                                        \
       }                                                                       \
       break;                                                                  \
                                                                               \
@@ -917,6 +930,7 @@ void translate_icache_sync() {
       {                                                                       \
         /* CMN rd, rn, reg_op */                                              \
         arm_data_proc_test(cmn, reg);                                         \
+        arm_test_spsr_restore_check();                                        \
       }                                                                       \
       break;                                                                  \
                                                                               \
@@ -1167,6 +1181,7 @@ void translate_icache_sync() {
     case 0x30 ... 0x31:                                                       \
       /* TST rn, imm */                                                       \
       arm_data_proc_test(tst, imm_flags);  /* C from the rotation */          \
+      arm_test_spsr_restore_check();                                          \
       break;                                                                  \
                                                                               \
     case 0x32:                                                                \
@@ -1177,11 +1192,13 @@ void translate_icache_sync() {
     case 0x33:                                                                \
       /* TEQ rn, imm */                                                       \
       arm_data_proc_test(teq, imm_flags);  /* C from the rotation */          \
+      arm_test_spsr_restore_check();                                          \
       break;                                                                  \
                                                                               \
     case 0x34 ... 0x35:                                                       \
       /* CMP rn, imm */                                                       \
       arm_data_proc_test(cmp, imm);                                           \
+      arm_test_spsr_restore_check();                                          \
       break;                                                                  \
                                                                               \
     case 0x36:                                                                \
@@ -1192,6 +1209,7 @@ void translate_icache_sync() {
     case 0x37:                                                                \
       /* CMN rn, imm */                                                       \
       arm_data_proc_test(cmn, imm);                                           \
+      arm_test_spsr_restore_check();                                          \
       break;                                                                  \
                                                                               \
     case 0x38:                                                                \

@@ -734,6 +734,7 @@ static const u8 gba_header_logo[156] = {
   u32 dest = expr;                                                            \
   calculate_flags_logic(dest);                                                \
   arm_data_proc_pc_done_##type();                                             \
+  arm_spsr_restore_check();  /* TSTP, CMPP...: see cpu_threaded.c */         \
 }                                                                             \
 
 #define arm_data_proc_test_add(src_a, src_b, type)                            \
@@ -745,6 +746,7 @@ static const u8 gba_header_logo[156] = {
   c_flag = (dest < _sb);                                                      \
   calculate_flags_add(dest, _sa, _sb);                                        \
   arm_data_proc_pc_done_##type();                                             \
+  arm_spsr_restore_check();  /* TSTP, CMPP...: see cpu_threaded.c */         \
 }                                                                             \
 
 #define arm_data_proc_test_sub(src_a, src_b, type)                            \
@@ -755,6 +757,7 @@ static const u8 gba_header_logo[156] = {
   dest = _sa - _sb;                                                           \
   calculate_flags_sub(dest, _sa, _sb, 1);                                     \
   arm_data_proc_pc_done_##type();                                             \
+  arm_spsr_restore_check();  /* TSTP, CMPP...: see cpu_threaded.c */         \
 }                                                                             \
 
 #define arm_multiply_flags_yes(_dest)                                         \
