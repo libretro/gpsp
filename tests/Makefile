@@ -27,7 +27,7 @@ RTC_CC      ?= gcc
 RTC_CFLAGS  := -O1 -g -DHAVE_STDINT_H -DHAVE_INTTYPES_H -D__LIBRETRO__ \
                -DINLINE=inline -Wall
 RTC_MODES   := cal sys nocal oldstate crafted state
-LINK_MODES  := bus bus_shared serial_fix sio_multi sio_normal sio_gpio sio_topo
+LINK_MODES  := bus bus_shared serial_fix sio_multi sio_normal sio_gpio sio_topo rfu_bus
 ifneq ($(SANITIZE),)
 RTC_CFLAGS  += -fsanitize=$(SANITIZE) -fno-sanitize-recover=all
 endif

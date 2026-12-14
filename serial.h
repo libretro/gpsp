@@ -24,6 +24,7 @@
 #define SERIAL_MODE_SERIAL_AW1    4  // Connected to serial cable (AdvWars emulation mode)
 #define SERIAL_MODE_SERIAL_AW2    5  // Connected to serial cable (AdvWars emulation mode)
 #define SERIAL_MODE_AUTO          6  // Choose best fit automatically
+#define SERIAL_MODE_LINK_CABLE    7  // Connected to link cable (env 109 / gba-sio)
 
 extern int serial_mode;
 
@@ -39,6 +40,9 @@ bool update_serial(unsigned cycles);
 u32 serial_get_irq_cycles(void);
 void serial_set_irq_cycles(u32 v);
 
+struct link_bus_state;
+struct rfu_ctx;
+
 // RFU interface
 void rfu_reset(void);
 bool rfu_update(unsigned cycles);
@@ -46,6 +50,24 @@ u32 rfu_transfer(u32 value);
 void rfu_frame_update(void);
 void rfu_net_receive(const void* buf, size_t len, uint16_t client_id);
 void rfu_net_disconnect(int client_id);
+bool rfu_link_open(retro_environment_t env_cb);
+void rfu_link_close(void);
+bool rfu_link_is_attached(void);
+void rfu_link_reset(void);
+void rfu_link_frame_start(void);
+void rfu_link_frame_end(void);
+u32 rfu_next_event(void);
+bool rfu_consume_pending_send(void);
+size_t rfu_ctx_size(void);
+void rfu_ctx_init(struct rfu_ctx *ctx);
+void rfu_set_active_ctx(struct rfu_ctx *ctx);
+u32 rfu_get_state(void);
+u32 rfu_get_comstate(void);
+u16 rfu_get_node_id(void);
+u16 rfu_get_host_devid(void);
+u16 rfu_get_client_devid(void);
+u16 rfu_get_client_host_devid(void);
+const struct link_bus_state *rfu_get_link_bus(void);
 
 // Serial implementations
 void serialproto_reset(void);

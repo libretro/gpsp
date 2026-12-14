@@ -1,5 +1,5 @@
 /* Link bus & GBA serial regression harness.
- * Usage: link_test <bus|bus_shared|serial_fix|sio_multi|sio_normal|sio_gpio|sio_topo> */
+ * Usage: link_test <bus|bus_shared|serial_fix|sio_multi|sio_normal|sio_gpio|sio_topo|rfu_bus> */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3004,6 +3004,36 @@ static void test_sio_hotplug_renumber_and_release(void)
    link_sio_close();
 }
 
+static void state_boot_rom(void)
+{
+   struct retro_game_info gi;
+   write_test_arm_rom();
+   memset(&gi, 0, sizeof(gi));
+   gi.path = LINK_TEST_ROM_PATH;
+
+   retro_set_environment(core_env_cb);
+   retro_set_video_refresh(core_video_cb);
+   retro_set_audio_sample(core_audio_cb);
+   retro_set_audio_sample_batch(core_audio_batch_cb);
+   retro_set_input_poll(core_poll_cb);
+   retro_set_input_state(core_state_cb);
+   retro_init();
+   if (!retro_load_game(&gi))
+   {
+      printf("FAIL state_boot_rom retro_load_game\n");
+      exit(2);
+   }
+}
+
+static void state_shutdown_rom(void)
+{
+   retro_unload_game();
+   retro_deinit();
+   remove(LINK_TEST_ROM_PATH);
+}
+
+static void rfu_test_run_all(void);
+
 int main(int argc, char **argv)
 {
    const char *mode = argc > 1 ? argv[1] : "bus";
@@ -3032,8 +3062,1314 @@ int main(int argc, char **argv)
       test_sio_gpio_lines();
    else if (!strcmp(mode, "sio_topo"))
       test_sio_hotplug_renumber_and_release();
+   else if (!strcmp(mode, "rfu_bus"))
+      rfu_test_run_all();
    else
       return 2;
 
    return fails != 0;
+}
+
+/* =========================================================================
+ * RFU2 shared-medium env 109 link-bus tests (mode: rfu_bus)
+ * ========================================================================= */
+
+#define RFU_TEST_AIR_CYCLES  4096ULL
+#define RFU_TEST_MAGIC_RFU1  0x52465531u
+#define RFU_TEST_MAGIC_RFU2  0x52465532u
+
+#define RFU_TCMD_BCST_DATA   0x16u
+#define RFU_TCMD_HOST_START  0x19u
+#define RFU_TCMD_BCRD_START  0x1Cu
+#define RFU_TCMD_BCRD_FETCH  0x1Du
+#define RFU_TCMD_CONNECT     0x1Fu
+#define RFU_TCMD_ISCONNECTED 0x20u
+#define RFU_TCMD_CONCOMPL    0x21u
+#define RFU_TCMD_SEND_DATA   0x24u
+#define RFU_TCMD_SEND_DATAW  0x25u
+#define RFU_TCMD_RECV_DATA   0x26u
+#define RFU_TCMD_DISCONNECT  0x30u
+
+#define RFU_TSTATE_IDLE       0u
+#define RFU_TSTATE_HOST       1u
+#define RFU_TSTATE_CONNECTING 2u
+#define RFU_TSTATE_CLIENT     3u
+
+#define RFU_TCOM_RESET        0u
+#define RFU_TCOM_WAITCMD      2u
+#define RFU_TCOM_WAITEVENT    8u
+#define RFU_TCOM_WAITRESP     9u
+
+struct rfu_net_console
+{
+   struct rfu_ctx *rfu;
+   u16 io[512];
+   unsigned irq_count;
+   uint64_t last_irq_tick;
+};
+
+struct rfu_net_event
+{
+   unsigned console;
+   uint64_t tick;
+   int kind; /* 0 = handshake, 1 = spi_cmd, 2 = arm_waitresp, 3 = frame_update */
+   u8 cmd;
+   u8 plen;
+   u32 params[24];
+   u32 resp[32];
+   u32 resp_len;
+   bool check_pending_send;
+   bool got_pending_send;
+   bool skip_consume_halt;
+   bool fired;
+};
+
+struct rfu_net_bus
+{
+   unsigned num_consoles;
+   unsigned breaches;
+   const char *last_breach;
+   unsigned open_idx;
+   bool echo_to_sender;
+   struct net_slot slots[NET_MAX_CONSOLES];
+   struct rfu_net_console cons[NET_MAX_CONSOLES];
+   struct net_sent_rec wire_log[NET_MAX_WIRE];
+   unsigned wire_count;
+};
+
+static struct rfu_net_bus *g_rfu_net = NULL;
+
+static void rfu_breach(const char *why)
+{
+   if (g_rfu_net)
+   {
+      g_rfu_net->breaches++;
+      g_rfu_net->last_breach = why;
+   }
+}
+
+static u32 rfu_test_be32(const uint8_t *p)
+{
+   return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+}
+
+static u16 rfu_test_be16(const uint8_t *p)
+{
+   return (u16)(((u16)p[0] << 8) | p[1]);
+}
+
+static void rfu_con_enter(struct rfu_net_bus *net, unsigned idx)
+{
+   memcpy(io_registers, net->cons[idx].io, sizeof(io_registers));
+   rfu_set_active_ctx(net->cons[idx].rfu);
+}
+
+static void rfu_con_leave(struct rfu_net_bus *net, unsigned idx)
+{
+   memcpy(net->cons[idx].io, io_registers, sizeof(io_registers));
+   rfu_set_active_ctx(NULL);
+}
+
+static retro_link_port_t *RETRO_CALLCONV rfu_mock_attach(unsigned port,
+      const char *protocol_id, uint64_t clock_rate)
+{
+   struct net_slot *slot;
+   if (!g_rfu_net || g_rfu_net->open_idx >= g_rfu_net->num_consoles)
+      return NULL;
+   if (port != 0 || !protocol_id ||
+       strcmp(protocol_id, "gba-rfu") != 0 ||
+       clock_rate != LINK_GBA_CLOCK)
+   {
+      g_rfu_net->breaches++;
+      return NULL;
+   }
+   slot = &g_rfu_net->slots[g_rfu_net->open_idx];
+   slot->attached = true;
+   return (retro_link_port_t *)slot;
+}
+
+static void RETRO_CALLCONV rfu_mock_detach(retro_link_port_t *handle)
+{
+   struct net_slot *slot = (struct net_slot *)handle;
+   if (!g_rfu_net || !slot || !slot->attached)
+   {
+      if (g_rfu_net)
+         g_rfu_net->breaches++;
+      return;
+   }
+   slot->attached = false;
+}
+
+static int RETRO_CALLCONV rfu_mock_peers(retro_link_port_t *handle, unsigned *count)
+{
+   struct net_slot *slot = (struct net_slot *)handle;
+   if (!slot || !slot->attached || slot->detached || !slot->cabled ||
+       slot->self_id < 0)
+   {
+      if (count)
+         *count = 0;
+      return -1;
+   }
+   if (count)
+      *count = slot->peers;
+   return slot->self_id;
+}
+
+static bool RETRO_CALLCONV rfu_mock_send_msg(retro_link_port_t *handle,
+      uint64_t tick, unsigned to, const void *buf, size_t len)
+{
+   struct net_slot *slot = (struct net_slot *)handle;
+   unsigned i;
+
+   if (!g_rfu_net || !slot || !slot->attached)
+   {
+      rfu_breach("send_msg not attached");
+      return false;
+   }
+   if (!slot->in_frame)
+      rfu_breach("send_msg outside frame");
+   if (to != RETRO_LINK_BROADCAST)
+      rfu_breach("send_msg not broadcast");
+   if (len > RETRO_LINK_MAX_PAYLOAD || (!buf && len > 0))
+   {
+      rfu_breach("send_msg bad payload");
+      return false;
+   }
+   if (slot->has_last_local && tick < slot->last_local)
+      rfu_breach("send_msg tick < last_local");
+   if (slot->has_last_safe && tick < slot->last_safe)
+      rfu_breach("send_msg tick < last_safe");
+
+   if (slot->sent_count < NET_MAX_SENT && len <= LINK_BUS_MAX_MSG)
+   {
+      struct net_sent_rec *sr = &slot->sent[slot->sent_count++];
+      sr->stamp = tick;
+      sr->from  = slot->self_id >= 0 ? (unsigned)slot->self_id : slot->index;
+      sr->to    = to;
+      sr->len   = len;
+      if (len > 0)
+         memcpy(sr->data, buf, len);
+   }
+   if (g_rfu_net->wire_count < NET_MAX_WIRE && len <= LINK_BUS_MAX_MSG)
+   {
+      struct net_sent_rec *wr = &g_rfu_net->wire_log[g_rfu_net->wire_count++];
+      wr->stamp = tick;
+      wr->from  = slot->self_id >= 0 ? (unsigned)slot->self_id : slot->index;
+      wr->to    = to;
+      wr->len   = len;
+      if (len > 0)
+         memcpy(wr->data, buf, len);
+   }
+
+   if (slot->detached || !slot->cabled || slot->self_id < 0 || slot->peers < 2)
+      return true;
+
+   for (i = 0; i < g_rfu_net->num_consoles; i++)
+   {
+      struct net_slot *dst = &g_rfu_net->slots[i];
+      if (!g_rfu_net->echo_to_sender && dst == slot)
+         continue;
+      if (!dst->attached || dst->detached || !dst->cabled || dst->self_id < 0)
+         continue;
+      net_enqueue_inbox(dst, tick, (unsigned)slot->self_id, buf, len);
+   }
+   return true;
+}
+
+static bool RETRO_CALLCONV rfu_mock_recv_msg(retro_link_port_t *handle,
+      uint64_t *tick, unsigned *from, void *buf, size_t *len)
+{
+   struct net_slot *slot = (struct net_slot *)handle;
+   struct mock_inbox_rec *m;
+   if (!g_rfu_net || !slot || !slot->attached)
+   {
+      if (g_rfu_net)
+         g_rfu_net->breaches++;
+      if (len)
+         *len = 0;
+      return false;
+   }
+   if (!slot->in_frame)
+      g_rfu_net->breaches++;
+   if (slot->inbox_count == 0 || !net_msg_receivable(slot, &slot->inbox[0]))
+   {
+      if (len)
+         *len = 0;
+      return false;
+   }
+   m = &slot->inbox[0];
+   if (!buf)
+   {
+      if (tick) *tick = m->tick;
+      if (from) *from = m->from;
+      slot->inbox_count--;
+      if (slot->inbox_count > 0)
+         memmove(&slot->inbox[0], &slot->inbox[1],
+               slot->inbox_count * sizeof(slot->inbox[0]));
+      return true;
+   }
+   if (!len)
+      return false;
+   if (*len < m->len)
+   {
+      *len = m->len;
+      return false;
+   }
+   if (m->len > 0)
+      memcpy(buf, m->data, m->len);
+   *len = m->len;
+   if (tick) *tick = m->tick;
+   if (from) *from = m->from;
+   slot->inbox_count--;
+   if (slot->inbox_count > 0)
+      memmove(&slot->inbox[0], &slot->inbox[1],
+            slot->inbox_count * sizeof(slot->inbox[0]));
+   return true;
+}
+
+static uint64_t RETRO_CALLCONV rfu_mock_advance(retro_link_port_t *handle,
+      uint64_t local_tick, uint64_t safe_tick, uint64_t request_tick,
+      uint32_t *wake_flags)
+{
+   struct net_slot *slot = (struct net_slot *)handle;
+   uint64_t grant;
+   uint32_t out_wake = RETRO_LINK_WAKE_NONE;
+   unsigned i;
+
+   if (!g_rfu_net || !slot || !slot->attached)
+   {
+      rfu_breach("advance not attached");
+      if (wake_flags)
+         *wake_flags = RETRO_LINK_WAKE_DETACHED;
+      return RETRO_LINK_UNBOUNDED;
+   }
+   if (!slot->in_frame)
+      rfu_breach("advance outside frame");
+   if (safe_tick < local_tick || request_tick < local_tick ||
+       request_tick > safe_tick)
+      rfu_breach("advance bad tick ordering");
+   if (slot->has_last_local && local_tick < slot->last_local)
+      rfu_breach("advance local_tick regressed");
+   if (slot->has_last_safe && safe_tick < slot->last_safe)
+      rfu_breach("advance safe_tick regressed");
+
+   if (!slot->has_frame_start)
+   {
+      slot->has_frame_start = true;
+      slot->frame_anchor    = local_tick;
+      if (slot->has_prev_frame_end && local_tick != slot->prev_frame_end_local)
+         rfu_breach("advance start != prev frame end");
+   }
+   if (slot->span_valid &&
+       request_tick > slot->frame_anchor + slot->frame_span)
+      rfu_breach("advance request past frame span");
+
+   slot->last_local     = local_tick;
+   slot->has_last_local = true;
+   slot->last_safe      = safe_tick;
+   slot->has_last_safe  = true;
+
+   if (slot->detached)
+   {
+      grant = RETRO_LINK_UNBOUNDED;
+      if (wake_flags)
+         out_wake = RETRO_LINK_WAKE_DETACHED;
+   }
+   else if (!slot->cabled || slot->self_id < 0 || slot->peers < 2u)
+   {
+      grant = RETRO_LINK_UNBOUNDED;
+      if (wake_flags)
+      {
+         out_wake           = slot->pending_wake;
+         slot->pending_wake = RETRO_LINK_WAKE_NONE;
+      }
+   }
+   else
+   {
+      grant = request_tick;
+      for (i = 0; i < g_rfu_net->num_consoles; i++)
+      {
+         const struct net_slot *peer = &g_rfu_net->slots[i];
+         if (peer == slot || !peer->attached || peer->detached ||
+             !peer->cabled || peer->self_id < 0)
+            continue;
+         if (!peer->has_frame_start)
+         {
+            uint64_t edge = peer->has_prev_frame_end ?
+               peer->prev_frame_end_local : 0;
+            if (edge < grant)
+               grant = edge;
+         }
+         else if (peer->has_last_safe && peer->last_safe < grant)
+         {
+            grant = peer->last_safe;
+         }
+      }
+      if (grant < local_tick)
+         grant = local_tick;
+      if (slot->has_last_grant &&
+          slot->last_grant != RETRO_LINK_UNBOUNDED &&
+          grant < slot->last_grant)
+         grant = slot->last_grant;
+
+      if (slot->inbox_count > 0 && slot->inbox[0].tick < grant)
+         slot->pending_wake |= RETRO_LINK_WAKE_MESSAGE;
+
+      if (wake_flags)
+      {
+         out_wake           = slot->pending_wake;
+         slot->pending_wake = RETRO_LINK_WAKE_NONE;
+      }
+   }
+
+   if (wake_flags)
+      *wake_flags = out_wake;
+
+   slot->last_grant     = grant;
+   slot->has_last_grant = true;
+   slot->advance_count++;
+   return grant;
+}
+
+static bool RETRO_CALLCONV rfu_mock_env_cb(unsigned cmd, void *data)
+{
+   if (cmd == RETRO_ENVIRONMENT_GET_LINK_INTERFACE)
+   {
+      struct retro_link_interface *iface = (struct retro_link_interface *)data;
+      if (!g_rfu_net || !iface || iface->interface_version == 0)
+         return false;
+      if (!iface->ports || !iface->ports[0] || iface->ports[1] ||
+          iface->ports[0]->port != 0 ||
+          strcmp(iface->ports[0]->protocol_id, "gba-rfu") != 0 ||
+          strcmp(iface->ports[0]->desc, "GBA Wireless Adapter") != 0 ||
+          iface->ports[0]->clock_rate != LINK_GBA_CLOCK ||
+          iface->ports[0]->max_ports != 32u ||
+          iface->ports[0]->flags != RETRO_LINK_PORT_SHARED_MEDIUM ||
+          iface->ports[0]->idle_ticks != 0u ||
+          iface->flags != 0)
+      {
+         g_rfu_net->breaches++;
+         return false;
+      }
+      iface->interface_version = RETRO_LINK_INTERFACE_VERSION;
+      iface->attach            = rfu_mock_attach;
+      iface->detach            = rfu_mock_detach;
+      iface->peers             = rfu_mock_peers;
+      iface->send_msg          = rfu_mock_send_msg;
+      iface->recv_msg          = rfu_mock_recv_msg;
+      iface->advance           = rfu_mock_advance;
+      return true;
+   }
+   return false;
+}
+
+static void rfu_net_init_bus(struct rfu_net_bus *net, unsigned count,
+      unsigned linked_count)
+{
+   unsigned i;
+   memset(net, 0, sizeof(*net));
+   net->num_consoles = count;
+   for (i = 0; i < count; i++)
+   {
+      net->slots[i].index = i;
+      if (i < linked_count && linked_count >= 2)
+      {
+         net->slots[i].cabled       = true;
+         net->slots[i].self_id      = (int)i;
+         net->slots[i].peers        = linked_count;
+         net->slots[i].pending_wake = RETRO_LINK_WAKE_TOPOLOGY;
+      }
+      else
+      {
+         net->slots[i].cabled       = false;
+         net->slots[i].self_id      = -1;
+         net->slots[i].peers        = 0;
+         net->slots[i].pending_wake = RETRO_LINK_WAKE_NONE;
+      }
+      memset(net->cons[i].io, 0, sizeof(net->cons[i].io));
+      net->cons[i].io[REG_RCNT]   = eswap16(0x8000u);
+      net->cons[i].io[REG_SIOCNT] = eswap16(0x0001u);
+      net->cons[i].rfu            = (struct rfu_ctx *)calloc(1, rfu_ctx_size());
+      rfu_ctx_init(net->cons[i].rfu);
+   }
+}
+
+static void rfu_net_open_all(struct rfu_net_bus *net)
+{
+   unsigned i;
+   g_rfu_net = net;
+   for (i = 0; i < net->num_consoles; i++)
+   {
+      bool ok;
+      net->open_idx = i;
+      rfu_con_enter(net, i);
+      ok = rfu_link_open(rfu_mock_env_cb);
+      check("rfu_link_open succeeds", ok && rfu_link_is_attached());
+      rfu_con_leave(net, i);
+   }
+}
+
+static void rfu_net_close_all(struct rfu_net_bus *net)
+{
+   unsigned i;
+   g_rfu_net = net;
+   for (i = 0; i < net->num_consoles; i++)
+   {
+      rfu_con_enter(net, i);
+      rfu_link_close();
+      rfu_con_leave(net, i);
+      free(net->cons[i].rfu);
+      net->cons[i].rfu = NULL;
+   }
+   g_rfu_net = NULL;
+}
+
+static bool rfu_test_handshake(void)
+{
+   u32 r0 = rfu_transfer(0xB0BB494Eu);
+   u32 r1 = rfu_transfer(0xB0BB8001u);
+   return r0 == 0u && (r1 >> 16) == 0x8001u && rfu_get_comstate() == RFU_TCOM_WAITCMD;
+}
+
+static bool rfu_test_spi_cmd(struct rfu_net_event *ev)
+{
+   u32 i;
+   u32 ack;
+   u32 resp_len;
+   u32 wire_before = g_rfu_net ? g_rfu_net->wire_count : 0u;
+
+   write_ioreg(REG_SIOCNT, 0x0001u);
+   rfu_transfer(0x99660000u | ((u32)ev->plen << 8) | ev->cmd);
+   for (i = 0; i < ev->plen; i++)
+      rfu_transfer(ev->params[i]);
+
+   if (ev->check_pending_send && g_rfu_net)
+   {
+      if (g_rfu_net->wire_count != wire_before)
+         rfu_breach("send_msg called inside rfu_transfer");
+      if (ev->skip_consume_halt)
+         ev->got_pending_send = (rfu_next_event() == 0u);
+      else
+         ev->got_pending_send = rfu_consume_pending_send();
+   }
+
+   ack = rfu_transfer(0x80000000u);
+   if ((ack >> 16) != 0x9966u || (ack & 0xFFu) != (0x80u | ev->cmd))
+      return false;
+
+   resp_len = (ack >> 8) & 0xFFu;
+   ev->resp_len = resp_len;
+   if (ev->cmd == RFU_TCMD_SEND_DATAW)
+   {
+      write_ioreg(REG_SIOCNT, 0x4080u);
+   }
+   else
+   {
+      for (i = 0; i < resp_len; i++)
+      {
+         u32 w = rfu_transfer(0x80000000u);
+         if (i < 32u)
+            ev->resp[i] = w;
+      }
+   }
+   return true;
+}
+
+static void rfu_net_fire_events_at_now(struct rfu_net_bus *net, unsigned idx,
+      struct rfu_net_event *ev, unsigned ev_count)
+{
+   unsigned e;
+   for (e = 0; e < ev_count; e++)
+   {
+      uint64_t now;
+      rfu_con_enter(net, idx);
+      now = rfu_get_link_bus()->now;
+      if (!ev[e].fired && ev[e].console == idx && ev[e].tick <= now)
+      {
+         ev[e].fired = true;
+         if (ev[e].kind == 0)
+            rfu_test_handshake();
+         else if (ev[e].kind == 1)
+         {
+            if (!rfu_test_spi_cmd(&ev[e]))
+               rfu_breach("spi_cmd failed");
+         }
+         else if (ev[e].kind == 2)
+         {
+            write_ioreg(REG_SIOCNT, 0x4080u);
+         }
+         else if (ev[e].kind == 3)
+         {
+            rfu_frame_update();
+         }
+         if (!ev[e].skip_consume_halt)
+            rfu_update(0);
+      }
+      rfu_con_leave(net, idx);
+   }
+}
+
+static void rfu_net_begin_frame(struct rfu_net_bus *net, enum net_step_order order)
+{
+   unsigned k;
+   g_rfu_net = net;
+   for (k = 0; k < net->num_consoles; k++)
+   {
+      unsigned i = (order == NET_ORDER_REVERSED) ?
+         (net->num_consoles - 1u - k) : k;
+      if (!net->slots[i].attached)
+         continue;
+      net->slots[i].in_frame        = true;
+      net->slots[i].has_frame_start = false;
+      rfu_con_enter(net, i);
+      rfu_link_frame_start();
+      rfu_con_leave(net, i);
+   }
+}
+
+static void rfu_net_end_frame(struct rfu_net_bus *net, enum net_step_order order,
+      bool call_frame_update)
+{
+   unsigned k;
+   g_rfu_net = net;
+   for (k = 0; k < net->num_consoles; k++)
+   {
+      unsigned i = (order == NET_ORDER_REVERSED) ?
+         (net->num_consoles - 1u - k) : k;
+      if (!net->slots[i].attached)
+         continue;
+      rfu_con_enter(net, i);
+      if (call_frame_update)
+         rfu_frame_update();
+      rfu_link_frame_end();
+      rfu_con_leave(net, i);
+      if (net->slots[i].has_last_local)
+      {
+         net->slots[i].has_prev_frame_end   = true;
+         net->slots[i].prev_frame_end_local = net->slots[i].last_local;
+         if (net->slots[i].has_frame_start &&
+             net->slots[i].last_local > net->slots[i].frame_anchor)
+         {
+            net->slots[i].frame_span =
+               net->slots[i].last_local - net->slots[i].frame_anchor;
+            net->slots[i].span_valid = true;
+         }
+      }
+      net->slots[i].in_frame        = false;
+      net->slots[i].has_frame_start = false;
+   }
+}
+
+static void rfu_net_run_frame(struct rfu_net_bus *net,
+      struct rfu_net_event *ev, unsigned ev_count,
+      enum net_step_order order, bool call_frame_update)
+{
+   uint64_t targets[NET_MAX_CONSOLES];
+   unsigned iter = 0;
+   unsigned i;
+
+   rfu_net_begin_frame(net, order);
+   for (i = 0; i < net->num_consoles; i++)
+   {
+      rfu_con_enter(net, i);
+      targets[i] = rfu_get_link_bus()->frame_end;
+      rfu_con_leave(net, i);
+   }
+
+   for (;;)
+   {
+      int chosen = -1;
+      uint64_t chosen_dt = 0;
+      bool any_remaining = false;
+      unsigned k;
+
+      for (k = 0; k < net->num_consoles; k++)
+      {
+         unsigned c = (order == NET_ORDER_REVERSED) ?
+            (net->num_consoles - 1u - k) : k;
+         uint64_t now;
+         uint64_t grant;
+         uint64_t next_t;
+         u32 dt;
+         unsigned e;
+
+         if (!net->slots[c].attached)
+            continue;
+
+         rfu_net_fire_events_at_now(net, c, ev, ev_count);
+
+         rfu_con_enter(net, c);
+         now   = rfu_get_link_bus()->now;
+         grant = rfu_get_link_bus()->grant;
+         dt    = rfu_next_event();
+         if (now >= targets[c])
+         {
+            rfu_con_leave(net, c);
+            continue;
+         }
+         any_remaining = true;
+
+         if (dt == 0u)
+         {
+            uint64_t prev_grant = grant;
+            if (rfu_update(0))
+            {
+               net->cons[c].irq_count++;
+               net->cons[c].last_irq_tick = rfu_get_link_bus()->now;
+            }
+            if (rfu_get_comstate() == RFU_TCOM_WAITRESP)
+               write_ioreg(REG_SIOCNT, 0x4080u);
+            rfu_con_leave(net, c);
+            rfu_net_fire_events_at_now(net, c, ev, ev_count);
+            rfu_con_enter(net, c);
+            if (rfu_get_link_bus()->grant != prev_grant ||
+                rfu_next_event() > 0u)
+            {
+               rfu_con_leave(net, c);
+               chosen = (int)c;
+               chosen_dt = 0;
+               break;
+            }
+            rfu_con_leave(net, c);
+            continue;
+         }
+
+         next_t = targets[c];
+         if (dt != ~0U && now + (uint64_t)dt < next_t)
+            next_t = now + (uint64_t)dt;
+         for (e = 0; e < ev_count; e++)
+         {
+            if (!ev[e].fired && ev[e].console == c && ev[e].tick < next_t)
+               next_t = ev[e].tick;
+         }
+         if (rfu_get_comstate() == RFU_TCOM_WAITRESP && now + 960ULL < next_t)
+            next_t = now + 960ULL;
+
+         if (next_t > now)
+         {
+            uint64_t step = next_t - now;
+            if (grant != RETRO_LINK_UNBOUNDED && now + step > grant)
+               step = (grant > now) ? (grant - now) : 0ULL;
+            if (step > 0ULL)
+            {
+               if (order == NET_ORDER_LOWEST)
+               {
+                  if (chosen < 0)
+                  {
+                     chosen = (int)c;
+                     chosen_dt = step;
+                  }
+                  else
+                  {
+                     uint64_t chosen_now;
+                     rfu_con_leave(net, c);
+                     rfu_con_enter(net, (unsigned)chosen);
+                     chosen_now = rfu_get_link_bus()->now;
+                     rfu_con_leave(net, (unsigned)chosen);
+                     rfu_con_enter(net, c);
+                     if (now < chosen_now)
+                     {
+                        chosen = (int)c;
+                        chosen_dt = step;
+                     }
+                  }
+               }
+               else
+               {
+                  chosen = (int)c;
+                  chosen_dt = step;
+                  rfu_con_leave(net, c);
+                  break;
+               }
+            }
+         }
+         rfu_con_leave(net, c);
+      }
+
+      if (!any_remaining)
+         break;
+      if (chosen < 0)
+      {
+         rfu_breach("bus stalled");
+         break;
+      }
+      if (chosen_dt > 0)
+      {
+         unsigned c = (unsigned)chosen;
+         rfu_con_enter(net, c);
+         if (rfu_update((unsigned)chosen_dt))
+         {
+            net->cons[c].irq_count++;
+            net->cons[c].last_irq_tick = rfu_get_link_bus()->now;
+         }
+         if (rfu_get_comstate() == RFU_TCOM_WAITRESP)
+            write_ioreg(REG_SIOCNT, 0x4080u);
+         rfu_con_leave(net, c);
+         rfu_net_fire_events_at_now(net, c, ev, ev_count);
+      }
+      if (++iter > 200000u)
+      {
+         rfu_breach("bus iter limit");
+         break;
+      }
+   }
+
+   rfu_net_end_frame(net, order, call_frame_update);
+}
+
+static void test_rfu2_devid_uniqueness_lockstep(void)
+{
+   static struct rfu_net_bus net;
+   static u8 init_buf[GBA_STATE_MEM_SIZE];
+   u16 node0, node1;
+   u16 host0, host1;
+   struct rfu_net_event ev;
+
+   state_boot_rom();
+   gba_save_state(init_buf);
+   state_shutdown_rom();
+
+   /* Case A: topology known before rfu_reset() */
+   rfu_net_init_bus(&net, 2, 2);
+   rfu_net_open_all(&net);
+   rfu_net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST, false);
+
+   main_read_savestate(init_buf);
+   rfu_con_enter(&net, 0);
+   rfu_reset();
+   rfu_test_handshake();
+   memset(&ev, 0, sizeof(ev));
+   ev.cmd = RFU_TCMD_HOST_START;
+   rfu_test_spi_cmd(&ev);
+   node0 = rfu_get_node_id();
+   host0 = rfu_get_host_devid();
+   rfu_con_leave(&net, 0);
+
+   main_read_savestate(init_buf);
+   rfu_con_enter(&net, 1);
+   rfu_reset();
+   rfu_test_handshake();
+   memset(&ev, 0, sizeof(ev));
+   ev.cmd = RFU_TCMD_HOST_START;
+   rfu_test_spi_cmd(&ev);
+   node1 = rfu_get_node_id();
+   host1 = rfu_get_host_devid();
+   rfu_con_leave(&net, 1);
+
+   check("Lockstep RFU consoles produce non-zero distinct rfu_node_id",
+         node0 != 0 && node1 != 0 && node0 != node1);
+   check("Lockstep RFU consoles produce non-zero distinct host devid",
+         host0 != 0 && host1 != 0 && host0 != host1);
+   check("Lockstep devid test zero breaches", net.breaches == 0);
+   rfu_net_close_all(&net);
+
+   /* Case B: rfu_reset() called before WAKE_TOPOLOGY, then topology delivered */
+   rfu_net_init_bus(&net, 2, 2);
+   rfu_net_open_all(&net);
+
+   main_read_savestate(init_buf);
+   rfu_con_enter(&net, 0);
+   rfu_reset();
+   rfu_con_leave(&net, 0);
+
+   main_read_savestate(init_buf);
+   rfu_con_enter(&net, 1);
+   rfu_reset();
+   rfu_con_leave(&net, 1);
+
+   rfu_net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST, false);
+   rfu_con_enter(&net, 0);
+   rfu_test_handshake();
+   memset(&ev, 0, sizeof(ev));
+   ev.cmd = RFU_TCMD_HOST_START;
+   rfu_test_spi_cmd(&ev);
+   node0 = rfu_get_node_id();
+   host0 = rfu_get_host_devid();
+   rfu_con_leave(&net, 0);
+
+   rfu_con_enter(&net, 1);
+   rfu_test_handshake();
+   memset(&ev, 0, sizeof(ev));
+   ev.cmd = RFU_TCMD_HOST_START;
+   rfu_test_spi_cmd(&ev);
+   node1 = rfu_get_node_id();
+   host1 = rfu_get_host_devid();
+   rfu_con_leave(&net, 1);
+
+   check("Pre-topology lockstep reset yields distinct rfu_node_id and host devid",
+         node0 != 0 && node1 != 0 && node0 != node1 &&
+         host0 != 0 && host1 != 0 && host0 != host1);
+   rfu_net_close_all(&net);
+
+   /* Case C: new_devid() avoids colliding with active peer_bcst host devid */
+   rfu_net_init_bus(&net, 2, 2);
+   rfu_net_open_all(&net);
+   rfu_net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST, false);
+   main_read_savestate(init_buf);
+   rfu_con_enter(&net, 0);
+   rfu_reset();
+   rfu_test_handshake();
+   memset(&ev, 0, sizeof(ev));
+   ev.cmd = RFU_TCMD_HOST_START;
+   rfu_test_spi_cmd(&ev);
+   host0 = rfu_get_host_devid();
+   rfu_con_leave(&net, 0);
+   rfu_net_close_all(&net);
+
+   rfu_net_init_bus(&net, 2, 2);
+   rfu_net_open_all(&net);
+   rfu_net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST, false);
+   main_read_savestate(init_buf);
+   rfu_con_enter(&net, 0);
+   rfu_reset();
+   rfu_test_handshake();
+   rfu_con_leave(&net, 0);
+   {
+      uint8_t bcst[40];
+      memset(bcst, 0, sizeof(bcst));
+      bcst[0] = 0x52u; bcst[1] = 0x46u; bcst[2] = 0x55u; bcst[3] = 0x32u;
+      bcst[8] = (uint8_t)(host0 >> 8);
+      bcst[9] = (uint8_t)(host0 & 0xFFu);
+      bcst[12] = 0u; bcst[13] = 0u;
+      bcst[14] = (uint8_t)(host0 >> 8);
+      bcst[15] = (uint8_t)(host0 & 0xFFu);
+      net_enqueue_inbox(&net.slots[0], LINK_GBA_FRAME_SPAN + 500ULL, 1u,
+            bcst, sizeof(bcst));
+   }
+   rfu_net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST, false);
+   main_read_savestate(init_buf);
+   rfu_con_enter(&net, 0);
+   memset(&ev, 0, sizeof(ev));
+   ev.cmd = RFU_TCMD_HOST_START;
+   rfu_test_spi_cmd(&ev);
+   host1 = rfu_get_host_devid();
+   rfu_con_leave(&net, 0);
+   check("HOST_START avoids colliding with discovered peer_bcst host devid",
+         host0 != 0 && host1 != 0 && host1 != host0);
+   rfu_net_close_all(&net);
+}
+
+static void test_rfu2_full_session_exchange(void)
+{
+   static struct rfu_net_bus bus_low;
+   static struct rfu_net_bus bus_rev;
+   static u8 init_buf[GBA_STATE_MEM_SIZE];
+   u16 host_devid_pass[2] = {0, 0};
+   u16 cli_devid_pass[2] = {0, 0};
+   u32 host_rx_pass[2][4];
+   u32 cli_rx_pass[2][5];
+   int pass;
+
+   state_boot_rom();
+   gba_save_state(init_buf);
+   state_shutdown_rom();
+
+   for (pass = 0; pass < 2; pass++)
+   {
+      struct rfu_net_bus *net = (pass == 0) ? &bus_low : &bus_rev;
+      enum net_step_order ord = (pass == 0) ?
+         NET_ORDER_LOWEST : NET_ORDER_REVERSED;
+      struct rfu_net_event ev[8];
+      unsigned i;
+      u16 hdev;
+      u16 cdev;
+      bool saw_bcast = false, saw_creq = false, saw_cack = false;
+      bool saw_hsend = false, saw_csend = false, saw_cack_pkt = false, saw_disc = false;
+      uint64_t bcast_stamp = 0, bcast_land = 0;
+
+      memset(host_rx_pass[pass], 0, sizeof(host_rx_pass[pass]));
+      memset(cli_rx_pass[pass], 0, sizeof(cli_rx_pass[pass]));
+
+      rfu_net_init_bus(net, 2, 2);
+      net->echo_to_sender = true;
+      rfu_net_open_all(net);
+
+      /* Frame 0: identical seed -> rfu_reset + handshake (while in RESET,
+       * Frame 0 publishes LINK_GBA_FRAME_SPAN safe horizon). */
+      main_read_savestate(init_buf);
+      rfu_con_enter(net, 0);
+      rfu_reset();
+      rfu_con_leave(net, 0);
+      main_read_savestate(init_buf);
+      rfu_con_enter(net, 1);
+      rfu_reset();
+      rfu_con_leave(net, 1);
+
+      memset(ev, 0, sizeof(ev));
+      ev[0].console = 0; ev[0].tick = 100ULL; ev[0].kind = 0;
+      ev[1].console = 1; ev[1].tick = 100ULL; ev[1].kind = 0;
+      rfu_net_run_frame(net, ev, 2, ord, false);
+
+      /* Frame 1: Host BCST_DATA + HOST_START; frame_update emits BROADCAST */
+      memset(ev, 0, sizeof(ev));
+      ev[0].console = 0; ev[0].tick = LINK_GBA_FRAME_SPAN + 1000ULL;
+      ev[0].kind = 1; ev[0].cmd = RFU_TCMD_BCST_DATA; ev[0].plen = 6;
+      ev[0].params[0] = 0x11223344u;
+      ev[0].params[1] = 0x55667788u;
+      ev[0].params[2] = 0x99AABBCCu;
+      ev[0].params[3] = 0xDDEEFF00u;
+      ev[0].params[4] = 0x12345678u;
+      ev[0].params[5] = 0x9ABCDEF0u;
+
+      ev[1].console = 0; ev[1].tick = LINK_GBA_FRAME_SPAN + 2000ULL;
+      ev[1].kind = 1; ev[1].cmd = RFU_TCMD_HOST_START; ev[1].plen = 0;
+      rfu_net_run_frame(net, ev, 2, ord, true);
+
+      rfu_con_enter(net, 0);
+      hdev = rfu_get_host_devid();
+      rfu_con_leave(net, 0);
+      host_devid_pass[pass] = hdev;
+
+      /* Frame 2: Client BCRD_START -> BCRD_FETCH -> CONNECT (defer send!) -> ISCONNECTED -> CONCOMPL */
+      memset(ev, 0, sizeof(ev));
+      ev[0].console = 1; ev[0].tick = 2ULL * LINK_GBA_FRAME_SPAN + 10000ULL;
+      ev[0].kind = 1; ev[0].cmd = RFU_TCMD_BCRD_START;
+      ev[1].console = 1; ev[1].tick = 2ULL * LINK_GBA_FRAME_SPAN + 11000ULL;
+      ev[1].kind = 1; ev[1].cmd = RFU_TCMD_BCRD_FETCH;
+      ev[2].console = 1; ev[2].tick = 2ULL * LINK_GBA_FRAME_SPAN + 12000ULL;
+      ev[2].kind = 1; ev[2].cmd = RFU_TCMD_CONNECT; ev[2].plen = 1;
+      ev[2].params[0] = hdev;
+      ev[2].check_pending_send = true;
+      ev[3].console = 1; ev[3].tick = 2ULL * LINK_GBA_FRAME_SPAN + 30000ULL;
+      ev[3].kind = 1; ev[3].cmd = RFU_TCMD_ISCONNECTED;
+      ev[4].console = 1; ev[4].tick = 2ULL * LINK_GBA_FRAME_SPAN + 31000ULL;
+      ev[4].kind = 1; ev[4].cmd = RFU_TCMD_CONCOMPL;
+      rfu_net_run_frame(net, ev, 5, ord, false);
+
+      check("CONNECT queued pending send instead of calling send_msg in rfu_transfer",
+            ev[2].got_pending_send);
+      check("BCRD_FETCH returned host_devid + 6 broadcast words",
+            ev[1].resp_len == 7 &&
+            ev[1].resp[0] == hdev &&
+            ev[1].resp[1] == 0x11223344u &&
+            ev[1].resp[6] == 0x9ABCDEF0u);
+
+      rfu_con_enter(net, 1);
+      cdev = rfu_get_client_devid();
+      check("Client connected with matching host_devid and valid ISCONNECTED/CONCOMPL",
+            rfu_get_state() == RFU_TSTATE_CLIENT &&
+            cdev != 0 &&
+            rfu_get_client_host_devid() == hdev &&
+            ev[3].resp_len == 1 && ev[3].resp[0] == cdev &&
+            ev[4].resp_len == 1 && ev[4].resp[0] == cdev);
+      rfu_con_leave(net, 1);
+      cli_devid_pass[pass] = cdev;
+
+      /* Frame 3: HOST_SEND (SEND_DATAW) -> client RECV_DATA -> CLIENT_SEND (SEND_DATA without halt!) -> host RECV_DATA */
+      memset(ev, 0, sizeof(ev));
+      ev[0].console = 0; ev[0].tick = 3ULL * LINK_GBA_FRAME_SPAN + 5000ULL;
+      ev[0].kind = 1; ev[0].cmd = RFU_TCMD_SEND_DATAW; ev[0].plen = 4;
+      ev[0].params[0] = 12u;
+      ev[0].params[1] = 0xDEADBEEFu;
+      ev[0].params[2] = 0xCAFEBABEu;
+      ev[0].params[3] = 0x12345678u;
+      ev[0].check_pending_send = true;
+      ev[1].console = 1; ev[1].tick = 3ULL * LINK_GBA_FRAME_SPAN + 30000ULL;
+      ev[1].kind = 1; ev[1].cmd = RFU_TCMD_RECV_DATA;
+      ev[2].console = 1; ev[2].tick = 3ULL * LINK_GBA_FRAME_SPAN + 40000ULL;
+      ev[2].kind = 1; ev[2].cmd = RFU_TCMD_SEND_DATA; ev[2].plen = 3;
+      ev[2].params[0] = (8u << 8);
+      ev[2].params[1] = 0xAABBCCDDu;
+      ev[2].params[2] = 0x55667788u;
+      ev[2].check_pending_send = true;
+      ev[2].skip_consume_halt = true; /* Verify rfu_update flushes even without halt */
+      ev[3].console = 0; ev[3].tick = 3ULL * LINK_GBA_FRAME_SPAN + 80000ULL;
+      ev[3].kind = 1; ev[3].cmd = RFU_TCMD_RECV_DATA;
+      rfu_net_run_frame(net, ev, 4, ord, false);
+
+      check("SEND_DATA without halt keeps rfu_next_event()==0 until rfu_update flushes",
+            ev[2].got_pending_send);
+      check("Client RECV_DATA received exact 12-byte host payload",
+            ev[1].resp_len == 4 &&
+            ev[1].resp[0] == 12u &&
+            ev[1].resp[1] == 0xDEADBEEFu &&
+            ev[1].resp[2] == 0xCAFEBABEu &&
+            ev[1].resp[3] == 0x12345678u);
+      check("Host RECV_DATA received exact 8-byte client payload",
+            ev[3].resp_len == 3 &&
+            ev[3].resp[0] == (8u << 8) &&
+            ev[3].resp[1] == 0xAABBCCDDu &&
+            ev[3].resp[2] == 0x55667788u);
+
+      for (i = 0; i < 4; i++)
+         cli_rx_pass[pass][i] = ev[1].resp[i];
+      for (i = 0; i < 3; i++)
+         host_rx_pass[pass][i] = ev[3].resp[i];
+
+      /* Frame 4: Client DISCONNECT */
+      memset(ev, 0, sizeof(ev));
+      ev[0].console = 1; ev[0].tick = 4ULL * LINK_GBA_FRAME_SPAN + 5000ULL;
+      ev[0].kind = 1; ev[0].cmd = RFU_TCMD_DISCONNECT;
+      rfu_net_run_frame(net, ev, 1, ord, false);
+
+      rfu_con_enter(net, 1);
+      check("Client returned to IDLE after DISCONNECT",
+            rfu_get_state() == RFU_TSTATE_IDLE);
+      rfu_con_leave(net, 1);
+
+      /* Inspect RFU2 wire headers and air-cycle delivery */
+      for (i = 0; i < net->wire_count; i++)
+      {
+         const struct net_sent_rec *w = &net->wire_log[i];
+         u32 magic, ptype, hword;
+         u16 src_d, dst_d;
+         if (w->len < 16u)
+            continue;
+         magic = rfu_test_be32(w->data + 0);
+         ptype = rfu_test_be32(w->data + 4);
+         src_d = rfu_test_be16(w->data + 8);
+         dst_d = rfu_test_be16(w->data + 10);
+         hword = rfu_test_be32(w->data + 12);
+         if (magic != RFU_TEST_MAGIC_RFU2)
+            net->breaches++;
+         if (w->to != RETRO_LINK_BROADCAST)
+            net->breaches++;
+         if (ptype == 0u && w->len == 40u && src_d == hdev && dst_d == 0u && hword == hdev)
+         {
+            saw_bcast = true;
+            bcast_stamp = w->stamp;
+            bcast_land = 2ULL * LINK_GBA_FRAME_SPAN + RFU_TEST_AIR_CYCLES;
+         }
+         else if (ptype == 1u && w->len == 16u && dst_d == hdev && hword == hdev)
+            saw_creq = true;
+         else if (ptype == 2u && w->len == 16u && src_d == hdev && (hword & 0xFFFFu) == cdev)
+            saw_cack = true;
+         else if (ptype == 5u && w->len == 108u && src_d == hdev && dst_d == 0u && hword == 12u)
+            saw_hsend = true;
+         else if (ptype == 6u && w->len == 108u && src_d == cdev && dst_d == hdev)
+            saw_csend = true;
+         else if (ptype == 7u && w->len == 16u && src_d == cdev && dst_d == hdev)
+            saw_cack_pkt = true;
+         else if (ptype == 4u && w->len == 16u && src_d == cdev && dst_d == hdev)
+            saw_disc = true;
+      }
+
+      check("RFU2 wire emitted all 16B/40B/108B headers cleanly",
+            saw_bcast && saw_creq && saw_cack && saw_hsend && saw_csend &&
+            saw_cack_pkt && saw_disc);
+      check("RFU2 broadcast stamped with RFU_AIR_CYCLES=4096 at frame 2 start",
+            bcast_stamp == bcast_land);
+      if (net->breaches)
+         printf("  [full_session] last_breach=%s (breaches=%u)\n",
+                net->last_breach ? net->last_breach : "none", net->breaches);
+      check("RFU2 full session zero breaches", net->breaches == 0);
+      rfu_net_close_all(net);
+   }
+
+   check("RFU2 lowest vs reversed step order matches devids & payloads",
+         host_devid_pass[0] == host_devid_pass[1] &&
+         cli_devid_pass[0] == cli_devid_pass[1] &&
+         memcmp(cli_rx_pass[0], cli_rx_pass[1], sizeof(cli_rx_pass[0])) == 0 &&
+         memcmp(host_rx_pass[0], host_rx_pass[1], sizeof(host_rx_pass[0])) == 0);
+   check("RFU2 lowest vs reversed step order produces identical wire logs",
+         bus_low.wire_count == bus_rev.wire_count);
+   {
+      unsigned i, j;
+      static struct net_sent_rec sa[NET_MAX_WIRE];
+      static struct net_sent_rec sb[NET_MAX_WIRE];
+      bool match = (bus_low.wire_count == bus_rev.wire_count);
+      if (match)
+      {
+         memcpy(sa, bus_low.wire_log, bus_low.wire_count * sizeof(sa[0]));
+         memcpy(sb, bus_rev.wire_log, bus_rev.wire_count * sizeof(sb[0]));
+         for (i = 0; i < bus_low.wire_count; i++)
+            for (j = i + 1; j < bus_low.wire_count; j++)
+            {
+               if (cmp_wire_rec(&sa[j], &sa[i]) < 0)
+               {
+                  struct net_sent_rec t = sa[i]; sa[i] = sa[j]; sa[j] = t;
+               }
+               if (cmp_wire_rec(&sb[j], &sb[i]) < 0)
+               {
+                  struct net_sent_rec t = sb[i]; sb[i] = sb[j]; sb[j] = t;
+               }
+            }
+         for (i = 0; i < bus_low.wire_count; i++)
+            if (cmp_wire_rec(&sa[i], &sb[i]) != 0)
+               match = false;
+      }
+      check("RFU2 canonical sorted wire logs match identically", match);
+   }
+}
+
+static void test_rfu2_survives_third_console_renumber(void)
+{
+   static struct rfu_net_bus net;
+   struct rfu_net_event ev[8];
+   u16 hdev;
+
+   /* 3 slots initialized; console 2 starts uncabled (2P active: seats 0, 1) */
+   rfu_net_init_bus(&net, 3, 2);
+   rfu_net_open_all(&net);
+
+   /* Frame 0: handshake on consoles 0 & 1 */
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 100ULL; ev[0].kind = 0;
+   ev[1].console = 1; ev[1].tick = 100ULL; ev[1].kind = 0;
+   rfu_net_run_frame(&net, ev, 2, NET_ORDER_LOWEST, false);
+
+   /* Frame 1: Host BCST_DATA + HOST_START */
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = LINK_GBA_FRAME_SPAN + 1000ULL;
+   ev[0].kind = 1; ev[0].cmd = RFU_TCMD_BCST_DATA; ev[0].plen = 6;
+   ev[0].params[0] = 0xCAFE0001u;
+   ev[1].console = 0; ev[1].tick = LINK_GBA_FRAME_SPAN + 2000ULL;
+   ev[1].kind = 1; ev[1].cmd = RFU_TCMD_HOST_START;
+   rfu_net_run_frame(&net, ev, 2, NET_ORDER_LOWEST, true);
+
+   rfu_con_enter(&net, 0);
+   hdev = rfu_get_host_devid();
+   rfu_con_leave(&net, 0);
+
+   /* Frame 2: Client connects */
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 1; ev[0].tick = 2ULL * LINK_GBA_FRAME_SPAN + 10000ULL;
+   ev[0].kind = 1; ev[0].cmd = RFU_TCMD_BCRD_START;
+   ev[1].console = 1; ev[1].tick = 2ULL * LINK_GBA_FRAME_SPAN + 11000ULL;
+   ev[1].kind = 1; ev[1].cmd = RFU_TCMD_BCRD_FETCH;
+   ev[2].console = 1; ev[2].tick = 2ULL * LINK_GBA_FRAME_SPAN + 12000ULL;
+   ev[2].kind = 1; ev[2].cmd = RFU_TCMD_CONNECT; ev[2].plen = 1;
+   ev[2].params[0] = hdev;
+   rfu_net_run_frame(&net, ev, 3, NET_ORDER_LOWEST, false);
+
+   /* Frame 3: Join 3rd console shifting seats (0, 1) -> (1, 2) with peers = 3 */
+   net.slots[0].self_id = 1; net.slots[0].peers = 3;
+   net.slots[0].pending_wake = RETRO_LINK_WAKE_TOPOLOGY;
+   net.slots[1].self_id = 2; net.slots[1].peers = 3;
+   net.slots[1].pending_wake = RETRO_LINK_WAKE_TOPOLOGY;
+   net.slots[2].cabled = true; net.slots[2].self_id = 0; net.slots[2].peers = 3;
+   net.slots[2].pending_wake = RETRO_LINK_WAKE_TOPOLOGY;
+
+   /* Console 2 does handshake, while Host (con 0 -> seat 1) & Client (con 1 -> seat 2) exchange data */
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 2; ev[0].tick = 3ULL * LINK_GBA_FRAME_SPAN + 100ULL;
+   ev[0].kind = 0;
+   ev[1].console = 0; ev[1].tick = 3ULL * LINK_GBA_FRAME_SPAN + 5000ULL;
+   ev[1].kind = 1; ev[1].cmd = RFU_TCMD_SEND_DATA; ev[1].plen = 2;
+   ev[1].params[0] = 4u;
+   ev[1].params[1] = 0xABCD1234u;
+   ev[2].console = 1; ev[2].tick = 3ULL * LINK_GBA_FRAME_SPAN + 20000ULL;
+   ev[2].kind = 1; ev[2].cmd = RFU_TCMD_RECV_DATA;
+   ev[3].console = 1; ev[3].tick = 3ULL * LINK_GBA_FRAME_SPAN + 25000ULL;
+   ev[3].kind = 1; ev[3].cmd = RFU_TCMD_SEND_DATA; ev[3].plen = 2;
+   ev[3].params[0] = (4u << 8);
+   ev[3].params[1] = 0x5678EF01u;
+   ev[4].console = 0; ev[4].tick = 3ULL * LINK_GBA_FRAME_SPAN + 45000ULL;
+   ev[4].kind = 1; ev[4].cmd = RFU_TCMD_RECV_DATA;
+   rfu_net_run_frame(&net, ev, 5, NET_ORDER_LOWEST, false);
+
+   rfu_con_enter(&net, 0);
+   check("3rd-console renumber preserves host state & updates seat=1, peers=3",
+         rfu_get_state() == RFU_TSTATE_HOST &&
+         rfu_get_link_bus()->self_id == 1 &&
+         rfu_get_link_bus()->peers == 3u);
+   rfu_con_leave(&net, 0);
+
+   rfu_con_enter(&net, 1);
+   check("3rd-console renumber preserves client state & updates seat=2, peers=3",
+         rfu_get_state() == RFU_TSTATE_CLIENT &&
+         rfu_get_link_bus()->self_id == 2 &&
+         rfu_get_link_bus()->peers == 3u);
+   rfu_con_leave(&net, 1);
+
+   rfu_con_enter(&net, 2);
+   check("3rd bystander console stays IDLE without disrupting session",
+         rfu_get_state() == RFU_TSTATE_IDLE);
+   rfu_con_leave(&net, 2);
+
+   check("Host & client exchanged packets cleanly after (0,1)->(1,2) renumber",
+         ev[2].resp_len == 2 && ev[2].resp[0] == 4u && ev[2].resp[1] == 0xABCD1234u &&
+         ev[4].resp_len == 2 && ev[4].resp[0] == (4u << 8) && ev[4].resp[1] == 0x5678EF01u);
+
+   /* Also verify 3rd console leaving (peers=2) preserves session, and peers<2 disconnects */
+   net.slots[2].cabled = false; net.slots[2].self_id = -1; net.slots[2].peers = 0;
+   net.slots[0].self_id = 0; net.slots[0].peers = 2;
+   net.slots[0].pending_wake = RETRO_LINK_WAKE_TOPOLOGY;
+   net.slots[1].self_id = 1; net.slots[1].peers = 2;
+   net.slots[1].pending_wake = RETRO_LINK_WAKE_TOPOLOGY;
+   rfu_net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST, false);
+
+   rfu_con_enter(&net, 1);
+   check("3rd-console leave (peers=2) still preserves active wireless session",
+         rfu_get_state() == RFU_TSTATE_CLIENT);
+   rfu_con_leave(&net, 1);
+
+   /* Drop to peers=1 -> must disconnect via rfu_net_disconnect(-1) */
+   net.slots[0].peers = 1; net.slots[0].pending_wake = RETRO_LINK_WAKE_TOPOLOGY;
+   net.slots[1].peers = 1; net.slots[1].pending_wake = RETRO_LINK_WAKE_TOPOLOGY;
+   rfu_net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST, false);
+
+   rfu_con_enter(&net, 1);
+   check("peers < 2 disconnects client to RFU_STATE_IDLE",
+         rfu_get_state() == RFU_TSTATE_IDLE);
+   rfu_con_leave(&net, 1);
+   rfu_con_enter(&net, 0);
+   {
+      struct rfu_net_event acc;
+      memset(&acc, 0, sizeof(acc));
+      acc.cmd = 0x1Au; /* RFU_CMD_HOST_ACCEPT */
+      rfu_test_spi_cmd(&acc);
+      check("peers < 2 clears host connected client slots",
+            acc.resp_len == 0);
+   }
+   rfu_con_leave(&net, 0);
+   if (net.breaches)
+      printf("  [renumber] last_breach=%s (breaches=%u)\n",
+             net.last_breach ? net.last_breach : "none", net.breaches);
+   check("3rd-console renumber test zero breaches", net.breaches == 0);
+   rfu_net_close_all(&net);
+}
+
+static void test_rfu2_release_disconnects(void)
+{
+   static struct rfu_net_bus net;
+   struct rfu_net_event ev[4];
+   u16 hdev;
+
+   rfu_net_init_bus(&net, 2, 2);
+   rfu_net_open_all(&net);
+
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 100ULL; ev[0].kind = 0;
+   ev[1].console = 1; ev[1].tick = 100ULL; ev[1].kind = 0;
+   rfu_net_run_frame(&net, ev, 2, NET_ORDER_LOWEST, false);
+
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = LINK_GBA_FRAME_SPAN + 1000ULL;
+   ev[0].kind = 1; ev[0].cmd = RFU_TCMD_HOST_START;
+   rfu_net_run_frame(&net, ev, 1, NET_ORDER_LOWEST, true);
+
+   rfu_con_enter(&net, 0);
+   hdev = rfu_get_host_devid();
+   rfu_con_leave(&net, 0);
+
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 1; ev[0].tick = 2ULL * LINK_GBA_FRAME_SPAN + 10000ULL;
+   ev[0].kind = 1; ev[0].cmd = RFU_TCMD_CONNECT; ev[0].plen = 1;
+   ev[0].params[0] = hdev;
+   rfu_net_run_frame(&net, ev, 1, NET_ORDER_LOWEST, false);
+
+   rfu_con_enter(&net, 1);
+   check("Connected before WAKE_DETACHED", rfu_get_state() == RFU_TSTATE_CLIENT);
+   rfu_con_leave(&net, 1);
+
+   net.slots[0].detached = true;
+   net.slots[1].detached = true;
+   rfu_net_begin_frame(&net, NET_ORDER_LOWEST);
+   rfu_net_end_frame(&net, NET_ORDER_LOWEST, false);
+
+   rfu_con_enter(&net, 1);
+   check("WAKE_DETACHED runs rfu_net_disconnect(-1) -> RFU_STATE_IDLE",
+         rfu_get_state() == RFU_TSTATE_IDLE);
+   rfu_con_leave(&net, 1);
+   check("WAKE_DETACHED zero breaches", net.breaches == 0);
+   rfu_net_close_all(&net);
+}
+
+static void rfu_test_run_all(void)
+{
+   test_rfu2_devid_uniqueness_lockstep();
+   test_rfu2_full_session_exchange();
+   test_rfu2_survives_third_console_renumber();
+   test_rfu2_release_disconnects();
 }
