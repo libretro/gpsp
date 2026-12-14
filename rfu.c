@@ -602,6 +602,10 @@ static s32 rfu_process_command() {
       for (j = 0; j < (dlen + 3) / 4; j++)
         rfu_buf[cnt++] = leupack32(&rfu_client.pkts[0].hdata[j*4]);
 
+      // (Bytes past the packet are zero, not whatever the slot held before)
+      if (dlen & 3)
+        rfu_buf[cnt - 1] &= 0xFFFFFFFFu >> (8 * (4 - (dlen & 3)));
+
       // Move to the next packet
       memmove(&rfu_client.pkts[0], &rfu_client.pkts[1],
               sizeof(rfu_client.pkts[0]) * (RFU_PKT_QUEUE_SIZE - 1));
