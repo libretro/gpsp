@@ -19,6 +19,7 @@
 
 #include "common.h"
 #include "link_bus.h"
+#include "link_sio.h"
 
 // Per-peer packet queue depth, sized for TCP bursts without dropping frames.
 // The queues are rings (a power of two): packets are written once, where
@@ -47,6 +48,10 @@
 #define RFU_POLL_CYCLES    4096
 #define RFU_AIR_CYCLES     4096
 #define RFU_PENDING_TX_MAX 16
+
+#define RFU_STATE_KEY         "rfu-state"
+#define RFU_STATE_VERSION     1u
+#define RFU_STATE_HEADER_SIZE 130u
 
 // Debug print logic:
 #ifdef RFU_DEBUG
@@ -1800,5 +1805,712 @@ u16 rfu_get_client_host_devid(void) {
 
 const struct link_bus_state *rfu_get_link_bus(void) {
   return &rfu_bus;
+}
+
+static void rfu_clear_session_fields(struct rfu_ctx *ctx) {
+  link_bus_forget(&ctx->bus);
+  ctx->prev_data = 0u;
+  ctx->comstate = RFU_COMSTATE_RESET;
+  ctx->cnt = 0u;
+  ctx->state = RFU_STATE_IDLE;
+  memset(ctx->buf, 0, sizeof(ctx->buf));
+  ctx->cmd = 0u;
+  ctx->plen = 0u;
+  ctx->timeout_cycles = 0u;
+  ctx->resp_timeout = 0u;
+  ctx->late_cycles = 0u;
+  ctx->poll_cycles = 0u;
+  ctx->timeout = RFU_DEF_TIMEOUT;
+  ctx->rtx_max = RFU_DEF_RTXMAX;
+  ctx->node_id = 0u;
+  ctx->node_id_has_seat = false;
+  memset(&ctx->tx_buf, 0, sizeof(ctx->tx_buf));
+  memset(&ctx->host, 0, sizeof(ctx->host));
+  memset(&ctx->client, 0, sizeof(ctx->client));
+  memset(ctx->peer_bcst, 0, sizeof(ctx->peer_bcst));
+  ctx->next_sync_tick = 0ULL;
+  ctx->had_initial_topo = false;
+  ctx->in_transfer = false;
+  ctx->pending_send = false;
+  memset(ctx->pending_tx, 0, sizeof(ctx->pending_tx));
+  ctx->pending_tx_count = 0u;
+}
+
+static bool rfu_find_bin(const u8 *src, const uint8_t **out_data,
+                         unsigned *out_len, bool *out_found) {
+  unsigned doclen;
+  const u8 *p;
+  unsigned bufsz;
+  unsigned hdr_off;
+
+  *out_data = NULL;
+  *out_len = 0u;
+  *out_found = false;
+
+  if (!src)
+    return false;
+
+  doclen = bson_read_u32(src);
+  if (doclen < 5u)
+    return false;
+
+  p = bson_find_key(src, RFU_STATE_KEY);
+  if (!p)
+    return true;
+
+  *out_found = true;
+  if (!bson_contains_key(src, RFU_STATE_KEY, BSON_TYPE_BIN))
+    return false;
+
+  if (p < src + 4 || (unsigned)(p - src) > doclen ||
+      doclen - (unsigned)(p - src) < 5u)
+    return false;
+
+  bufsz = bson_read_u32(p);
+  hdr_off = (unsigned)((p + 5) - src);
+  if (hdr_off > doclen || bufsz > doclen - hdr_off)
+    return false;
+
+  *out_data = (const uint8_t *)(p + 5);
+  *out_len = bufsz;
+  return true;
+}
+
+static bool rfu_unpack_state(const uint8_t *data, unsigned len,
+                             struct rfu_ctx *ctx) {
+  const uint8_t *rp;
+  unsigned rem;
+  u8 version;
+  uint64_t bus_now;
+  uint64_t bus_frame_edge;
+  uint64_t bus_frame_end;
+  uint64_t bus_pub_safe;
+  int32_t bus_self_id;
+  uint32_t bus_peers;
+  u8 bus_frame_edge_known;
+  uint64_t next_sync_tick;
+  u8 had_initial_topo;
+  u8 pending_send;
+  u32 prev_data;
+  u32 comstate;
+  u32 cnt;
+  u32 state;
+  u8 cmd;
+  u8 plen;
+  u16 active_len;
+  u32 timeout_cycles;
+  u32 resp_timeout;
+  u32 late_cycles;
+  u32 poll_cycles;
+  u8 timeout;
+  u8 rtx_max;
+  u16 node_id;
+  u8 node_id_has_seat;
+  u8 tx_blen;
+  unsigned tx_words;
+  u16 host_devid;
+  u8 host_tx_ttl;
+  u32 host_bdata[6];
+  u16 client_devid;
+  u16 client_clnum;
+  u16 client_host_id;
+  u16 client_host_devid;
+  u8 client_frame_reads;
+  const uint8_t *buf_ptr;
+  const uint8_t *tx_ptr;
+  const uint8_t *host_ptr;
+  const uint8_t *cli_ptr;
+  const uint8_t *bcst_ptr;
+  const uint8_t *ptx_ptr;
+  const uint8_t *q_ptr;
+  size_t q_rem;
+  size_t q_consumed;
+  u8 client_pkt_count;
+  u8 bcst_count;
+  u8 ptx_count;
+  uint32_t seen_slots;
+  unsigned i;
+  unsigned c;
+  unsigned p;
+
+  if (!data || len < RFU_STATE_HEADER_SIZE)
+    return false;
+
+  rp = data;
+  rem = len;
+
+  version = link_take8(&rp);
+  if (version != RFU_STATE_VERSION)
+    return false;
+
+  bus_now = link_take64(&rp);
+  bus_frame_edge = link_take64(&rp);
+  bus_frame_end = link_take64(&rp);
+  bus_pub_safe = link_take64(&rp);
+  bus_self_id = (int32_t)link_take32(&rp);
+  bus_peers = link_take32(&rp);
+  bus_frame_edge_known = link_take8(&rp);
+  if (bus_self_id < -1 || bus_self_id >= MAX_RFU_PEERS ||
+      bus_peers > MAX_RFU_PEERS || bus_frame_edge_known > 1u ||
+      (bus_self_id >= 0 && (uint32_t)bus_self_id >= bus_peers))
+    return false;
+
+  next_sync_tick = link_take64(&rp);
+  had_initial_topo = link_take8(&rp);
+  pending_send = link_take8(&rp);
+  if (had_initial_topo > 1u || pending_send > 1u)
+    return false;
+
+  prev_data = link_take32(&rp);
+  comstate = link_take32(&rp);
+  cnt = link_take32(&rp);
+  state = link_take32(&rp);
+  cmd = link_take8(&rp);
+  plen = link_take8(&rp);
+  active_len = link_take16(&rp);
+
+  if (comstate > RFU_COMSTATE_WAITRESP ||
+      state > RFU_STATE_CLIENT ||
+      cnt > 255u ||
+      active_len > 255u)
+    return false;
+
+  if (comstate == RFU_COMSTATE_WAITDAT) {
+    if (plen == 0u || cnt >= plen || active_len < cnt)
+      return false;
+  } else if (comstate == RFU_COMSTATE_RESPCMD) {
+    if (cnt != 0u || active_len != plen)
+      return false;
+  } else if (comstate == RFU_COMSTATE_RESPDAT ||
+             comstate == RFU_COMSTATE_WAITRESP) {
+    if (plen == 0u || cnt >= plen || active_len != plen)
+      return false;
+  }
+
+  timeout_cycles = link_take32(&rp);
+  resp_timeout = link_take32(&rp);
+  late_cycles = link_take32(&rp);
+  poll_cycles = link_take32(&rp);
+  timeout = link_take8(&rp);
+  rtx_max = link_take8(&rp);
+  node_id = link_take16(&rp);
+  node_id_has_seat = link_take8(&rp);
+  if (node_id_has_seat > 1u)
+    return false;
+
+  tx_blen = link_take8(&rp);
+  if (tx_blen > 127u)
+    return false;
+  tx_words = ((unsigned)tx_blen + 3u) >> 2;
+  if (tx_words > 23u)
+    tx_words = 23u;
+
+  host_devid = link_take16(&rp);
+  host_tx_ttl = link_take8(&rp);
+  for (i = 0u; i < 6u; i++)
+    host_bdata[i] = link_take32(&rp);
+
+  client_devid = link_take16(&rp);
+  client_clnum = link_take16(&rp);
+  client_host_id = link_take16(&rp);
+  client_host_devid = link_take16(&rp);
+  client_frame_reads = link_take8(&rp);
+  if (client_clnum >= 4u)
+    return false;
+
+  rem -= RFU_STATE_HEADER_SIZE;
+
+  if (rem < ((unsigned)active_len + tx_words) * 4u)
+    return false;
+  buf_ptr = rp;
+  rp += (unsigned)active_len * 4u;
+  tx_ptr = rp;
+  rp += tx_words * 4u;
+  rem -= ((unsigned)active_len + tx_words) * 4u;
+
+  host_ptr = rp;
+  for (c = 0u; c < 4u; c++) {
+    u16 c_devid;
+    u8 pkt_count;
+    if (rem < 15u)
+      return false;
+    (void)link_take16(&rp); /* client_id */
+    (void)link_take16(&rp); /* node_id */
+    c_devid = link_take16(&rp);
+    (void)link_take16(&rp); /* clttl */
+    (void)link_take8(&rp);  /* qmin */
+    (void)link_take8(&rp);  /* qreads */
+    (void)link_take8(&rp);  /* qowed */
+    (void)link_take16(&rp); /* recent */
+    (void)link_take8(&rp);  /* slack */
+    pkt_count = link_take8(&rp);
+    rem -= 15u;
+
+    if (pkt_count > RFU_PKT_QUEUE_SIZE)
+      return false;
+    if (c_devid == 0u && pkt_count != 0u)
+      return false;
+
+    for (p = 0u; p < pkt_count; p++) {
+      u8 dlen;
+      if (rem < 1u)
+        return false;
+      dlen = link_take8(&rp);
+      rem -= 1u;
+      if (dlen < 1u || dlen > 16u || (unsigned)dlen > rem)
+        return false;
+      rp += dlen;
+      rem -= dlen;
+    }
+  }
+
+  if (rem < 1u)
+    return false;
+  cli_ptr = rp;
+  client_pkt_count = link_take8(&rp);
+  rem -= 1u;
+  if (client_pkt_count > RFU_PKT_QUEUE_SIZE)
+    return false;
+  for (p = 0u; p < client_pkt_count; p++) {
+    u16 hblen;
+    if (rem < 2u)
+      return false;
+    hblen = link_take16(&rp);
+    rem -= 2u;
+    if (hblen < 1u || hblen > sizeof(ctx->client.pkts[0].hdata) ||
+        (unsigned)hblen > rem)
+      return false;
+    rp += hblen;
+    rem -= hblen;
+  }
+
+  if (rem < 1u)
+    return false;
+  bcst_ptr = rp;
+  bcst_count = link_take8(&rp);
+  rem -= 1u;
+  if (bcst_count > MAX_RFU_PEERS)
+    return false;
+  seen_slots = 0u;
+  for (i = 0u; i < bcst_count; i++) {
+    u8 slot;
+    if (rem < 28u)
+      return false;
+    slot = link_take8(&rp);
+    if (slot >= MAX_RFU_PEERS || (seen_slots & ((uint32_t)1u << slot)) != 0u)
+      return false;
+    seen_slots |= ((uint32_t)1u << slot);
+    rp += 27u;
+    rem -= 28u;
+  }
+
+  if (rem < 1u)
+    return false;
+  ptx_ptr = rp;
+  ptx_count = link_take8(&rp);
+  rem -= 1u;
+  if (ptx_count > RFU_PENDING_TX_MAX)
+    return false;
+  for (i = 0u; i < ptx_count; i++) {
+    u16 mlen;
+    if (rem < 2u)
+      return false;
+    mlen = link_take16(&rp);
+    rem -= 2u;
+    if (mlen > LINK_BUS_MAX_MSG || (unsigned)mlen > rem)
+      return false;
+    rp += mlen;
+    rem -= mlen;
+  }
+
+  q_ptr = rp;
+  q_rem = (size_t)rem;
+  q_consumed = 0u;
+  if (!link_bus_load_queues(NULL, q_ptr, q_rem, &q_consumed))
+    return false;
+  if (q_consumed != q_rem)
+    return false;
+
+  if (!ctx)
+    return true;
+
+  /* Commit validated state into ctx without touching bus handle/iface/attached. */
+  ctx->bus.now = bus_now;
+  ctx->bus.frame_edge = bus_frame_edge;
+  ctx->bus.frame_end = bus_frame_end;
+  ctx->bus.published_safe_until = bus_pub_safe;
+  ctx->bus.self_id = (int)bus_self_id;
+  ctx->bus.peers = (unsigned)bus_peers;
+  ctx->bus.frame_edge_known = (bus_frame_edge_known != 0u);
+  ctx->bus.grant = RETRO_LINK_UNBOUNDED;
+  ctx->bus.reported_local = 0ULL;
+  ctx->bus.reported_local_known = false;
+  ctx->bus.frame_phase = LINK_PHASE_AT_EDGE;
+
+  ctx->next_sync_tick = next_sync_tick;
+  ctx->had_initial_topo = (had_initial_topo != 0u);
+  ctx->in_transfer = false;
+  ctx->pending_send = (pending_send != 0u);
+
+  ctx->prev_data = prev_data;
+  ctx->comstate = comstate;
+  ctx->cnt = cnt;
+  ctx->state = state;
+  ctx->cmd = cmd;
+  ctx->plen = plen;
+  ctx->timeout_cycles = timeout_cycles;
+  ctx->resp_timeout = resp_timeout;
+  ctx->late_cycles = late_cycles;
+  ctx->poll_cycles = poll_cycles;
+  ctx->timeout = timeout;
+  ctx->rtx_max = rtx_max;
+  ctx->node_id = node_id;
+  ctx->node_id_has_seat = (node_id_has_seat != 0u);
+
+  memset(ctx->buf, 0, sizeof(ctx->buf));
+  rp = buf_ptr;
+  for (i = 0u; i < (unsigned)active_len; i++)
+    ctx->buf[i] = link_take32(&rp);
+
+  memset(&ctx->tx_buf, 0, sizeof(ctx->tx_buf));
+  ctx->tx_buf.blen = tx_blen;
+  rp = tx_ptr;
+  for (i = 0u; i < tx_words; i++)
+    ctx->tx_buf.buf[i] = link_take32(&rp);
+
+  memset(&ctx->host, 0, sizeof(ctx->host));
+  ctx->host.devid = host_devid;
+  ctx->host.tx_ttl = host_tx_ttl;
+  for (i = 0u; i < 6u; i++)
+    ctx->host.bdata[i] = host_bdata[i];
+
+  rp = host_ptr;
+  for (c = 0u; c < 4u; c++) {
+    u8 pkt_count;
+    ctx->host.clients[c].client_id = link_take16(&rp);
+    ctx->host.clients[c].node_id = link_take16(&rp);
+    ctx->host.clients[c].devid = link_take16(&rp);
+    ctx->host.clients[c].clttl = link_take16(&rp);
+    ctx->host.clients[c].qmin = link_take8(&rp);
+    ctx->host.clients[c].qreads = link_take8(&rp);
+    ctx->host.clients[c].qowed = link_take8(&rp);
+    ctx->host.clients[c].recent = link_take16(&rp);
+    ctx->host.clients[c].slack = link_take8(&rp);
+    pkt_count = link_take8(&rp);
+    ctx->host.clients[c].qhead = 0u;
+    ctx->host.clients[c].qcount = pkt_count;
+    for (p = 0u; p < pkt_count; p++) {
+      u8 dlen = link_take8(&rp);
+      ctx->host.clients[c].pkts[p].datalen = dlen;
+      memcpy(ctx->host.clients[c].pkts[p].data, rp, dlen);
+      rp += dlen;
+    }
+  }
+
+  memset(&ctx->client, 0, sizeof(ctx->client));
+  ctx->client.devid = client_devid;
+  ctx->client.clnum = client_clnum;
+  ctx->client.host_id = client_host_id;
+  ctx->client.host_devid = client_host_devid;
+  ctx->client.frame_reads = client_frame_reads;
+
+  ctx->client.qhead = 0u;
+  ctx->client.qcount = client_pkt_count;
+  rp = cli_ptr + 1u;
+  for (p = 0u; p < client_pkt_count; p++) {
+    u16 hblen = link_take16(&rp);
+    ctx->client.pkts[p].hblen = hblen;
+    memcpy(ctx->client.pkts[p].hdata, rp, hblen);
+    rp += hblen;
+  }
+
+  memset(ctx->peer_bcst, 0, sizeof(ctx->peer_bcst));
+  rp = bcst_ptr + 1u;
+  for (i = 0u; i < bcst_count; i++) {
+    u8 slot = link_take8(&rp);
+    ctx->peer_bcst[slot].valid = 1u;
+    ctx->peer_bcst[slot].ttl = link_take8(&rp);
+    ctx->peer_bcst[slot].device_id = link_take16(&rp);
+    for (p = 0u; p < 6u; p++)
+      ctx->peer_bcst[slot].data[p] = link_take32(&rp);
+  }
+
+  memset(ctx->pending_tx, 0, sizeof(ctx->pending_tx));
+  ctx->pending_tx_count = ptx_count;
+  rp = ptx_ptr + 1u;
+  for (i = 0u; i < ptx_count; i++) {
+    u16 mlen = link_take16(&rp);
+    ctx->pending_tx[i].len = mlen;
+    if (mlen > 0u) {
+      memcpy(ctx->pending_tx[i].msg, rp, mlen);
+      rp += mlen;
+    }
+  }
+
+  link_bus_load_queues(&ctx->bus, q_ptr, q_rem, &q_consumed);
+  return true;
+}
+
+bool rfu_check_savestate(const u8 *src) {
+  const uint8_t *data;
+  unsigned len;
+  bool found;
+
+  if (!rfu_find_bin(src, &data, &len, &found))
+    return false;
+  if (!found)
+    return true;
+  return rfu_unpack_state(data, len, NULL);
+}
+
+bool rfu_read_savestate(const u8 *src) {
+  const uint8_t *data;
+  unsigned len;
+  bool found;
+
+  if (!rfu_find_bin(src, &data, &len, &found))
+    return false;
+  if (!found) {
+    rfu_clear_session_fields(g_rfu_active);
+    return true;
+  }
+  return rfu_unpack_state(data, len, g_rfu_active);
+}
+
+unsigned rfu_write_savestate(u8 *dst, unsigned max_bytes) {
+  const struct rfu_ctx *ctx = g_rfu_active;
+  u16 active_len;
+  u8 tx_blen;
+  unsigned tx_words;
+  u8 host_pkt_cnt[4];
+  u8 cli_pkt_cnt;
+  u8 bcst_cnt;
+  u8 ptx_cnt;
+  size_t q_bytes;
+  unsigned payload_len;
+  unsigned total_len;
+  uint8_t *wp;
+  size_t q_written;
+  unsigned i;
+  unsigned c;
+  unsigned p;
+
+  if (!ctx || !dst)
+    return 0u;
+  if (link_sio_is_attached())
+    return 0u;
+  if (!ctx->bus.attached &&
+      ctx->comstate == RFU_COMSTATE_RESET &&
+      ctx->state == RFU_STATE_IDLE &&
+      ctx->bus.queue_count == 0u &&
+      ctx->bus.held_count == 0u &&
+      ctx->pending_tx_count == 0u)
+    return 0u;
+
+  if (ctx->bus.self_id < -1 || ctx->bus.self_id >= MAX_RFU_PEERS ||
+      ctx->bus.peers > MAX_RFU_PEERS ||
+      ctx->comstate > RFU_COMSTATE_WAITRESP ||
+      ctx->state > RFU_STATE_CLIENT ||
+      ctx->client.clnum >= 4u ||
+      ctx->pending_tx_count > RFU_PENDING_TX_MAX ||
+      ctx->bus.queue_count > LINK_BUS_MAX_QUEUED ||
+      ctx->bus.held_count > LINK_BUS_MAX_HELD)
+    return 0u;
+
+  if (ctx->comstate == RFU_COMSTATE_WAITDAT)
+    active_len = (u16)MIN(ctx->cnt, 255u);
+  else if (ctx->comstate == RFU_COMSTATE_RESPCMD ||
+           ctx->comstate == RFU_COMSTATE_RESPDAT ||
+           ctx->comstate == RFU_COMSTATE_WAITRESP)
+    active_len = (u16)ctx->plen;
+  else
+    active_len = 0u;
+
+  tx_blen = ctx->tx_buf.blen;
+  if (tx_blen > 127u)
+    return 0u;
+  tx_words = ((unsigned)tx_blen + 3u) >> 2;
+  if (tx_words > 23u)
+    tx_words = 23u;
+
+  payload_len = RFU_STATE_HEADER_SIZE + ((unsigned)active_len + tx_words) * 4u;
+
+  for (c = 0u; c < 4u; c++) {
+    u8 qcnt = ctx->host.clients[c].qcount;
+    u8 qhead = ctx->host.clients[c].qhead;
+    if (qcnt > RFU_PKT_QUEUE_SIZE)
+      return 0u;
+    payload_len += 15u;
+    for (p = 0u; p < qcnt; p++) {
+      unsigned idx = ((unsigned)qhead + p) & RFU_PKT_QUEUE_MASK;
+      u32 dlen = ctx->host.clients[c].pkts[idx].datalen;
+      if (dlen < 1u || dlen > 16u || ctx->host.clients[c].devid == 0u)
+        return 0u;
+      payload_len += 1u + (unsigned)dlen;
+    }
+    host_pkt_cnt[c] = qcnt;
+  }
+
+  if (ctx->client.qcount > RFU_PKT_QUEUE_SIZE)
+    return 0u;
+  cli_pkt_cnt = ctx->client.qcount;
+  payload_len += 1u;
+  for (p = 0u; p < cli_pkt_cnt; p++) {
+    unsigned idx = ((unsigned)ctx->client.qhead + p) & RFU_PKT_QUEUE_MASK;
+    u16 hblen = ctx->client.pkts[idx].hblen;
+    if (hblen < 1u || hblen > sizeof(ctx->client.pkts[idx].hdata))
+      return 0u;
+    payload_len += 2u + (unsigned)hblen;
+  }
+
+  bcst_cnt = 0u;
+  payload_len += 1u;
+  for (i = 0u; i < MAX_RFU_PEERS; i++) {
+    if (ctx->peer_bcst[i].valid) {
+      bcst_cnt++;
+      payload_len += 28u;
+    }
+  }
+
+  ptx_cnt = ctx->pending_tx_count;
+  payload_len += 1u;
+  for (i = 0u; i < ptx_cnt; i++) {
+    u16 mlen = ctx->pending_tx[i].len;
+    if (mlen > LINK_BUS_MAX_MSG)
+      return 0u;
+    payload_len += 2u + (unsigned)mlen;
+  }
+
+  q_bytes = 4u;
+  for (i = 0u; i < ctx->bus.queue_count; i++) {
+    if (ctx->bus.queue[i].len > LINK_BUS_MAX_MSG)
+      return 0u;
+    q_bytes += 14u + (size_t)ctx->bus.queue[i].len;
+  }
+  for (i = 0u; i < ctx->bus.held_count; i++) {
+    if (ctx->bus.held[i].len > LINK_BUS_MAX_MSG)
+      return 0u;
+    q_bytes += 14u + (size_t)ctx->bus.held[i].len;
+  }
+  payload_len += (unsigned)q_bytes;
+
+  total_len = 1u + (unsigned)sizeof(RFU_STATE_KEY) + 4u + 1u + payload_len;
+  if (total_len > max_bytes)
+    return 0u;
+
+  wp = dst;
+  *wp++ = BSON_TYPE_BIN;
+  memcpy(wp, RFU_STATE_KEY, sizeof(RFU_STATE_KEY));
+  wp += sizeof(RFU_STATE_KEY);
+  link_put32(&wp, (uint32_t)payload_len);
+  *wp++ = 0u;
+
+  link_put8(&wp, RFU_STATE_VERSION);
+  link_put64(&wp, ctx->bus.now);
+  link_put64(&wp, ctx->bus.frame_edge);
+  link_put64(&wp, ctx->bus.frame_end);
+  link_put64(&wp, ctx->bus.published_safe_until);
+  link_put32(&wp, (uint32_t)(int32_t)ctx->bus.self_id);
+  link_put32(&wp, (uint32_t)ctx->bus.peers);
+  link_put8(&wp, ctx->bus.frame_edge_known ? 1u : 0u);
+
+  link_put64(&wp, ctx->next_sync_tick);
+  link_put8(&wp, ctx->had_initial_topo ? 1u : 0u);
+  link_put8(&wp, ctx->pending_send ? 1u : 0u);
+
+  link_put32(&wp, ctx->prev_data);
+  link_put32(&wp, ctx->comstate);
+  link_put32(&wp, ctx->cnt);
+  link_put32(&wp, ctx->state);
+  link_put8(&wp, ctx->cmd);
+  link_put8(&wp, ctx->plen);
+  link_put16(&wp, active_len);
+
+  link_put32(&wp, ctx->timeout_cycles);
+  link_put32(&wp, ctx->resp_timeout);
+  link_put32(&wp, ctx->late_cycles);
+  link_put32(&wp, ctx->poll_cycles);
+  link_put8(&wp, ctx->timeout);
+  link_put8(&wp, ctx->rtx_max);
+  link_put16(&wp, ctx->node_id);
+  link_put8(&wp, ctx->node_id_has_seat ? 1u : 0u);
+
+  link_put8(&wp, tx_blen);
+
+  link_put16(&wp, ctx->host.devid);
+  link_put8(&wp, ctx->host.tx_ttl);
+  for (i = 0u; i < 6u; i++)
+    link_put32(&wp, ctx->host.bdata[i]);
+
+  link_put16(&wp, ctx->client.devid);
+  link_put16(&wp, ctx->client.clnum);
+  link_put16(&wp, ctx->client.host_id);
+  link_put16(&wp, ctx->client.host_devid);
+  link_put8(&wp, ctx->client.frame_reads);
+
+  for (i = 0u; i < (unsigned)active_len; i++)
+    link_put32(&wp, ctx->buf[i]);
+  for (i = 0u; i < tx_words; i++)
+    link_put32(&wp, ctx->tx_buf.buf[i]);
+
+  for (c = 0u; c < 4u; c++) {
+    link_put16(&wp, ctx->host.clients[c].client_id);
+    link_put16(&wp, ctx->host.clients[c].node_id);
+    link_put16(&wp, ctx->host.clients[c].devid);
+    link_put16(&wp, ctx->host.clients[c].clttl);
+    link_put8(&wp, ctx->host.clients[c].qmin);
+    link_put8(&wp, ctx->host.clients[c].qreads);
+    link_put8(&wp, ctx->host.clients[c].qowed);
+    link_put16(&wp, ctx->host.clients[c].recent);
+    link_put8(&wp, ctx->host.clients[c].slack);
+    link_put8(&wp, host_pkt_cnt[c]);
+    {
+      u8 qhead = ctx->host.clients[c].qhead;
+      for (p = 0u; p < host_pkt_cnt[c]; p++) {
+        unsigned idx = ((unsigned)qhead + p) & RFU_PKT_QUEUE_MASK;
+        u32 dlen = ctx->host.clients[c].pkts[idx].datalen;
+        link_put8(&wp, (u8)dlen);
+        memcpy(wp, ctx->host.clients[c].pkts[idx].data, dlen);
+        wp += dlen;
+      }
+    }
+  }
+
+  link_put8(&wp, cli_pkt_cnt);
+  for (p = 0u; p < cli_pkt_cnt; p++) {
+    unsigned idx = ((unsigned)ctx->client.qhead + p) & RFU_PKT_QUEUE_MASK;
+    u16 hblen = ctx->client.pkts[idx].hblen;
+    link_put16(&wp, hblen);
+    memcpy(wp, ctx->client.pkts[idx].hdata, hblen);
+    wp += hblen;
+  }
+
+  link_put8(&wp, bcst_cnt);
+  for (i = 0u; i < MAX_RFU_PEERS; i++) {
+    if (ctx->peer_bcst[i].valid) {
+      link_put8(&wp, (u8)i);
+      link_put8(&wp, ctx->peer_bcst[i].ttl);
+      link_put16(&wp, ctx->peer_bcst[i].device_id);
+      for (p = 0u; p < 6u; p++)
+        link_put32(&wp, ctx->peer_bcst[i].data[p]);
+    }
+  }
+
+  link_put8(&wp, ptx_cnt);
+  for (i = 0u; i < ptx_cnt; i++) {
+    u16 mlen = ctx->pending_tx[i].len;
+    link_put16(&wp, mlen);
+    if (mlen > 0u) {
+      memcpy(wp, ctx->pending_tx[i].msg, mlen);
+      wp += mlen;
+    }
+  }
+
+  q_written = link_bus_save_queues(&ctx->bus, wp, q_bytes);
+  if (q_written != q_bytes)
+    return 0u;
+  wp += q_written;
+
+  return (unsigned)(wp - dst);
 }
 

@@ -27,7 +27,14 @@
 #define LINK_SIO_NORM_32_2M     256u
 #define LINK_SIO_FALLBACK_CYC   512u
 
+#define LINK_SIO_STATE_KEY          "link-sio"
+#define LINK_SIO_STATE_VERSION      1u
+#define LINK_SIO_STATE_HEADER_SIZE  172u
+#define LINK_SIO_SAVE_MSG_BYTES     16u
+#define LINK_SIO_STATE_ENTRY_SIZE   30u
+
 static struct link_sio_ctx g_link_sio;
+static struct link_sio_ctx *g_link_sio_active = &g_link_sio;
 
 /* GBA hardware Multiplayer duration in 16,777,216 Hz cycles:
  * N * 18 bits at {9600, 38400, 57600, 115200} bps, plus 512-cycle timeout
@@ -1137,62 +1144,490 @@ bool link_sio_ctx_update(struct link_sio_ctx *ctx, unsigned completed_cycles)
    return irq_raised;
 }
 
+static bool link_sio_find_bin(const u8 *src, const uint8_t **out_data,
+      unsigned *out_len, bool *out_found)
+{
+   unsigned doclen;
+   const u8 *p;
+   unsigned bufsz;
+   unsigned hdr_off;
+
+   *out_data  = NULL;
+   *out_len   = 0u;
+   *out_found = false;
+
+   if (!src)
+      return false;
+
+   doclen = bson_read_u32(src);
+   if (doclen < 5u)
+      return false;
+
+   p = bson_find_key(src, LINK_SIO_STATE_KEY);
+   if (!p)
+      return true;
+
+   *out_found = true;
+   if (!bson_contains_key(src, LINK_SIO_STATE_KEY, BSON_TYPE_BIN))
+      return false;
+
+   if (p < src + 4 || (unsigned)(p - src) > doclen ||
+       doclen - (unsigned)(p - src) < 5u)
+      return false;
+
+   bufsz = bson_read_u32(p);
+   hdr_off = (unsigned)((p + 5) - src);
+   if (bufsz > doclen - hdr_off)
+      return false;
+
+   *out_data = (const uint8_t *)(p + 5);
+   *out_len  = bufsz;
+   return true;
+}
+
+static bool link_sio_unpack_state(const uint8_t *data, unsigned len,
+      struct link_sio_ctx *ctx)
+{
+   const uint8_t *rp;
+   uint8_t version;
+   uint64_t bus_now;
+   uint64_t bus_frame_edge;
+   uint64_t bus_frame_end;
+   uint64_t bus_pub_safe;
+   int32_t bus_self_id;
+   uint32_t bus_peers;
+   uint8_t bus_frame_edge_known;
+   uint16_t qcount;
+   uint16_t hcount;
+   uint64_t sync_grain;
+   uint64_t next_sync_tick;
+   uint64_t active_until;
+   uint64_t next_state_announce;
+   uint64_t last_state_stamp;
+   uint64_t pending_tick;
+   uint64_t finish_tick;
+   uint64_t word_ready_tick;
+   uint32_t state_generation;
+   uint32_t normal_data[4];
+   int32_t known_self_id;
+   uint32_t known_peers;
+   uint16_t multi_data[4];
+   uint16_t siocnt_written;
+   uint16_t rcnt_written;
+   uint8_t mode;
+   uint8_t lines;
+   uint8_t peer_modes[4];
+   uint8_t peer_modes_seen;
+   uint8_t peer_lines[4];
+   uint8_t peer_lines_seen;
+   uint8_t peer_cartridges_seen;
+   uint8_t peer_mode_acks;
+   uint8_t peer_line_acks;
+   uint8_t received_mask;
+   uint8_t pending_action_flags;
+   uint8_t lines_published;
+   uint8_t pending_start;
+   uint8_t transfer_active;
+   uint8_t fallback_active;
+   uint8_t had_initial_topo;
+   unsigned expected;
+   unsigned i;
+
+   if (!data || len < LINK_SIO_STATE_HEADER_SIZE)
+      return false;
+
+   rp      = data;
+   version = link_take8(&rp);
+   if (version != LINK_SIO_STATE_VERSION)
+      return false;
+
+   bus_now              = link_take64(&rp);
+   bus_frame_edge       = link_take64(&rp);
+   bus_frame_end        = link_take64(&rp);
+   bus_pub_safe         = link_take64(&rp);
+   bus_self_id          = (int32_t)link_take32(&rp);
+   bus_peers            = link_take32(&rp);
+   bus_frame_edge_known = link_take8(&rp);
+   qcount               = link_take16(&rp);
+   hcount               = link_take16(&rp);
+
+   if (qcount > LINK_BUS_MAX_QUEUED || hcount > LINK_BUS_MAX_HELD)
+      return false;
+   if (bus_self_id < -1 || bus_self_id >= 4 || bus_peers > 4u ||
+       (bus_self_id >= 0 && (uint32_t)bus_self_id >= bus_peers))
+      return false;
+
+   expected = LINK_SIO_STATE_HEADER_SIZE +
+      ((unsigned)qcount + (unsigned)hcount) * LINK_SIO_STATE_ENTRY_SIZE;
+   if (len != expected)
+      return false;
+
+   sync_grain          = link_take64(&rp);
+   if (sync_grain == 0u || sync_grain > LINK_GBA_FRAME_SPAN)
+      return false;
+   next_sync_tick      = link_take64(&rp);
+   active_until        = link_take64(&rp);
+   next_state_announce = link_take64(&rp);
+   last_state_stamp    = link_take64(&rp);
+   pending_tick        = link_take64(&rp);
+   finish_tick         = link_take64(&rp);
+   word_ready_tick     = link_take64(&rp);
+
+   state_generation    = link_take32(&rp);
+   for (i = 0u; i < 4u; i++)
+      normal_data[i] = link_take32(&rp);
+   known_self_id       = (int32_t)link_take32(&rp);
+   known_peers         = link_take32(&rp);
+   if (known_self_id < -1 || known_self_id >= 4 || known_peers > 4u ||
+       (known_self_id >= 0 && (uint32_t)known_self_id >= known_peers))
+      return false;
+
+   for (i = 0u; i < 4u; i++)
+      multi_data[i] = link_take16(&rp);
+   siocnt_written = link_take16(&rp);
+   rcnt_written   = link_take16(&rp);
+
+   mode = link_take8(&rp);
+   lines = link_take8(&rp);
+   for (i = 0u; i < 4u; i++)
+      peer_modes[i] = link_take8(&rp);
+   peer_modes_seen = link_take8(&rp);
+   for (i = 0u; i < 4u; i++)
+      peer_lines[i] = link_take8(&rp);
+   peer_lines_seen      = link_take8(&rp);
+   peer_cartridges_seen = link_take8(&rp);
+   peer_mode_acks       = link_take8(&rp);
+   peer_line_acks       = link_take8(&rp);
+   received_mask        = link_take8(&rp);
+   pending_action_flags = link_take8(&rp);
+
+   lines_published  = link_take8(&rp);
+   pending_start    = link_take8(&rp);
+   transfer_active  = link_take8(&rp);
+   fallback_active  = link_take8(&rp);
+   had_initial_topo = link_take8(&rp);
+
+   /* Validate queue and held entry lengths before mutating ctx */
+   {
+      const uint8_t *ep = rp;
+      for (i = 0u; i < (unsigned)qcount + (unsigned)hcount; i++)
+      {
+         uint16_t elen;
+         (void)link_take64(&ep);
+         (void)link_take32(&ep);
+         elen = link_take16(&ep);
+         if (elen > LINK_SIO_SAVE_MSG_BYTES)
+            return false;
+         ep += LINK_SIO_SAVE_MSG_BYTES;
+      }
+   }
+
+   if (!ctx)
+      return true;
+
+   ctx->bus.now                  = bus_now;
+   ctx->bus.frame_edge           = bus_frame_edge;
+   ctx->bus.frame_end            = bus_frame_end;
+   ctx->bus.published_safe_until = bus_pub_safe;
+   ctx->bus.self_id              = (int)bus_self_id;
+   ctx->bus.peers                = (unsigned)bus_peers;
+   ctx->bus.frame_edge_known     = (bus_frame_edge_known != 0u);
+   ctx->bus.queue_count          = (size_t)qcount;
+   ctx->bus.held_count           = (size_t)hcount;
+   ctx->bus.grant                = RETRO_LINK_UNBOUNDED;
+   ctx->bus.reported_local       = 0ULL;
+   ctx->bus.reported_local_known = false;
+   ctx->bus.frame_phase          = LINK_PHASE_AT_EDGE;
+
+   ctx->sync_grain           = sync_grain;
+   ctx->next_sync_tick       = next_sync_tick;
+   ctx->active_until         = active_until;
+   ctx->next_state_announce  = next_state_announce;
+   ctx->last_state_stamp     = last_state_stamp;
+   ctx->pending_tick         = pending_tick;
+   ctx->finish_tick          = finish_tick;
+   ctx->word_ready_tick      = word_ready_tick;
+   ctx->state_generation     = state_generation;
+   for (i = 0u; i < 4u; i++)
+   {
+      ctx->normal_data[i] = normal_data[i];
+      ctx->multi_data[i]  = multi_data[i];
+      ctx->peer_modes[i]  = peer_modes[i];
+      ctx->peer_lines[i]  = peer_lines[i];
+   }
+   ctx->known_self_id        = (int)known_self_id;
+   ctx->known_peers          = (unsigned)known_peers;
+   ctx->siocnt_written       = siocnt_written;
+   ctx->rcnt_written         = rcnt_written;
+   ctx->mode                 = mode;
+   ctx->lines                = lines;
+   ctx->peer_modes_seen      = peer_modes_seen;
+   ctx->peer_lines_seen      = peer_lines_seen;
+   ctx->peer_cartridges_seen = peer_cartridges_seen;
+   ctx->peer_mode_acks       = peer_mode_acks;
+   ctx->peer_line_acks       = peer_line_acks;
+   ctx->received_mask        = received_mask;
+   ctx->pending_action_flags = pending_action_flags;
+   ctx->lines_published      = (lines_published != 0u);
+   ctx->pending_start        = (pending_start != 0u);
+   ctx->transfer_active      = (transfer_active != 0u);
+   ctx->fallback_active      = (fallback_active != 0u);
+   ctx->had_initial_topo     = (had_initial_topo != 0u);
+
+   memset(ctx->bus.queue, 0, sizeof(ctx->bus.queue));
+   for (i = 0u; i < (unsigned)qcount; i++)
+   {
+      ctx->bus.queue[i].tick = link_take64(&rp);
+      ctx->bus.queue[i].from = (unsigned)link_take32(&rp);
+      ctx->bus.queue[i].len  = link_take16(&rp);
+      if (ctx->bus.queue[i].len > 0u)
+         memcpy(ctx->bus.queue[i].msg, rp, ctx->bus.queue[i].len);
+      rp += LINK_SIO_SAVE_MSG_BYTES;
+   }
+
+   memset(ctx->bus.held, 0, sizeof(ctx->bus.held));
+   for (i = 0u; i < (unsigned)hcount; i++)
+   {
+      ctx->bus.held[i].stamp = link_take64(&rp);
+      ctx->bus.held[i].to    = (unsigned)link_take32(&rp);
+      ctx->bus.held[i].len   = link_take16(&rp);
+      if (ctx->bus.held[i].len > 0u)
+         memcpy(ctx->bus.held[i].msg, rp, ctx->bus.held[i].len);
+      rp += LINK_SIO_SAVE_MSG_BYTES;
+   }
+
+   return true;
+}
+
+bool link_sio_ctx_check_savestate(const u8 *src)
+{
+   const uint8_t *data;
+   unsigned len;
+   bool found;
+
+   if (!link_sio_find_bin(src, &data, &len, &found))
+      return false;
+   if (!found)
+      return true;
+   return link_sio_unpack_state(data, len, NULL);
+}
+
+bool link_sio_ctx_read_savestate(struct link_sio_ctx *ctx, const u8 *src)
+{
+   const uint8_t *data;
+   unsigned len;
+   bool found;
+
+   if (!ctx)
+      return false;
+   if (!link_sio_find_bin(src, &data, &len, &found))
+      return false;
+   if (!found)
+   {
+      link_sio_ctx_forget(ctx);
+      return true;
+   }
+   if (!link_sio_unpack_state(data, len, ctx))
+      return false;
+   link_sio_refresh_regs(ctx);
+   return true;
+}
+
+unsigned link_sio_ctx_write_savestate(const struct link_sio_ctx *ctx,
+      u8 *dst, unsigned max_bytes)
+{
+   uint16_t qcount;
+   uint16_t hcount;
+   unsigned payload_len;
+   unsigned total_len;
+   uint8_t *wp;
+   unsigned i;
+
+   if (!ctx || !dst)
+      return 0u;
+   if (!ctx->bus.attached && !ctx->transfer_active &&
+       ctx->pending_action_flags == 0u &&
+       ctx->bus.queue_count == 0u && ctx->bus.held_count == 0u)
+      return 0u;
+
+   qcount = (uint16_t)(ctx->bus.queue_count <= LINK_BUS_MAX_QUEUED ?
+         ctx->bus.queue_count : LINK_BUS_MAX_QUEUED);
+   hcount = (uint16_t)(ctx->bus.held_count <= LINK_BUS_MAX_HELD ?
+         ctx->bus.held_count : LINK_BUS_MAX_HELD);
+   payload_len = LINK_SIO_STATE_HEADER_SIZE +
+      ((unsigned)qcount + (unsigned)hcount) * LINK_SIO_STATE_ENTRY_SIZE;
+   total_len = 1u + (unsigned)sizeof(LINK_SIO_STATE_KEY) + 4u + 1u + payload_len;
+
+   if (total_len > max_bytes)
+      return 0u;
+
+   wp = dst;
+   *wp++ = BSON_TYPE_BIN;
+   memcpy(wp, LINK_SIO_STATE_KEY, sizeof(LINK_SIO_STATE_KEY));
+   wp += sizeof(LINK_SIO_STATE_KEY);
+   link_put32(&wp, (uint32_t)payload_len);
+   *wp++ = 0u;
+
+   link_put8(&wp, LINK_SIO_STATE_VERSION);
+   link_put64(&wp, ctx->bus.now);
+   link_put64(&wp, ctx->bus.frame_edge);
+   link_put64(&wp, ctx->bus.frame_end);
+   link_put64(&wp, ctx->bus.published_safe_until);
+   link_put32(&wp, (uint32_t)(int32_t)ctx->bus.self_id);
+   link_put32(&wp, (uint32_t)ctx->bus.peers);
+   link_put8(&wp, ctx->bus.frame_edge_known ? 1u : 0u);
+   link_put16(&wp, qcount);
+   link_put16(&wp, hcount);
+
+   link_put64(&wp, ctx->sync_grain);
+   link_put64(&wp, ctx->next_sync_tick);
+   link_put64(&wp, ctx->active_until);
+   link_put64(&wp, ctx->next_state_announce);
+   link_put64(&wp, ctx->last_state_stamp);
+   link_put64(&wp, ctx->pending_tick);
+   link_put64(&wp, ctx->finish_tick);
+   link_put64(&wp, ctx->word_ready_tick);
+
+   link_put32(&wp, ctx->state_generation);
+   for (i = 0u; i < 4u; i++)
+      link_put32(&wp, ctx->normal_data[i]);
+   link_put32(&wp, (uint32_t)(int32_t)ctx->known_self_id);
+   link_put32(&wp, (uint32_t)ctx->known_peers);
+
+   for (i = 0u; i < 4u; i++)
+      link_put16(&wp, ctx->multi_data[i]);
+   link_put16(&wp, ctx->siocnt_written);
+   link_put16(&wp, ctx->rcnt_written);
+
+   link_put8(&wp, ctx->mode);
+   link_put8(&wp, ctx->lines);
+   for (i = 0u; i < 4u; i++)
+      link_put8(&wp, ctx->peer_modes[i]);
+   link_put8(&wp, ctx->peer_modes_seen);
+   for (i = 0u; i < 4u; i++)
+      link_put8(&wp, ctx->peer_lines[i]);
+   link_put8(&wp, ctx->peer_lines_seen);
+   link_put8(&wp, ctx->peer_cartridges_seen);
+   link_put8(&wp, ctx->peer_mode_acks);
+   link_put8(&wp, ctx->peer_line_acks);
+   link_put8(&wp, ctx->received_mask);
+   link_put8(&wp, ctx->pending_action_flags);
+
+   link_put8(&wp, ctx->lines_published ? 1u : 0u);
+   link_put8(&wp, ctx->pending_start ? 1u : 0u);
+   link_put8(&wp, ctx->transfer_active ? 1u : 0u);
+   link_put8(&wp, ctx->fallback_active ? 1u : 0u);
+   link_put8(&wp, ctx->had_initial_topo ? 1u : 0u);
+
+   for (i = 0u; i < (unsigned)qcount; i++)
+   {
+      uint16_t elen = ctx->bus.queue[i].len;
+      if (elen > LINK_SIO_SAVE_MSG_BYTES)
+         elen = LINK_SIO_SAVE_MSG_BYTES;
+      link_put64(&wp, ctx->bus.queue[i].tick);
+      link_put32(&wp, (uint32_t)ctx->bus.queue[i].from);
+      link_put16(&wp, elen);
+      if (elen > 0u)
+         memcpy(wp, ctx->bus.queue[i].msg, elen);
+      if (elen < LINK_SIO_SAVE_MSG_BYTES)
+         memset(wp + elen, 0, LINK_SIO_SAVE_MSG_BYTES - elen);
+      wp += LINK_SIO_SAVE_MSG_BYTES;
+   }
+
+   for (i = 0u; i < (unsigned)hcount; i++)
+   {
+      uint16_t elen = ctx->bus.held[i].len;
+      if (elen > LINK_SIO_SAVE_MSG_BYTES)
+         elen = LINK_SIO_SAVE_MSG_BYTES;
+      link_put64(&wp, ctx->bus.held[i].stamp);
+      link_put32(&wp, (uint32_t)ctx->bus.held[i].to);
+      link_put16(&wp, elen);
+      if (elen > 0u)
+         memcpy(wp, ctx->bus.held[i].msg, elen);
+      if (elen < LINK_SIO_SAVE_MSG_BYTES)
+         memset(wp + elen, 0, LINK_SIO_SAVE_MSG_BYTES - elen);
+      wp += LINK_SIO_SAVE_MSG_BYTES;
+   }
+
+   return (unsigned)(wp - dst);
+}
+
+void link_sio_set_active_ctx(struct link_sio_ctx *ctx)
+{
+   g_link_sio_active = ctx ? ctx : &g_link_sio;
+}
+
 void link_sio_init(void)
 {
-   link_sio_ctx_init(&g_link_sio);
+   link_sio_ctx_init(g_link_sio_active);
 }
 
 bool link_sio_open(retro_environment_t env_cb)
 {
-   return link_sio_ctx_open(&g_link_sio, env_cb);
+   return link_sio_ctx_open(g_link_sio_active, env_cb);
 }
 
 void link_sio_close(void)
 {
-   link_sio_ctx_close(&g_link_sio);
+   link_sio_ctx_close(g_link_sio_active);
 }
 
 bool link_sio_is_attached(void)
 {
-   return link_sio_ctx_is_attached(&g_link_sio);
+   return link_sio_ctx_is_attached(g_link_sio_active);
 }
 
 void link_sio_reset(void)
 {
-   link_sio_ctx_reset(&g_link_sio);
+   link_sio_ctx_reset(g_link_sio_active);
 }
 
 void link_sio_frame_start(void)
 {
-   link_sio_ctx_frame_start(&g_link_sio);
+   link_sio_ctx_frame_start(g_link_sio_active);
 }
 
 void link_sio_frame_end(void)
 {
-   link_sio_ctx_frame_end(&g_link_sio);
+   link_sio_ctx_frame_end(g_link_sio_active);
 }
 
 cpu_alert_type link_sio_write_siocnt(u16 value)
 {
-   return link_sio_ctx_write_siocnt(&g_link_sio, value);
+   return link_sio_ctx_write_siocnt(g_link_sio_active, value);
 }
 
 cpu_alert_type link_sio_write_rcnt(u16 value)
 {
-   return link_sio_ctx_write_rcnt(&g_link_sio, value);
+   return link_sio_ctx_write_rcnt(g_link_sio_active, value);
 }
 
 u32 link_sio_next_event(void)
 {
-   return link_sio_ctx_next_event(&g_link_sio);
+   return link_sio_ctx_next_event(g_link_sio_active);
 }
 
 bool link_sio_update(unsigned completed_cycles)
 {
-   return link_sio_ctx_update(&g_link_sio, completed_cycles);
+   return link_sio_ctx_update(g_link_sio_active, completed_cycles);
 }
 
 void link_sio_forget(void)
 {
-   link_sio_ctx_forget(&g_link_sio);
+   link_sio_ctx_forget(g_link_sio_active);
+}
+
+bool link_sio_check_savestate(const u8 *src)
+{
+   return link_sio_ctx_check_savestate(src);
+}
+
+bool link_sio_read_savestate(const u8 *src)
+{
+   return link_sio_ctx_read_savestate(g_link_sio_active, src);
+}
+
+unsigned link_sio_write_savestate(u8 *dst, unsigned max_bytes)
+{
+   return link_sio_ctx_write_savestate(g_link_sio_active, dst, max_bytes);
 }

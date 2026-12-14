@@ -1,5 +1,5 @@
 /* Link bus & GBA serial regression harness.
- * Usage: link_test <bus|bus_shared|serial_fix|sio_multi|sio_normal|sio_gpio|sio_topo|rfu_bus> */
+ * Usage: link_test <bus|bus_shared|serial_fix|sio_multi|sio_normal|sio_gpio|sio_topo|sio_state|rfu_bus|rfu_state> */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3032,7 +3032,546 @@ static void state_shutdown_rom(void)
    remove(LINK_TEST_ROM_PATH);
 }
 
+static void state_save_console(struct net_bus *net, unsigned idx, u8 *buf)
+{
+   g_net = net;
+   net_con_enter(net, idx);
+   link_sio_set_active_ctx(&net->cons[idx].sio);
+   gba_save_state(buf);
+   link_sio_set_active_ctx(NULL);
+   net_con_leave(net, idx);
+}
+
+static bool state_load_console(struct net_bus *net, unsigned idx, const u8 *buf)
+{
+   bool ok;
+   g_net = net;
+   net_con_enter(net, idx);
+   link_sio_set_active_ctx(&net->cons[idx].sio);
+   ok = gba_load_state(buf);
+   link_sio_set_active_ctx(NULL);
+   net_con_leave(net, idx);
+   return ok;
+}
+
+static void state_snapshot_slots(const struct net_bus *net,
+      struct net_slot *saved_slots)
+{
+   memcpy(saved_slots, net->slots, sizeof(net->slots));
+}
+
+static void state_restore_slots(struct net_bus *net,
+      const struct net_slot *saved_slots)
+{
+   unsigned i;
+   for (i = 0; i < net->num_consoles; i++)
+   {
+      bool cur_attached = net->slots[i].attached;
+      net->slots[i]          = saved_slots[i];
+      net->slots[i].attached = cur_attached;
+      net->slots[i].sent_count = 0;
+   }
+   net->wire_count = 0;
+}
+
+static void test_sio_state_mid_exchange_roundtrip(void)
+{
+   static struct net_bus net;
+   static struct net_bus ref_trace;
+   static struct net_slot saved_slots[NET_MAX_CONSOLES];
+   static u8 st0[GBA_STATE_MEM_SIZE];
+   static u8 st1[GBA_STATE_MEM_SIZE];
+   static u8 st_mid[GBA_STATE_MEM_SIZE];
+   struct net_event ev[8];
+   u16 ref_multi[2][4];
+   unsigned i;
+   u32 docsize;
+   const u8 *zpad;
+   uint64_t f2_end = 2ULL * LINK_GBA_FRAME_SPAN;
+
+   net_reset_bus(&net, 2, true);
+   net_open_all(&net);
+
+   /* Frame 1: enter 2P Multi 115200 bps */
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 100; ev[0].kind = 1; ev[0].val = 0x0000u;
+   ev[1].console = 0; ev[1].tick = 100; ev[1].kind = 0; ev[1].val = 0x6003u;
+   ev[2].console = 1; ev[2].tick = 100; ev[2].kind = 1; ev[2].val = 0x0000u;
+   ev[3].console = 1; ev[3].tick = 100; ev[3].kind = 0; ev[3].val = 0x6003u;
+   net_run_frame(&net, ev, 4, NET_ORDER_LOWEST);
+
+   /* Frame 2: start transfer near frame_end with a small overshoot so
+    * transfer_active == true AND queued/held messages exist at frame edge. */
+   net_begin_frame(&net, NET_ORDER_LOWEST);
+   {
+      uint64_t targets[2];
+      targets[0] = f2_end - 200ULL;
+      targets[1] = f2_end - 200ULL;
+      net_run_slice(&net, targets, NULL, 0, NET_ORDER_LOWEST);
+
+      /* Console 0 overshoots 220 cycles past frame_end (to f2_end + 20)
+       * while writing SIOMLT_SEND and starting Multi transfer. */
+      net_con_enter(&net, 0);
+      link_sio_ctx_update(&net.cons[0].sio, 220);
+      write_ioreg(REG_SIOMLT_SEND, 0xAAAAu);
+      link_sio_ctx_write_siocnt(&net.cons[0].sio, 0x6083u);
+      link_sio_ctx_update(&net.cons[0].sio, 0);
+      net_con_leave(&net, 0);
+
+      net_con_enter(&net, 1);
+      write_ioreg(REG_SIOMLT_SEND, 0xBBBBu);
+      net_con_leave(&net, 1);
+   }
+   net_end_frame(&net, NET_ORDER_LOWEST);
+
+   check("Mid-exchange save edge: transfer_active, SC=0, and held messages exist",
+         net.cons[0].sio.transfer_active &&
+         (net_read_io(&net, 0, REG_RCNT) & 0x0001u) == 0u &&
+         net.cons[0].sio.bus.held_count == 2u);
+
+   /* Also verify bus.queue[] non-empty round-trip directly */
+   {
+      static struct link_sio_ctx backup;
+      backup = net.cons[0].sio;
+      net.cons[0].sio.bus.queue_count = 1u;
+      net.cons[0].sio.bus.queue[0].tick = f2_end + 500ULL;
+      net.cons[0].sio.bus.queue[0].from = 1u;
+      net.cons[0].sio.bus.queue[0].len  = 12u;
+      memset(net.cons[0].sio.bus.queue[0].msg, 0x5Au, 12u);
+      state_save_console(&net, 0, st_mid);
+      net.cons[0].sio.bus.queue_count = 0u;
+      memset(net.cons[0].sio.bus.queue, 0, sizeof(net.cons[0].sio.bus.queue));
+      check("Queue round-trip loads cleanly",
+            state_load_console(&net, 0, st_mid) &&
+            net.cons[0].sio.bus.queue_count == 1u &&
+            net.cons[0].sio.bus.queue[0].tick == f2_end + 500ULL &&
+            net.cons[0].sio.bus.queue[0].from == 1u &&
+            net.cons[0].sio.bus.queue[0].len == 12u &&
+            net.cons[0].sio.bus.queue[0].msg[0] == 0x5Au);
+      net.cons[0].sio = backup;
+   }
+
+   /* Save both consoles' full 416 KiB savestate buffers */
+   state_save_console(&net, 0, st0);
+   state_save_console(&net, 1, st1);
+   state_snapshot_slots(&net, saved_slots);
+
+   docsize = bson_read_u32(st0);
+   zpad    = bson_find_key(st0, "zpadding");
+   check("Savestate docsize == GBA_STATE_MEM_SIZE",
+         docsize == GBA_STATE_MEM_SIZE);
+   check("Savestate zpadding > 0 and link-sio present",
+         bson_contains_key(st0, "zpadding", BSON_TYPE_BIN) &&
+         zpad != NULL && bson_read_u32(zpad) > 0 &&
+         bson_contains_key(st0, "link-sio", BSON_TYPE_BIN));
+
+   /* Advance 3 frames (starting a second transfer in Frame 4) */
+   net.wire_count = 0;
+   net.slots[0].sent_count = 0;
+   net.slots[1].sent_count = 0;
+   net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST);
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 3ULL * LINK_GBA_FRAME_SPAN + 1000ULL;
+   ev[0].kind = 2; ev[0].reg_idx = REG_SIOMLT_SEND; ev[0].val = 0x1357u;
+   ev[1].console = 1; ev[1].tick = 3ULL * LINK_GBA_FRAME_SPAN + 1000ULL;
+   ev[1].kind = 2; ev[1].reg_idx = REG_SIOMLT_SEND; ev[1].val = 0x2468u;
+   ev[2].console = 0; ev[2].tick = 3ULL * LINK_GBA_FRAME_SPAN + 1000ULL;
+   ev[2].kind = 0; ev[2].val = 0x6083u;
+   net_run_frame(&net, ev, 3, NET_ORDER_LOWEST);
+   net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST);
+
+   for (i = 0; i < 4; i++)
+   {
+      ref_multi[0][i] = net_read_io(&net, 0, REG_SIOMULTI0 + i);
+      ref_multi[1][i] = net_read_io(&net, 1, REG_SIOMULTI0 + i);
+   }
+   ref_trace = net;
+   check("Original 3-frame run completed second transfer",
+         ref_multi[0][0] == 0x1357u && ref_multi[0][1] == 0x2468u &&
+         ref_multi[1][0] == 0x1357u && ref_multi[1][1] == 0x2468u &&
+         net.breaches == 0);
+
+   /* Restore both states via gba_load_state() and re-run 3 frames */
+   state_restore_slots(&net, saved_slots);
+   check("Load saved state console 0 and 1 succeeds",
+         state_load_console(&net, 0, st0) &&
+         state_load_console(&net, 1, st1));
+
+   net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST);
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 3ULL * LINK_GBA_FRAME_SPAN + 1000ULL;
+   ev[0].kind = 2; ev[0].reg_idx = REG_SIOMLT_SEND; ev[0].val = 0x1357u;
+   ev[1].console = 1; ev[1].tick = 3ULL * LINK_GBA_FRAME_SPAN + 1000ULL;
+   ev[1].kind = 2; ev[1].reg_idx = REG_SIOMLT_SEND; ev[1].val = 0x2468u;
+   ev[2].console = 0; ev[2].tick = 3ULL * LINK_GBA_FRAME_SPAN + 1000ULL;
+   ev[2].kind = 0; ev[2].val = 0x6083u;
+   net_run_frame(&net, ev, 3, NET_ORDER_LOWEST);
+   net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST);
+
+   {
+      bool regs_match = true;
+      for (i = 0; i < 4; i++)
+      {
+         if (net_read_io(&net, 0, REG_SIOMULTI0 + i) != ref_multi[0][i] ||
+             net_read_io(&net, 1, REG_SIOMULTI0 + i) != ref_multi[1][i])
+            regs_match = false;
+      }
+      check("Re-run 3 frames matches REG_SIOMULTI0..3 identically", regs_match);
+      check("Re-run 3 frames matches wire trace identically",
+            wire_logs_equal(&net, &ref_trace) != 0);
+      check("Mid-exchange roundtrip zero breaches", net.breaches == 0);
+   }
+
+   net_close_all(&net);
+}
+
+static void test_sio_state_release_recovery(void)
+{
+   static struct net_bus net;
+   static struct net_slot saved_slots[NET_MAX_CONSOLES];
+   static u8 st0[GBA_STATE_MEM_SIZE];
+   static u8 st1[GBA_STATE_MEM_SIZE];
+   struct net_event ev[8];
+
+   net_reset_bus(&net, 2, true);
+   net_open_all(&net);
+
+   /* Frame 1: link up in Multi mode */
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 100; ev[0].kind = 1; ev[0].val = 0x0000u;
+   ev[1].console = 0; ev[1].tick = 100; ev[1].kind = 0; ev[1].val = 0x6003u;
+   ev[2].console = 1; ev[2].tick = 100; ev[2].kind = 1; ev[2].val = 0x0000u;
+   ev[3].console = 1; ev[3].tick = 100; ev[3].kind = 0; ev[3].val = 0x6003u;
+   net_run_frame(&net, ev, 4, NET_ORDER_LOWEST);
+
+   state_save_console(&net, 0, st0);
+   state_save_console(&net, 1, st1);
+   state_snapshot_slots(&net, saved_slots);
+
+   /* Trigger WAKE_DETACHED on Frame 2 */
+   net.slots[0].detached = true;
+   net.slots[1].detached = true;
+   net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST);
+   check("Release clears link topology before state load",
+         net.cons[0].sio.known_peers == 0 &&
+         net.cons[0].sio.known_self_id == -1 &&
+         (net_read_io(&net, 0, REG_SIOCNT) & 0x0004u) != 0);
+
+   /* Restore saved linked state and verify linking resumes cleanly */
+   state_restore_slots(&net, saved_slots);
+   check("Load saved state after WAKE_DETACHED succeeds",
+         state_load_console(&net, 0, st0) &&
+         state_load_console(&net, 1, st1) &&
+         net.cons[0].sio.known_peers == 2u &&
+         net.cons[0].sio.known_self_id == 0);
+
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = LINK_GBA_FRAME_SPAN + 1000ULL;
+   ev[0].kind = 2; ev[0].reg_idx = REG_SIOMLT_SEND; ev[0].val = 0x1234u;
+   ev[1].console = 1; ev[1].tick = LINK_GBA_FRAME_SPAN + 1000ULL;
+   ev[1].kind = 2; ev[1].reg_idx = REG_SIOMLT_SEND; ev[1].val = 0x5678u;
+   ev[2].console = 0; ev[2].tick = LINK_GBA_FRAME_SPAN + 1000ULL;
+   ev[2].kind = 0; ev[2].val = 0x6083u;
+   net_run_frame(&net, ev, 3, NET_ORDER_LOWEST);
+
+   check("Linking resumes cleanly after WAKE_DETACHED + load",
+         net_read_io(&net, 0, REG_SIOMULTI0) == 0x1234u &&
+         net_read_io(&net, 0, REG_SIOMULTI1) == 0x5678u &&
+         net_read_io(&net, 1, REG_SIOMULTI0) == 0x1234u &&
+         net_read_io(&net, 1, REG_SIOMULTI1) == 0x5678u);
+   check("Release recovery zero breaches", net.breaches == 0);
+
+   net_close_all(&net);
+}
+
+static void test_sio_state_legacy_no_link_key(void)
+{
+   static struct net_bus net;
+   static u8 legacy_buf[GBA_STATE_MEM_SIZE];
+   struct net_event ev[8];
+   retro_link_port_t *saved_handle;
+   uint64_t f2_start = LINK_GBA_FRAME_SPAN;
+   uint64_t targets[2];
+   bool loaded;
+   bool attached_after;
+
+   /* Save a legacy state with no "link-sio" key (link_sio unattached) */
+   link_sio_init();
+   gba_save_state(legacy_buf);
+   check("Legacy state has no link-sio key",
+         bson_find_key(legacy_buf, "link-sio") == NULL);
+
+   /* Attach link_sio and advance into mid-transfer */
+   net_reset_bus(&net, 2, true);
+   net_open_all(&net);
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 100; ev[0].kind = 1; ev[0].val = 0x0000u;
+   ev[1].console = 0; ev[1].tick = 100; ev[1].kind = 0; ev[1].val = 0x6003u;
+   ev[2].console = 1; ev[2].tick = 100; ev[2].kind = 1; ev[2].val = 0x0000u;
+   ev[3].console = 1; ev[3].tick = 100; ev[3].kind = 0; ev[3].val = 0x6003u;
+   net_run_frame(&net, ev, 4, NET_ORDER_LOWEST);
+
+   net_begin_frame(&net, NET_ORDER_LOWEST);
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = f2_start + 500ULL;
+   ev[0].kind = 2; ev[0].reg_idx = REG_SIOMLT_SEND; ev[0].val = 0x1111u;
+   ev[1].console = 0; ev[1].tick = f2_start + 500ULL;
+   ev[1].kind = 0; ev[1].val = 0x6083u;
+   targets[0] = f2_start + 2000ULL;
+   targets[1] = f2_start + 2000ULL;
+   net_run_slice(&net, targets, ev, 2, NET_ORDER_LOWEST);
+
+   /* Populate a queued message as well to confirm queue_count resets to 0 */
+   net.cons[0].sio.bus.queue_count = 1u;
+   net.cons[0].sio.bus.queue[0].tick = f2_start + 3000ULL;
+   saved_handle = net.cons[0].sio.bus.handle;
+
+   check("Console 0 mid-transfer before legacy load",
+         net.cons[0].sio.transfer_active &&
+         net.cons[0].sio.bus.queue_count == 1u &&
+         net.cons[0].sio.bus.frame_edge_known);
+
+   g_net = &net;
+   net_con_enter(&net, 0);
+   link_sio_set_active_ctx(&net.cons[0].sio);
+   loaded = gba_load_state(legacy_buf);
+   attached_after = link_sio_is_attached();
+   link_sio_set_active_ctx(NULL);
+   net_con_leave(&net, 0);
+
+   check("Legacy state loads cleanly", loaded);
+   check("Legacy load keeps link_sio_is_attached() true and handle intact",
+         attached_after && net.slots[0].attached &&
+         net.cons[0].sio.bus.handle == saved_handle);
+   check("Legacy load resets transfer_active, queue_count, frame_edge_known",
+         !net.cons[0].sio.transfer_active &&
+         net.cons[0].sio.bus.queue_count == 0u &&
+         !net.cons[0].sio.bus.frame_edge_known);
+   check("Legacy load zero breaches", net.breaches == 0);
+
+   net_close_all(&net);
+}
+
+static void test_sio_state_crafted_rejected(void)
+{
+   static struct net_bus net;
+   static u8 base_buf[GBA_STATE_MEM_SIZE];
+   static u8 bad_buf[GBA_STATE_MEM_SIZE];
+   const u8 *bin_field;
+   size_t off;
+   uint64_t saved_now;
+   uint16_t saved_multi0;
+   bool saved_transfer;
+
+   net_reset_bus(&net, 2, true);
+   net_open_all(&net);
+
+   net.cons[0].sio.bus.now            = 12345ULL;
+   net.cons[0].sio.bus.queue_count    = 1u;
+   net.cons[0].sio.bus.queue[0].tick  = 13000ULL;
+   net.cons[0].sio.bus.queue[0].from  = 1u;
+   net.cons[0].sio.bus.queue[0].len   = 12u;
+   net.cons[0].sio.transfer_active    = true;
+   net.cons[0].sio.multi_data[0]      = 0xCAFEu;
+   state_save_console(&net, 0, base_buf);
+
+   /* Mutate live state to a distinct sentinel so we verify no mutation occurs */
+   net.cons[0].sio.bus.now         = 99999ULL;
+   net.cons[0].sio.multi_data[0]   = 0xBEEFu;
+   net.cons[0].sio.transfer_active = false;
+   saved_now      = net.cons[0].sio.bus.now;
+   saved_multi0   = net.cons[0].sio.multi_data[0];
+   saved_transfer = net.cons[0].sio.transfer_active;
+
+   bin_field = bson_find_key(base_buf, "link-sio");
+   check("Base savestate contains link-sio", bin_field != NULL);
+   if (!bin_field)
+   {
+      net_close_all(&net);
+      return;
+   }
+   off = (size_t)(bin_field - base_buf);
+
+   /* 1. Corrupt version byte (payload[0]) */
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   bad_buf[off + 5] = 99u;
+   check("Crafted version=99 rejected without mutating live state",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now &&
+         net.cons[0].sio.multi_data[0] == saved_multi0 &&
+         net.cons[0].sio.transfer_active == saved_transfer);
+
+   /* 2. queue_count = 999 (payload offset 42..43, LE u16) */
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   bad_buf[off + 5 + 42] = (u8)(999u & 0xFFu);
+   bad_buf[off + 5 + 43] = (u8)((999u >> 8) & 0xFFu);
+   check("Crafted queue_count=999 rejected without mutating live state",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now &&
+         net.cons[0].sio.multi_data[0] == saved_multi0);
+
+   /* 3. Truncate binary length */
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   {
+      u32 orig_len = bson_read_u32(&bad_buf[off]);
+      u8 *lp = &bad_buf[off];
+      bson_write_u32(lp, orig_len - 4u);
+   }
+   check("Crafted truncated binary length rejected without mutating live state",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now &&
+         net.cons[0].sio.multi_data[0] == saved_multi0);
+
+   /* 4. Wrong BSON type (change 0x05 before "link-sio\0" to BSON_TYPE_INT32) */
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   bad_buf[off - 9 - 1] = BSON_TYPE_INT32;
+   check("Crafted wrong BSON type rejected without mutating live state",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now);
+
+   /* 5. held_count = 999 (payload offset 44..45, LE u16) */
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   bad_buf[off + 5 + 44] = (u8)(999u & 0xFFu);
+   bad_buf[off + 5 + 45] = (u8)((999u >> 8) & 0xFFu);
+   check("Crafted held_count=999 rejected without mutating live state",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now);
+
+   /* 6. Queue entry len > LINK_BUS_MAX_MSG (header=172, entry offset 12..13) */
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   bad_buf[off + 5 + 172 + 12] = 99u;
+   bad_buf[off + 5 + 172 + 13] = 0u;
+   check("Crafted entry len > LINK_BUS_MAX_MSG rejected",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now);
+
+   /* 7. Oversized BSON binary length past doclen */
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   {
+      u8 *lp = &bad_buf[off];
+      bson_write_u32(lp, 0x7FFFFFFFu);
+   }
+   check("Crafted oversized BSON binary length rejected",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now);
+
+   /* 8. Crafted self_id >= peers rejected */
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   bad_buf[off + 5 + 33] = 2u; /* bus_self_id = 2 */
+   bad_buf[off + 5 + 37] = 1u; /* bus_peers = 1 */
+   check("Crafted bus_self_id >= bus_peers rejected",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now);
+
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   bad_buf[off + 5 + 130] = 2u; /* known_self_id = 2 */
+   bad_buf[off + 5 + 134] = 1u; /* known_peers = 1 */
+   check("Crafted known_self_id >= known_peers rejected",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now);
+
+   /* 8b. Crafted sync_grain == 0 or > LINK_GBA_FRAME_SPAN rejected (offset 46..53) */
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   memset(&bad_buf[off + 5 + 46], 0, 8u);
+   check("Crafted sync_grain=0 rejected",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now);
+
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   {
+      uint8_t *wp = &bad_buf[off + 5 + 46];
+      link_put64(&wp, LINK_GBA_FRAME_SPAN + 1ULL);
+   }
+   check("Crafted sync_grain > LINK_GBA_FRAME_SPAN rejected",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now);
+
+   /* 8c. Truncated INT32 element at end of BSON doc rejected by bson_lookup_key */
+   {
+      u8 trunc_doc[11] = {
+         11u, 0u, 0u, 0u,          /* doclen = 11 */
+         BSON_TYPE_INT32,          /* type = INT32 */
+         'x', 0u,            /* key = "x" (2 bytes) */
+         0x11u, 0x22u, 0x33u,      /* only 3 bytes of value + NUL -> truncated */
+         0u
+      };
+      u32 v = 0xDEADBEEFu;
+      check("bson_contains_key rejects truncated matched INT32 element",
+            !bson_contains_key(trunc_doc, "x", BSON_TYPE_INT32));
+      check("bson_read_int32 rejects truncated matched INT32 element",
+            !bson_read_int32(trunc_doc, "x", &v) && v == 0xDEADBEEFu);
+   }
+
+   /* 9. Crafted audio-acc (>= 1.0f) and ring-buf (non-multiple of 4) rejected */
+   {
+      const u8 *snd = bson_find_key(base_buf, "sound");
+      const u8 *acc = snd ? bson_find_key(snd, "audio-acc") : NULL;
+      if (acc)
+      {
+         size_t aoff = (size_t)(acc - base_buf);
+         u8 *lp;
+         memcpy(bad_buf, base_buf, sizeof(bad_buf));
+         lp = &bad_buf[aoff];
+         bson_write_u32(lp, 0x3FC00000u); /* 1.5f >= 1.0f */
+         check("Crafted audio-acc >= 1.0 rejected",
+               !state_load_console(&net, 0, bad_buf));
+      }
+      {
+         const u8 *rb = snd ? bson_find_key(snd, "ring-buf") : NULL;
+         if (rb)
+         {
+            size_t roff = (size_t)(rb - base_buf);
+            u8 *lp;
+            memcpy(bad_buf, base_buf, sizeof(bad_buf));
+            lp = &bad_buf[roff];
+            bson_write_u32(lp, 3u); /* not multiple of 4 */
+            check("Crafted ring-buf misaligned length rejected",
+                  !state_load_console(&net, 0, bad_buf));
+         }
+      }
+   }
+
+   net_close_all(&net);
+}
+
+static void test_sio_state_non_cable_preserves_ioregs(void)
+{
+   static u8 st_buf[GBA_STATE_MEM_SIZE];
+   int prev_serial_mode = serial_mode;
+   bool loaded;
+
+   serial_mode = SERIAL_MODE_SERIAL_POKE;
+   link_sio_init();
+   write_ioreg(REG_RCNT, 0x0000u);
+   write_ioreg(REG_SIOCNT, 0x5087u);
+   gba_save_state(st_buf);
+   check("Non-cable savestate omits link-sio key",
+         bson_find_key(st_buf, "link-sio") == NULL);
+
+   write_ioreg(REG_RCNT, 0x8000u);
+   write_ioreg(REG_SIOCNT, 0x0000u);
+   loaded = gba_load_state(st_buf);
+   check("Non-cable savestate load preserves REG_RCNT and REG_SIOCNT",
+         loaded &&
+         read_ioreg(REG_RCNT) == 0x0000u &&
+         read_ioreg(REG_SIOCNT) == 0x5087u);
+
+   serial_mode = prev_serial_mode;
+}
+
+static void test_sio_state(void)
+{
+   state_boot_rom();
+   test_sio_state_mid_exchange_roundtrip();
+   test_sio_state_release_recovery();
+   test_sio_state_legacy_no_link_key();
+   test_sio_state_non_cable_preserves_ioregs();
+   test_sio_state_crafted_rejected();
+   state_shutdown_rom();
+}
+
 static void rfu_test_run_all(void);
+static void rfu_state_test_run_all(void);
 
 int main(int argc, char **argv)
 {
@@ -3062,8 +3601,12 @@ int main(int argc, char **argv)
       test_sio_gpio_lines();
    else if (!strcmp(mode, "sio_topo"))
       test_sio_hotplug_renumber_and_release();
+   else if (!strcmp(mode, "sio_state"))
+      test_sio_state();
    else if (!strcmp(mode, "rfu_bus"))
       rfu_test_run_all();
+   else if (!strcmp(mode, "rfu_state"))
+      rfu_state_test_run_all();
    else
       return 2;
 
@@ -4372,4 +4915,1338 @@ static void rfu_test_run_all(void)
    test_rfu2_full_session_exchange();
    test_rfu2_survives_third_console_renumber();
    test_rfu2_release_disconnects();
+}
+
+/* =========================================================================
+ * RFU compact BSON savestate tests (mode: rfu_state)
+ * ========================================================================= */
+
+static void rfu_state_save_console(struct rfu_net_bus *net, unsigned idx, u8 *buf)
+{
+   g_rfu_net = net;
+   rfu_con_enter(net, idx);
+   gba_save_state(buf);
+   rfu_con_leave(net, idx);
+}
+
+static bool rfu_state_load_console(struct rfu_net_bus *net, unsigned idx, const u8 *buf)
+{
+   bool ok;
+   g_rfu_net = net;
+   rfu_con_enter(net, idx);
+   ok = gba_load_state(buf);
+   rfu_con_leave(net, idx);
+   return ok;
+}
+
+static void rfu_state_snapshot_slots(const struct rfu_net_bus *net,
+      struct net_slot *saved_slots)
+{
+   memcpy(saved_slots, net->slots, sizeof(net->slots));
+}
+
+static void rfu_state_restore_slots(struct rfu_net_bus *net,
+      const struct net_slot *saved_slots)
+{
+   unsigned i;
+   for (i = 0; i < net->num_consoles; i++)
+   {
+      bool cur_attached = net->slots[i].attached;
+      net->slots[i]            = saved_slots[i];
+      net->slots[i].attached   = cur_attached;
+      net->slots[i].sent_count = 0;
+   }
+   net->wire_count = 0;
+}
+
+static bool rfu_wire_logs_equal(const struct rfu_net_bus *a,
+      const struct rfu_net_bus *b)
+{
+   unsigned i;
+   if (a->wire_count != b->wire_count)
+      return false;
+   for (i = 0; i < a->wire_count; i++)
+   {
+      if (a->wire_log[i].stamp != b->wire_log[i].stamp ||
+          a->wire_log[i].from != b->wire_log[i].from ||
+          a->wire_log[i].to != b->wire_log[i].to ||
+          a->wire_log[i].len != b->wire_log[i].len ||
+          memcmp(a->wire_log[i].data, b->wire_log[i].data, a->wire_log[i].len) != 0)
+         return false;
+   }
+   return true;
+}
+
+static void rfu_test_pack_be16(u8 *p, u16 v)
+{
+   p[0] = (u8)(v >> 8);
+   p[1] = (u8)(v & 0xFFu);
+}
+
+static void rfu_test_pack_be32(u8 *p, u32 v)
+{
+   p[0] = (u8)(v >> 24);
+   p[1] = (u8)((v >> 16) & 0xFFu);
+   p[2] = (u8)((v >> 8) & 0xFFu);
+   p[3] = (u8)(v & 0xFFu);
+}
+
+static void test_rfu_state_run_3_frames(struct rfu_net_bus *net,
+      uint64_t f_base, struct rfu_net_event out_ev[6])
+{
+   struct rfu_net_event ev[4];
+
+   /* Frame +0: drain existing queued host & client packets, host broadcasts */
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = f_base + 5000ULL;
+   ev[0].kind = 1; ev[0].cmd = RFU_TCMD_RECV_DATA;
+   ev[1].console = 1; ev[1].tick = f_base + 5000ULL;
+   ev[1].kind = 1; ev[1].cmd = RFU_TCMD_RECV_DATA;
+   rfu_net_run_frame(net, ev, 2, NET_ORDER_LOWEST, true);
+   out_ev[0] = ev[0];
+   out_ev[1] = ev[1];
+
+   /* Frame +1: Host SEND_DATAW -> Client RECV_DATA -> Client SEND_DATA -> Host RECV_DATA */
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = f_base + LINK_GBA_FRAME_SPAN + 4000ULL;
+   ev[0].kind = 1; ev[0].cmd = RFU_TCMD_SEND_DATAW; ev[0].plen = 3;
+   ev[0].params[0] = 8u;
+   ev[0].params[1] = 0x11223344u;
+   ev[0].params[2] = 0x55667788u;
+   ev[1].console = 1; ev[1].tick = f_base + LINK_GBA_FRAME_SPAN + 20000ULL;
+   ev[1].kind = 1; ev[1].cmd = RFU_TCMD_RECV_DATA;
+   ev[2].console = 1; ev[2].tick = f_base + LINK_GBA_FRAME_SPAN + 25000ULL;
+   ev[2].kind = 1; ev[2].cmd = RFU_TCMD_SEND_DATA; ev[2].plen = 3;
+   ev[2].params[0] = (8u << 8);
+   ev[2].params[1] = 0x99AABBCCu;
+   ev[2].params[2] = 0xDDEEFF00u;
+   ev[3].console = 0; ev[3].tick = f_base + LINK_GBA_FRAME_SPAN + 50000ULL;
+   ev[3].kind = 1; ev[3].cmd = RFU_TCMD_RECV_DATA;
+   rfu_net_run_frame(net, ev, 4, NET_ORDER_LOWEST, true);
+   out_ev[2] = ev[1];
+   out_ev[3] = ev[3];
+
+   /* Frame +2: Client fetches broadcasts, second host->client packet */
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 1; ev[0].tick = f_base + 2ULL * LINK_GBA_FRAME_SPAN + 2000ULL;
+   ev[0].kind = 1; ev[0].cmd = RFU_TCMD_BCRD_FETCH;
+   ev[1].console = 0; ev[1].tick = f_base + 2ULL * LINK_GBA_FRAME_SPAN + 6000ULL;
+   ev[1].kind = 1; ev[1].cmd = RFU_TCMD_SEND_DATA; ev[1].plen = 2;
+   ev[1].params[0] = 4u;
+   ev[1].params[1] = 0xCAFEBABEu;
+   ev[2].console = 1; ev[2].tick = f_base + 2ULL * LINK_GBA_FRAME_SPAN + 25000ULL;
+   ev[2].kind = 1; ev[2].cmd = RFU_TCMD_RECV_DATA;
+   rfu_net_run_frame(net, ev, 3, NET_ORDER_LOWEST, true);
+   out_ev[4] = ev[0];
+   out_ev[5] = ev[2];
+}
+
+static void test_rfu_state_mid_exchange_roundtrip(void)
+{
+   static struct rfu_net_bus net;
+   static struct rfu_net_bus ref_trace;
+   static struct net_slot saved_slots[NET_MAX_CONSOLES];
+   static u8 init_buf[GBA_STATE_MEM_SIZE];
+   static u8 st0[GBA_STATE_MEM_SIZE];
+   static u8 st1[GBA_STATE_MEM_SIZE];
+   static u8 st_mid[GBA_STATE_MEM_SIZE];
+   struct rfu_net_event ev[8];
+   struct rfu_net_event orig_ev[6];
+   struct rfu_net_event reload_ev[6];
+   u16 hdev;
+   u16 orig_hdev[2], orig_cdev[2], orig_node[2];
+   u32 orig_state[2], orig_comstate[2];
+   u32 docsize;
+   const u8 *zpad;
+   unsigned i;
+   bool match;
+
+   state_boot_rom();
+   gba_save_state(init_buf);
+
+   rfu_net_init_bus(&net, 2, 2);
+   net.echo_to_sender = true;
+   rfu_net_open_all(&net);
+
+   /* Frame 0: identical seed -> rfu_reset + handshake */
+   main_read_savestate(init_buf);
+   rfu_con_enter(&net, 0);
+   rfu_reset();
+   rfu_con_leave(&net, 0);
+   main_read_savestate(init_buf);
+   rfu_con_enter(&net, 1);
+   rfu_reset();
+   rfu_con_leave(&net, 1);
+
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 100ULL; ev[0].kind = 0;
+   ev[1].console = 1; ev[1].tick = 100ULL; ev[1].kind = 0;
+   rfu_net_run_frame(&net, ev, 2, NET_ORDER_LOWEST, false);
+
+   /* Frame 1: Host BCST_DATA + HOST_START; frame_update emits BROADCAST */
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = LINK_GBA_FRAME_SPAN + 1000ULL;
+   ev[0].kind = 1; ev[0].cmd = RFU_TCMD_BCST_DATA; ev[0].plen = 6;
+   ev[0].params[0] = 0x10203040u;
+   ev[0].params[1] = 0x50607080u;
+   ev[0].params[2] = 0x90A0B0C0u;
+   ev[0].params[3] = 0xD0E0F001u;
+   ev[0].params[4] = 0x13579BDFu;
+   ev[0].params[5] = 0x2468ACE0u;
+   ev[1].console = 0; ev[1].tick = LINK_GBA_FRAME_SPAN + 2000ULL;
+   ev[1].kind = 1; ev[1].cmd = RFU_TCMD_HOST_START;
+   rfu_net_run_frame(&net, ev, 2, NET_ORDER_LOWEST, true);
+
+   rfu_con_enter(&net, 0);
+   hdev = rfu_get_host_devid();
+   rfu_con_leave(&net, 0);
+
+   /* Frame 2: Client connects */
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 1; ev[0].tick = 2ULL * LINK_GBA_FRAME_SPAN + 10000ULL;
+   ev[0].kind = 1; ev[0].cmd = RFU_TCMD_BCRD_START;
+   ev[1].console = 1; ev[1].tick = 2ULL * LINK_GBA_FRAME_SPAN + 11000ULL;
+   ev[1].kind = 1; ev[1].cmd = RFU_TCMD_BCRD_FETCH;
+   ev[2].console = 1; ev[2].tick = 2ULL * LINK_GBA_FRAME_SPAN + 12000ULL;
+   ev[2].kind = 1; ev[2].cmd = RFU_TCMD_CONNECT; ev[2].plen = 1;
+   ev[2].params[0] = hdev;
+   rfu_net_run_frame(&net, ev, 3, NET_ORDER_LOWEST, false);
+
+   /* Frame 3: Queue unread host->client & client->host packets, plus late in-flight messages */
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 3ULL * LINK_GBA_FRAME_SPAN + 5000ULL;
+   ev[0].kind = 1; ev[0].cmd = RFU_TCMD_SEND_DATA; ev[0].plen = 3;
+   ev[0].params[0] = 8u;
+   ev[0].params[1] = 0xABCD0001u;
+   ev[0].params[2] = 0xABCD0002u;
+   ev[1].console = 1; ev[1].tick = 3ULL * LINK_GBA_FRAME_SPAN + 6000ULL;
+   ev[1].kind = 1; ev[1].cmd = RFU_TCMD_SEND_DATA; ev[1].plen = 2;
+   ev[1].params[0] = (4u << 8);
+   ev[1].params[1] = 0xDCBA9876u;
+   /* Late sends at frame_end - 2000 land inside Frame 4 (4096 air cycles) */
+   ev[2].console = 0; ev[2].tick = 4ULL * LINK_GBA_FRAME_SPAN - 2000ULL;
+   ev[2].kind = 1; ev[2].cmd = RFU_TCMD_SEND_DATA; ev[2].plen = 2;
+   ev[2].params[0] = 4u;
+   ev[2].params[1] = 0x0F0E0D0Cu;
+   ev[3].console = 1; ev[3].tick = 4ULL * LINK_GBA_FRAME_SPAN - 1500ULL;
+   ev[3].kind = 1; ev[3].cmd = RFU_TCMD_SEND_DATA; ev[3].plen = 2;
+   ev[3].params[0] = (4u << 8);
+   ev[3].params[1] = 0x1A2B3C4Du;
+   rfu_net_run_frame(&net, ev, 4, NET_ORDER_LOWEST, false);
+
+   /* Also emit an overshoot held send at Frame 3 edge so bus.held[] is active at save */
+   rfu_net_begin_frame(&net, NET_ORDER_LOWEST);
+   rfu_con_enter(&net, 0);
+   rfu_update((unsigned)(LINK_GBA_FRAME_SPAN + 20ULL));
+   {
+      struct rfu_net_event ov;
+      memset(&ov, 0, sizeof(ov));
+      ov.cmd = RFU_TCMD_SEND_DATA;
+      ov.plen = 2;
+      ov.params[0] = 4u;
+      ov.params[1] = 0x77778888u;
+      rfu_test_spi_cmd(&ov);
+      rfu_update(0);
+   }
+   rfu_con_leave(&net, 0);
+   rfu_con_enter(&net, 1);
+   rfu_update((unsigned)LINK_GBA_FRAME_SPAN);
+   rfu_con_leave(&net, 1);
+   rfu_net_end_frame(&net, NET_ORDER_LOWEST, true);
+
+   rfu_con_enter(&net, 0);
+   check("Host has held send at frame edge before save",
+         rfu_get_link_bus()->held_count >= 1u);
+   rfu_con_leave(&net, 0);
+
+   /* Direct headroom check, mid-command WAITDAT, bus.queue[], & pending_tx roundtrip */
+   {
+      struct rfu_net_event cmd_ev;
+      static struct rfu_net_bus qnet;
+      u8 ack_pkt[16];
+      u32 ack_word;
+
+      rfu_con_enter(&net, 0);
+      check("rfu_write_savestate returns 0 when max_bytes too small",
+            rfu_write_savestate(st_mid, 8u) == 0u);
+      rfu_con_leave(&net, 0);
+
+      /* Test mid-command WAITDAT (3 of 6 BCST_DATA words sent) + pending_tx + bus.queue[] */
+      rfu_net_init_bus(&qnet, 2, 2);
+      rfu_net_open_all(&qnet);
+      rfu_con_enter(&qnet, 0);
+      rfu_reset();
+      rfu_test_handshake();
+      memset(&cmd_ev, 0, sizeof(cmd_ev));
+      cmd_ev.cmd = RFU_TCMD_HOST_START;
+      rfu_test_spi_cmd(&cmd_ev);
+      rfu_con_leave(&qnet, 0);
+
+      /* Queue a bus.queue[] entry via frame start advance */
+      rfu_test_pack_be32(ack_pkt + 0, RFU_TEST_MAGIC_RFU2);
+      rfu_test_pack_be32(ack_pkt + 4, 7u);
+      rfu_test_pack_be16(ack_pkt + 8, 0x3333u);
+      rfu_test_pack_be16(ack_pkt + 10, 0x1111u);
+      rfu_test_pack_be32(ack_pkt + 12, 0u);
+      net_enqueue_inbox(&qnet.slots[0], 2000ULL, 1u, ack_pkt, sizeof(ack_pkt));
+
+      rfu_net_begin_frame(&qnet, NET_ORDER_LOWEST);
+      rfu_con_enter(&qnet, 1);
+      rfu_update(100u);
+      rfu_con_leave(&qnet, 1);
+      rfu_con_enter(&qnet, 0);
+      rfu_update(100u);
+
+      /* Send first 3 words of BCST_DATA (plen=6) to park in WAITDAT */
+      rfu_transfer(0x99660616u);
+      rfu_transfer(0x01020304u);
+      rfu_transfer(0x05060708u);
+      rfu_transfer(0x090A0B0Cu);
+      check("Mid-frame parked in WAITDAT with queued bus msg",
+            rfu_get_comstate() == 3u /* RFU_COMSTATE_WAITDAT */ &&
+            rfu_get_link_bus()->queue_count == 1u);
+      rfu_con_leave(&qnet, 0);
+
+      rfu_state_save_console(&qnet, 0, st_mid);
+      rfu_con_enter(&qnet, 0);
+      rfu_update((unsigned)(LINK_GBA_FRAME_SPAN - 100u));
+      rfu_con_leave(&qnet, 0);
+      rfu_con_enter(&qnet, 1);
+      rfu_update((unsigned)(LINK_GBA_FRAME_SPAN - 100u));
+      rfu_con_leave(&qnet, 1);
+      rfu_net_end_frame(&qnet, NET_ORDER_LOWEST, false);
+
+      rfu_con_enter(&qnet, 0);
+      rfu_reset();
+      rfu_con_leave(&qnet, 0);
+
+      check("Mid-WAITDAT & bus.queue[] state loads cleanly",
+            rfu_state_load_console(&qnet, 0, st_mid));
+      rfu_con_enter(&qnet, 0);
+      check("Mid-WAITDAT & bus.queue[] restored exact comstate and queue_count",
+            rfu_get_comstate() == 3u &&
+            rfu_get_link_bus()->queue_count == 1u);
+      rfu_transfer(0x0D0E0F10u);
+      rfu_transfer(0x11121314u);
+      rfu_transfer(0x15161718u);
+      ack_word = rfu_transfer(0x80000000u);
+      check("Resumed WAITDAT completed BCST_DATA cleanly",
+            ack_word == 0x99660096u);
+      rfu_con_leave(&qnet, 0);
+      rfu_net_close_all(&qnet);
+   }
+
+   /* Save both consoles' 416 KiB savestates */
+   rfu_state_save_console(&net, 0, st0);
+   rfu_state_save_console(&net, 1, st1);
+   rfu_state_snapshot_slots(&net, saved_slots);
+
+   docsize = bson_read_u32(st0);
+   zpad = bson_find_key(st0, "zpadding");
+   check("RFU savestate docsize == GBA_STATE_MEM_SIZE",
+         docsize == GBA_STATE_MEM_SIZE);
+   check("RFU savestate zpadding > 0, rfu-state present, link-sio absent",
+         bson_contains_key(st0, "zpadding", BSON_TYPE_BIN) &&
+         zpad != NULL && bson_read_u32(zpad) > 0 &&
+         bson_contains_key(st0, "rfu-state", BSON_TYPE_BIN) &&
+         bson_find_key(st0, "link-sio") == NULL);
+
+   /* Run 3 frames forward */
+   net.wire_count = 0;
+   net.slots[0].sent_count = 0;
+   net.slots[1].sent_count = 0;
+   test_rfu_state_run_3_frames(&net, 5ULL * LINK_GBA_FRAME_SPAN, orig_ev);
+   ref_trace = net;
+
+   for (i = 0; i < 2; i++)
+   {
+      rfu_con_enter(&net, i);
+      orig_state[i] = rfu_get_state();
+      orig_comstate[i] = rfu_get_comstate();
+      orig_node[i] = rfu_get_node_id();
+      orig_hdev[i] = rfu_get_host_devid();
+      orig_cdev[i] = rfu_get_client_devid();
+      rfu_con_leave(&net, i);
+   }
+
+   check("Original 3-frame RFU run delivered queued & held packets with 0 breaches",
+         orig_ev[0].resp_len == 2u && orig_ev[1].resp_len == 3u &&
+         orig_ev[2].resp_len == 2u && orig_ev[3].resp_len == 2u &&
+         orig_ev[4].resp_len == 7u && orig_ev[5].resp_len == 2u &&
+         net.breaches == 0);
+
+   /* Load both saved states and re-run the exact 3 frames */
+   rfu_state_restore_slots(&net, saved_slots);
+   check("Load saved RFU state console 0 and 1 succeeds",
+         rfu_state_load_console(&net, 0, st0) &&
+         rfu_state_load_console(&net, 1, st1));
+
+   test_rfu_state_run_3_frames(&net, 5ULL * LINK_GBA_FRAME_SPAN, reload_ev);
+
+   match = true;
+   for (i = 0; i < 6; i++)
+   {
+      if (orig_ev[i].resp_len != reload_ev[i].resp_len ||
+          memcmp(orig_ev[i].resp, reload_ev[i].resp, sizeof(orig_ev[i].resp)) != 0)
+         match = false;
+   }
+   for (i = 0; i < 2; i++)
+   {
+      rfu_con_enter(&net, i);
+      if (rfu_get_state() != orig_state[i] ||
+          rfu_get_comstate() != orig_comstate[i] ||
+          rfu_get_node_id() != orig_node[i] ||
+          rfu_get_host_devid() != orig_hdev[i] ||
+          rfu_get_client_devid() != orig_cdev[i])
+         match = false;
+      rfu_con_leave(&net, i);
+   }
+
+   check("RFU post-load 3-frame run matches packet delivery & rfu_state identically",
+         match);
+   check("RFU post-load 3-frame run matches wire logs identically",
+         rfu_wire_logs_equal(&net, &ref_trace));
+   check("RFU mid-exchange roundtrip zero breaches", net.breaches == 0);
+
+   rfu_net_close_all(&net);
+   state_shutdown_rom();
+}
+
+static void rfu_push_bus_bcast(struct net_slot *slot, uint64_t tick,
+      unsigned from, u16 devid, u32 seed)
+{
+   u8 pkt[40];
+   u32 i;
+   rfu_test_pack_be32(pkt + 0, RFU_TEST_MAGIC_RFU2);
+   rfu_test_pack_be32(pkt + 4, 0u); /* NET_RFU_BROADCAST */
+   rfu_test_pack_be16(pkt + 8, devid);
+   rfu_test_pack_be16(pkt + 10, 0u);
+   rfu_test_pack_be32(pkt + 12, devid);
+   for (i = 0; i < 6u; i++)
+      rfu_test_pack_be32(pkt + 16 + i * 4, seed + i * 0x01010101u);
+   net_enqueue_inbox(slot, tick, from, pkt, sizeof(pkt));
+}
+
+static void rfu_push_bus_client_pkt(struct net_slot *slot, uint64_t tick,
+      unsigned from, u16 cdev, u16 hdev, u32 clnum, const u8 *payload, u8 plen)
+{
+   u8 pkt[108];
+   memset(pkt, 0, sizeof(pkt));
+   rfu_test_pack_be32(pkt + 0, RFU_TEST_MAGIC_RFU2);
+   rfu_test_pack_be32(pkt + 4, 6u); /* NET_RFU_CLIENT_SEND */
+   rfu_test_pack_be16(pkt + 8, cdev);
+   rfu_test_pack_be16(pkt + 10, hdev);
+   rfu_test_pack_be32(pkt + 12, ((u32)plen << 24) | (clnum << 16) | cdev);
+   memcpy(pkt + 16, payload, plen);
+   net_enqueue_inbox(slot, tick, from, pkt, sizeof(pkt));
+}
+
+static void rfu_push_bus_host_pkt(struct net_slot *slot, uint64_t tick,
+      unsigned from, u16 hdev, const u8 *payload, u8 plen)
+{
+   u8 pkt[108];
+   memset(pkt, 0, sizeof(pkt));
+   rfu_test_pack_be32(pkt + 0, RFU_TEST_MAGIC_RFU2);
+   rfu_test_pack_be32(pkt + 4, 5u); /* NET_RFU_HOST_SEND */
+   rfu_test_pack_be16(pkt + 8, hdev);
+   rfu_test_pack_be16(pkt + 10, 0u);
+   rfu_test_pack_be32(pkt + 12, (u32)plen);
+   memcpy(pkt + 16, payload, plen);
+   net_enqueue_inbox(slot, tick, from, pkt, sizeof(pkt));
+}
+
+static void test_rfu_state_worst_case_fits_budget(void)
+{
+   static struct rfu_net_bus net;
+   static u8 host_buf[GBA_STATE_MEM_SIZE];
+   static u8 cli_buf[GBA_STATE_MEM_SIZE];
+   struct rfu_net_event ev;
+   u16 hdev;
+   u16 cdev[4];
+   u32 slot_idx;
+   u32 pkt_idx;
+   u32 b;
+   u8 pat[92];
+   const u8 *zpad;
+   const u8 *rfu_bin;
+   bool host_ok, cli_ok;
+
+   state_boot_rom();
+
+   /* 1. Host worst-case: 4 host client queues (32 x 16 B) + 32 peer_bcst + 32 queued 108B msgs */
+   rfu_net_init_bus(&net, 2, 2);
+   rfu_net_open_all(&net);
+
+   rfu_con_enter(&net, 0);
+   rfu_reset();
+   rfu_test_handshake();
+   memset(&ev, 0, sizeof(ev));
+   ev.cmd = RFU_TCMD_HOST_START;
+   rfu_test_spi_cmd(&ev);
+   hdev = rfu_get_host_devid();
+   rfu_con_leave(&net, 0);
+
+   /* Connect 4 clients via RFU2 CONNECT_REQ */
+   for (slot_idx = 0; slot_idx < 4u; slot_idx++)
+   {
+      u8 req[16];
+      rfu_test_pack_be32(req + 0, RFU_TEST_MAGIC_RFU2);
+      rfu_test_pack_be32(req + 4, 1u); /* CONNECT_REQ */
+      rfu_test_pack_be16(req + 8, (u16)(0x1001u + slot_idx));
+      rfu_test_pack_be16(req + 10, hdev);
+      rfu_test_pack_be32(req + 12, hdev);
+      net_enqueue_inbox(&net.slots[0], 1000ULL + slot_idx * 10ULL, 1u, req, sizeof(req));
+   }
+   rfu_net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST, false);
+
+   for (slot_idx = 0; slot_idx < 4u; slot_idx++)
+   {
+      cdev[slot_idx] = 0;
+      for (b = 0; b < net.wire_count; b++)
+      {
+         const struct net_sent_rec *w = &net.wire_log[b];
+         if (w->len == 16u && rfu_test_be32(w->data + 4) == 2u &&
+             rfu_test_be16(w->data + 10) == (u16)(0x1001u + slot_idx))
+         {
+            cdev[slot_idx] = (u16)(rfu_test_be32(w->data + 12) & 0xFFFFu);
+            break;
+         }
+      }
+   }
+   check("Worst-case host connected all 4 client slots",
+         cdev[0] && cdev[1] && cdev[2] && cdev[3]);
+
+   /* Fill all 32 peer_bcst entries + all 4 x 32 x 16B host client queues across 3 frames */
+   {
+      uint64_t f_t = LINK_GBA_FRAME_SPAN;
+      for (b = 0; b < 32u; b++)
+         rfu_push_bus_bcast(&net.slots[0], f_t + 100ULL + b, 1u,
+               (u16)(0x3000u + b), 0xA0000000u + (b << 16));
+      for (slot_idx = 0; slot_idx < 4u; slot_idx++)
+      {
+         for (pkt_idx = 0; pkt_idx < 16u; pkt_idx++)
+         {
+            for (b = 0; b < 16u; b++)
+               pat[b] = (u8)((slot_idx * 37u + pkt_idx * 13u + b) & 0xFFu);
+            if (pkt_idx == 0 && pat[2] == 0 && pat[3] == 0)
+               pat[2] = 0xAAu;
+            rfu_push_bus_client_pkt(&net.slots[0], f_t + 5000ULL + pkt_idx * 16u + slot_idx,
+                  1u, cdev[slot_idx], hdev, slot_idx, pat, 16u);
+         }
+      }
+      rfu_net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST, false);
+
+      f_t = 2ULL * LINK_GBA_FRAME_SPAN;
+      for (slot_idx = 0; slot_idx < 4u; slot_idx++)
+      {
+         for (pkt_idx = 16u; pkt_idx < 32u; pkt_idx++)
+         {
+            for (b = 0; b < 16u; b++)
+               pat[b] = (u8)((slot_idx * 37u + pkt_idx * 13u + b) & 0xFFu);
+            if (pat[2] == 0)
+               pat[2] = 0x55u;
+            rfu_push_bus_client_pkt(&net.slots[0], f_t + 5000ULL + pkt_idx * 16u + slot_idx,
+                  1u, cdev[slot_idx], hdev, slot_idx, pat, 16u);
+         }
+      }
+      rfu_net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST, false);
+   }
+
+   /* Frame 3 mid-frame: drain 32 queued 108-byte link messages into bus.queue[] before save */
+   rfu_net_begin_frame(&net, NET_ORDER_LOWEST);
+   {
+      uint64_t f3 = 3ULL * LINK_GBA_FRAME_SPAN;
+      for (b = 0; b < 32u; b++)
+      {
+         memset(pat, (int)(0x80u + b), 16u);
+         rfu_push_bus_client_pkt(&net.slots[0], f3 + 2000ULL + b,
+               1u, cdev[0], hdev, 0u, pat, 16u);
+      }
+      /* Advance console 1 ahead by 4096 so console 0 gets grant=f3+4096 at rfu_update(10) */
+      rfu_con_enter(&net, 1);
+      rfu_update(8192u);
+      rfu_con_leave(&net, 1);
+      rfu_con_enter(&net, 0);
+      rfu_update(100u);
+      check("Host worst-case has 32 queued 108B msgs before save",
+            rfu_get_link_bus()->queue_count == 32u);
+      rfu_con_leave(&net, 0);
+   }
+
+   rfu_state_save_console(&net, 0, host_buf);
+   zpad = bson_find_key(host_buf, "zpadding");
+   rfu_bin = bson_find_key(host_buf, "rfu-state");
+   check("Host worst-case savestate fits GBA_STATE_MEM_SIZE with zpadding > 0",
+         bson_read_u32(host_buf) == GBA_STATE_MEM_SIZE &&
+         zpad != NULL && bson_read_u32(zpad) > 0 &&
+         rfu_bin != NULL);
+
+   /* Finish frame cleanly then verify lossless restore & full drain of all 4 x 32 x 16B packets */
+   rfu_con_enter(&net, 0);
+   rfu_update((unsigned)(LINK_GBA_FRAME_SPAN - 100u));
+   rfu_con_leave(&net, 0);
+   rfu_con_enter(&net, 1);
+   rfu_update((unsigned)(LINK_GBA_FRAME_SPAN - 8192u));
+   rfu_con_leave(&net, 1);
+   rfu_net_end_frame(&net, NET_ORDER_LOWEST, false);
+
+   rfu_con_enter(&net, 0);
+   rfu_reset();
+   rfu_con_leave(&net, 0);
+
+   host_ok = rfu_state_load_console(&net, 0, host_buf);
+   rfu_con_enter(&net, 0);
+   check("Host worst-case load restores 32 queued 108B msgs & 4 clients",
+         host_ok && rfu_get_link_bus()->queue_count == 32u &&
+         rfu_get_host_devid() == hdev);
+   {
+      bool pkts_ok = true;
+      for (pkt_idx = 0; pkt_idx < 32u; pkt_idx++)
+      {
+         struct rfu_net_event rev;
+         memset(&rev, 0, sizeof(rev));
+         rev.cmd = RFU_TCMD_RECV_DATA;
+         if (!rfu_test_spi_cmd(&rev) || rev.resp_len != 17u)
+         {
+            pkts_ok = false;
+            break;
+         }
+         for (slot_idx = 0; slot_idx < 4u; slot_idx++)
+         {
+            if (((rev.resp[0] >> (8 + slot_idx * 5)) & 0x1Fu) != 16u)
+               pkts_ok = false;
+            for (b = 0; b < 16u; b++)
+            {
+               u8 got = (u8)(rev.resp[1 + slot_idx * 4 + (b / 4u)] >> (8u * (b & 3u)));
+               u8 exp = (u8)((slot_idx * 37u + pkt_idx * 13u + b) & 0xFFu);
+               if (pkt_idx == 0 && b == 2u && ((slot_idx * 37u + 2u) & 0xFFu) == 0 &&
+                   ((slot_idx * 37u + 3u) & 0xFFu) == 0)
+                  exp = 0xAAu;
+               if (pkt_idx >= 16u && b == 2u &&
+                   ((slot_idx * 37u + pkt_idx * 13u + 2u) & 0xFFu) == 0)
+                  exp = 0x55u;
+               if (got != exp)
+                  pkts_ok = false;
+            }
+         }
+      }
+      check("Host worst-case round-trips all 4 x 32 x 16B client packets losslessly",
+            pkts_ok);
+   }
+   rfu_con_leave(&net, 0);
+   rfu_net_close_all(&net);
+
+   /* 2. Client worst-case: 32 x 92 B client packets + 32 peer_bcst + 32 queued 108B msgs */
+   rfu_net_init_bus(&net, 2, 2);
+   rfu_net_open_all(&net);
+
+   rfu_con_enter(&net, 0);
+   rfu_reset();
+   rfu_test_handshake();
+   memset(&ev, 0, sizeof(ev));
+   ev.cmd = RFU_TCMD_HOST_START;
+   rfu_test_spi_cmd(&ev);
+   hdev = rfu_get_host_devid();
+   rfu_con_leave(&net, 0);
+
+   rfu_con_enter(&net, 1);
+   rfu_reset();
+   rfu_test_handshake();
+   rfu_con_leave(&net, 1);
+
+   rfu_push_bus_bcast(&net.slots[1], 1000ULL, 0u, hdev, 0x11112222u);
+   rfu_net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST, false);
+
+   memset(&ev, 0, sizeof(ev));
+   ev.console = 1; ev.tick = LINK_GBA_FRAME_SPAN + 5000ULL;
+   ev.kind = 1; ev.cmd = RFU_TCMD_CONNECT; ev.plen = 1; ev.params[0] = hdev;
+   rfu_net_run_frame(&net, &ev, 1, NET_ORDER_LOWEST, false);
+
+   {
+      uint64_t f2 = 2ULL * LINK_GBA_FRAME_SPAN;
+      for (b = 0; b < 32u; b++)
+         rfu_push_bus_bcast(&net.slots[1], f2 + 100ULL + b, 0u,
+               (u16)(0x4000u + b), 0xB0000000u + b);
+      for (pkt_idx = 0; pkt_idx < 32u; pkt_idx++)
+      {
+         for (b = 0; b < 92u; b++)
+            pat[b] = (u8)((pkt_idx * 29u + b * 7u + 1u) & 0xFFu);
+         rfu_push_bus_host_pkt(&net.slots[1], f2 + 5000ULL + pkt_idx * 16u,
+               0u, hdev, pat, 92u);
+      }
+      rfu_net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST, false);
+   }
+
+   {
+      uint64_t f3 = 3ULL * LINK_GBA_FRAME_SPAN;
+      for (b = 0; b < 32u; b++)
+      {
+         memset(pat, (int)(0x40u + b), 92u);
+         rfu_push_bus_host_pkt(&net.slots[1], f3 + 2000ULL + b,
+               0u, hdev, pat, 92u);
+      }
+      rfu_net_begin_frame(&net, NET_ORDER_LOWEST);
+      rfu_con_enter(&net, 0);
+      rfu_update(100u);
+      rfu_con_leave(&net, 0);
+      rfu_con_enter(&net, 1);
+      rfu_update(100u);
+      check("Client worst-case has 32 queued 108B msgs before save",
+            rfu_get_link_bus()->queue_count == 32u);
+      rfu_con_leave(&net, 1);
+   }
+
+   rfu_state_save_console(&net, 1, cli_buf);
+   zpad = bson_find_key(cli_buf, "zpadding");
+   rfu_bin = bson_find_key(cli_buf, "rfu-state");
+   check("Client worst-case savestate fits GBA_STATE_MEM_SIZE with zpadding > 0",
+         bson_read_u32(cli_buf) == GBA_STATE_MEM_SIZE &&
+         zpad != NULL && bson_read_u32(zpad) > 0 &&
+         rfu_bin != NULL);
+
+   rfu_con_enter(&net, 1);
+   rfu_update((unsigned)(LINK_GBA_FRAME_SPAN - 100u));
+   rfu_con_leave(&net, 1);
+   rfu_con_enter(&net, 0);
+   rfu_update((unsigned)(LINK_GBA_FRAME_SPAN - 100u));
+   rfu_con_leave(&net, 0);
+   rfu_net_end_frame(&net, NET_ORDER_LOWEST, false);
+
+   rfu_con_enter(&net, 1);
+   rfu_reset();
+   rfu_con_leave(&net, 1);
+
+   cli_ok = rfu_state_load_console(&net, 1, cli_buf);
+   rfu_con_enter(&net, 1);
+   check("Client worst-case load restores 32 queued 108B msgs & host_devid",
+         cli_ok && rfu_get_link_bus()->queue_count == 32u &&
+         rfu_get_client_host_devid() == hdev);
+   {
+      bool pkts_ok = true;
+      for (pkt_idx = 0; pkt_idx < 32u; pkt_idx++)
+      {
+         struct rfu_net_event rev;
+         memset(&rev, 0, sizeof(rev));
+         rev.cmd = RFU_TCMD_RECV_DATA;
+         if (!rfu_test_spi_cmd(&rev) || rev.resp_len != 24u || rev.resp[0] != 92u)
+         {
+            pkts_ok = false;
+            break;
+         }
+         for (b = 0; b < 92u; b++)
+         {
+            u8 got = (u8)(rev.resp[1 + (b / 4u)] >> (8u * (b & 3u)));
+            u8 exp = (u8)((pkt_idx * 29u + b * 7u + 1u) & 0xFFu);
+            if (got != exp)
+               pkts_ok = false;
+         }
+      }
+      check("Client worst-case round-trips all 32 x 92B host packets losslessly",
+            pkts_ok);
+   }
+   rfu_con_leave(&net, 1);
+   rfu_net_close_all(&net);
+
+   /* 3. Combined worst-case: verify both 4x32x16B host + 32x92B client + 32 bcst + 32x108B queue fit together */
+   {
+      static u8 comb_in[GBA_STATE_MEM_SIZE];
+      static u8 comb_out[GBA_STATE_MEM_SIZE];
+      const u8 *h_bin = bson_find_key(host_buf, "rfu-state");
+      const u8 *c_bin = bson_find_key(cli_buf, "rfu-state");
+      if (h_bin && c_bin)
+      {
+         /* Locate host_queues end, client_pkt_count, and tail in host_buf & cli_buf */
+         u32 h_sz = bson_read_u32(h_bin);
+         u32 c_sz = bson_read_u32(c_bin);
+         const u8 *hp = h_bin + 5;
+         const u8 *cp = c_bin + 5;
+         u16 h_act = (u16)(hp[70] | ((u16)hp[71] << 8));
+         u16 c_act = (u16)(cp[70] | ((u16)cp[71] << 8));
+         unsigned h_txw = ((unsigned)hp[93] + 3u) >> 2;
+         unsigned c_txw = ((unsigned)cp[93] + 3u) >> 2;
+         unsigned h_pos;
+         unsigned c_pos;
+         unsigned c_cnt_off, c_end_off, h_cnt_off;
+         unsigned new_sz;
+         unsigned delta;
+         u32 c_pkt_bytes;
+
+         if (h_txw > 23u) h_txw = 23u;
+         if (c_txw > 23u) c_txw = 23u;
+         h_pos = 130u + ((unsigned)h_act + h_txw) * 4u;
+         c_pos = 130u + ((unsigned)c_act + c_txw) * 4u;
+
+         for (slot_idx = 0; slot_idx < 4u && h_pos + 15u <= h_sz; slot_idx++)
+         {
+            u8 pc = hp[h_pos + 14u];
+            h_pos += 15u;
+            for (pkt_idx = 0; pkt_idx < pc && h_pos < h_sz; pkt_idx++)
+               h_pos += 1u + hp[h_pos];
+         }
+         h_cnt_off = h_pos;
+
+         for (slot_idx = 0; slot_idx < 4u && c_pos + 15u <= c_sz; slot_idx++)
+         {
+            u8 pc = cp[c_pos + 14u];
+            c_pos += 15u;
+            for (pkt_idx = 0; pkt_idx < pc && c_pos < c_sz; pkt_idx++)
+               c_pos += 1u + cp[c_pos];
+         }
+         c_cnt_off = c_pos;
+         if (c_cnt_off < c_sz)
+         {
+            u8 cpc = cp[c_pos++];
+            for (pkt_idx = 0; pkt_idx < cpc && c_pos + 2u <= c_sz; pkt_idx++)
+            {
+               u16 hl = (u16)(cp[c_pos] | ((u16)cp[c_pos + 1u] << 8));
+               c_pos += 2u + hl;
+            }
+         }
+         c_end_off = c_pos;
+         c_pkt_bytes = c_end_off - c_cnt_off;
+
+         if (h_cnt_off < h_sz && hp[h_cnt_off] == 0u && c_pkt_bytes > 1u)
+         {
+            const u8 *hz = bson_find_key(host_buf, "zpadding");
+            u32 hz_sz = hz ? bson_read_u32(hz) : 0u;
+            delta = c_pkt_bytes - 1u;
+            new_sz = h_sz + delta;
+            if (hz && hz_sz > delta)
+            {
+               size_t h_bin_off = (size_t)(h_bin - host_buf);
+               size_t split_off = h_bin_off + 5u + h_cnt_off;
+               size_t hz_off = (size_t)(hz - host_buf);
+               size_t after_h_cnt = split_off + 1u;
+               u8 *wp = comb_in;
+
+               memcpy(wp, host_buf, split_off);
+               wp += split_off;
+               memcpy(wp, cp + c_cnt_off, c_pkt_bytes);
+               wp += c_pkt_bytes;
+               memcpy(wp, host_buf + after_h_cnt, hz_off + 5u - after_h_cnt);
+               wp += (hz_off + 5u - after_h_cnt);
+               /* Update rfu-state binary length and zpadding length */
+               {
+                  u8 *lp = &comb_in[h_bin_off];
+                  u8 *zp = &comb_in[(size_t)(hz - host_buf) + delta];
+                  u8 *dp = comb_in;
+                  u32 new_z = hz_sz - delta;
+                  memset(wp, 0, new_z);
+                  wp += new_z;
+                  *wp++ = 0u;
+                  bson_write_u32(lp, new_sz);
+                  bson_write_u32(zp, new_z);
+                  bson_write_u32(dp, GBA_STATE_MEM_SIZE);
+               }
+
+               rfu_net_init_bus(&net, 1, 0);
+               rfu_net_open_all(&net);
+               check("Combined worst-case state loads cleanly",
+                     rfu_state_load_console(&net, 0, comb_in));
+               /* Enable continuous PSG audio and advance past wrap threshold to stress
+                * sound ring-buf alongside worst-case rfu-state budget coordination. */
+               write_memory16(0x04000084u, 0x0080u);
+               write_memory16(0x04000080u, 0xFF77u);
+               write_memory16(0x04000082u, 0x0002u);
+               write_memory16(0x04000060u, 0x0000u);
+               write_memory16(0x04000062u, 0xF080u);
+               write_memory16(0x04000064u, 0x8700u);
+               {
+                  unsigned f;
+                  for (f = 0; f < 4u; f++)
+                  {
+                     cpu_ticks += (u32)LINK_GBA_FRAME_SPAN;
+                     render_gbc_sound();
+                  }
+               }
+               rfu_state_save_console(&net, 0, comb_out);
+               {
+                  const u8 *cz = bson_find_key(comb_out, "zpadding");
+                  const u8 *cr = bson_find_key(comb_out, "rfu-state");
+                  u32 cr_sz = cr ? bson_read_u32(cr) : 0u;
+                  check("Combined worst-case gba_save_state fits GBA_STATE_MEM_SIZE with zpadding > 0",
+                        bson_read_u32(comb_out) == GBA_STATE_MEM_SIZE &&
+                        cz != NULL && bson_read_u32(cz) > 0 &&
+                        cr != NULL && cr_sz == new_sz &&
+                        cr_sz < 16384u);
+                  {
+                     bool reloaded = rfu_state_load_console(&net, 0, comb_out);
+                     unsigned qc = 0u;
+                     rfu_con_enter(&net, 0);
+                     qc = (unsigned)rfu_get_link_bus()->queue_count;
+                     rfu_con_leave(&net, 0);
+                     check("Combined worst-case re-loads losslessly",
+                           reloaded && qc == 32u);
+                  }
+               }
+               rfu_net_close_all(&net);
+            }
+         }
+      }
+   }
+
+   state_shutdown_rom();
+}
+
+static void test_rfu_state_legacy_and_crafted(void)
+{
+   static struct rfu_net_bus net;
+   static u8 legacy_buf[GBA_STATE_MEM_SIZE];
+   static u8 base_buf[GBA_STATE_MEM_SIZE];
+   static u8 bad_buf[GBA_STATE_MEM_SIZE];
+   struct rfu_net_event ev;
+   const retro_link_port_t *saved_handle;
+   const u8 *bin_field;
+   size_t off;
+   u32 orig_len;
+   u32 saved_state, saved_comstate;
+   u16 saved_node_id, saved_hdev;
+   uint64_t saved_now;
+   u8 pat[16];
+
+   state_boot_rom();
+
+   /* 1. Save a legacy state with no "rfu-state" key */
+   gba_save_state(legacy_buf);
+   check("Legacy state has no rfu-state key",
+         bson_find_key(legacy_buf, "rfu-state") == NULL);
+
+   /* Attach RFU bus and build rich active state */
+   rfu_net_init_bus(&net, 2, 2);
+   rfu_net_open_all(&net);
+
+   rfu_con_enter(&net, 0);
+   rfu_reset();
+   rfu_test_handshake();
+   memset(&ev, 0, sizeof(ev));
+   ev.cmd = RFU_TCMD_BCST_DATA; ev.plen = 6; ev.params[0] = 0x12345678u;
+   rfu_test_spi_cmd(&ev);
+   memset(&ev, 0, sizeof(ev));
+   ev.cmd = RFU_TCMD_HOST_START;
+   rfu_test_spi_cmd(&ev);
+   rfu_con_leave(&net, 0);
+
+   rfu_push_bus_bcast(&net.slots[0], 1000ULL, 1u, 0x2222u, 0x55667788u);
+   rfu_net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST, true);
+
+   /* Also populate a queued link message on slot 0 and save base_buf for crafted tests */
+   rfu_net_begin_frame(&net, NET_ORDER_LOWEST);
+   memset(pat, 0xA5, sizeof(pat));
+   rfu_push_bus_host_pkt(&net.slots[0], LINK_GBA_FRAME_SPAN + 2000ULL,
+         1u, 0x2222u, pat, 16u);
+   rfu_con_enter(&net, 1);
+   rfu_update(8192u);
+   rfu_con_leave(&net, 1);
+   rfu_con_enter(&net, 0);
+   rfu_update(100u);
+   saved_handle = rfu_get_link_bus()->handle;
+   check("Active RFU console before legacy load",
+         rfu_link_is_attached() &&
+         rfu_get_state() == RFU_TSTATE_HOST &&
+         rfu_get_comstate() == RFU_TCOM_WAITCMD &&
+         rfu_get_link_bus()->queue_count == 1u &&
+         rfu_get_link_bus()->frame_edge_known);
+   rfu_con_leave(&net, 0);
+
+   rfu_state_save_console(&net, 0, base_buf);
+
+   /* Finish frame so net slot state stays clean */
+   rfu_con_enter(&net, 0);
+   rfu_update((unsigned)(LINK_GBA_FRAME_SPAN - 100u));
+   rfu_con_leave(&net, 0);
+   rfu_con_enter(&net, 1);
+   rfu_update((unsigned)(LINK_GBA_FRAME_SPAN - 8192u));
+   rfu_con_leave(&net, 1);
+   rfu_net_end_frame(&net, NET_ORDER_LOWEST, false);
+
+   /* Load legacy state while attached */
+   check("Legacy state without rfu-state loads cleanly",
+         rfu_state_load_console(&net, 0, legacy_buf));
+
+   rfu_con_enter(&net, 0);
+   check("Legacy load preserves rfu_link_is_attached() and handle",
+         rfu_link_is_attached() && rfu_get_link_bus()->handle == saved_handle);
+   check("Legacy load resets RFU queues, edge, state, and broadcasts",
+         rfu_get_state() == RFU_TSTATE_IDLE &&
+         rfu_get_comstate() == RFU_TCOM_RESET &&
+         rfu_get_link_bus()->now == 0ULL &&
+         !rfu_get_link_bus()->frame_edge_known &&
+         rfu_get_link_bus()->queue_count == 0u &&
+         rfu_get_link_bus()->held_count == 0u);
+   {
+      struct rfu_net_event bfetch;
+      rfu_test_handshake();
+      memset(&bfetch, 0, sizeof(bfetch));
+      bfetch.cmd = RFU_TCMD_BCRD_FETCH;
+      check("Legacy load cleared peer broadcasts",
+            rfu_test_spi_cmd(&bfetch) && bfetch.resp_len == 0u);
+   }
+   rfu_con_leave(&net, 0);
+
+   /* 2. Restore base_buf as live sentinel, then test crafted blobs */
+   check("Base state restores for crafted tests",
+         rfu_state_load_console(&net, 0, base_buf));
+   rfu_con_enter(&net, 0);
+   saved_state = rfu_get_state();
+   saved_comstate = rfu_get_comstate();
+   saved_node_id = rfu_get_node_id();
+   saved_hdev = rfu_get_host_devid();
+   saved_now = rfu_get_link_bus()->now;
+   rfu_con_leave(&net, 0);
+
+   bin_field = bson_find_key(base_buf, "rfu-state");
+   check("Base savestate contains rfu-state", bin_field != NULL);
+   if (bin_field)
+   {
+      off = (size_t)(bin_field - base_buf);
+      orig_len = bson_read_u32(bin_field);
+
+      /* Check direct API NULL / absent / corrupt handling */
+      check("rfu_check_savestate(NULL) returns false", !rfu_check_savestate(NULL));
+      check("rfu_read_savestate(NULL) returns false", !rfu_read_savestate(NULL));
+      check("rfu_check_savestate(legacy) returns true", rfu_check_savestate(legacy_buf));
+
+      /* a) Version mismatch */
+      memcpy(bad_buf, base_buf, sizeof(bad_buf));
+      bad_buf[off + 5] = 99u;
+      check("Crafted RFU version=99 rejected without mutating live state",
+            !rfu_state_load_console(&net, 0, bad_buf) &&
+            net.cons[0].rfu != NULL);
+      rfu_con_enter(&net, 0);
+      check("Crafted version=99 kept state/comstate/node/now identical",
+            rfu_get_state() == saved_state &&
+            rfu_get_comstate() == saved_comstate &&
+            rfu_get_node_id() == saved_node_id &&
+            rfu_get_host_devid() == saved_hdev &&
+            rfu_get_link_bus()->now == saved_now);
+      rfu_con_leave(&net, 0);
+
+      /* b) Wrong BSON type */
+      memcpy(bad_buf, base_buf, sizeof(bad_buf));
+      bad_buf[off - 10u - 1u] = BSON_TYPE_INT32;
+      check("Crafted wrong BSON type rejected",
+            !rfu_state_load_console(&net, 0, bad_buf));
+
+      /* c) Oversized BSON binary length past doclen */
+      memcpy(bad_buf, base_buf, sizeof(bad_buf));
+      {
+         u8 *lp = &bad_buf[off];
+         bson_write_u32(lp, 0x7FFFFFFFu);
+      }
+      check("Crafted oversized BSON binary length rejected",
+            !rfu_state_load_console(&net, 0, bad_buf));
+
+      /* d) Truncated binary length */
+      memcpy(bad_buf, base_buf, sizeof(bad_buf));
+      {
+         u8 *lp = &bad_buf[off];
+         bson_write_u32(lp, orig_len - 4u);
+      }
+      check("Crafted truncated binary length rejected",
+            !rfu_state_load_console(&net, 0, bad_buf));
+
+      /* e) Trailing garbage byte in binary payload */
+      memcpy(bad_buf, base_buf, sizeof(bad_buf));
+      {
+         const u8 *zb = bson_find_key(bad_buf, "zpadding");
+         u32 zlen = zb ? bson_read_u32(zb) : 0u;
+         if (zb && zlen > 2u)
+         {
+            u8 *lp = &bad_buf[off];
+            u8 *zp = &bad_buf[(size_t)(zb - bad_buf) + 1u];
+            memmove(bad_buf + off + 5u + orig_len + 1u,
+                    bad_buf + off + 5u + orig_len,
+                    (size_t)(zb - bad_buf) + 5u - (off + 5u + orig_len));
+            bad_buf[off + 5u + orig_len] = 0xEEu;
+            bson_write_u32(lp, orig_len + 1u);
+            bson_write_u32(zp, zlen - 1u);
+            check("Crafted trailing byte in rfu-state rejected",
+                  !rfu_state_load_console(&net, 0, bad_buf));
+         }
+      }
+
+      /* f) Invalid comstate (offset 56..59) */
+      memcpy(bad_buf, base_buf, sizeof(bad_buf));
+      bad_buf[off + 5u + 56u] = 99u;
+      check("Crafted invalid comstate=99 rejected",
+            !rfu_state_load_console(&net, 0, bad_buf));
+
+      /* g) Invalid state (offset 64..67) */
+      memcpy(bad_buf, base_buf, sizeof(bad_buf));
+      bad_buf[off + 5u + 64u] = 99u;
+      check("Crafted invalid rfu_state=99 rejected",
+            !rfu_state_load_console(&net, 0, bad_buf));
+
+      /* h) Invalid bus.self_id (offset 33..36) and bus.peers (37..40) */
+      memcpy(bad_buf, base_buf, sizeof(bad_buf));
+      bad_buf[off + 5u + 33u] = 99u;
+      check("Crafted bus.self_id=99 rejected",
+            !rfu_state_load_console(&net, 0, bad_buf));
+      memcpy(bad_buf, base_buf, sizeof(bad_buf));
+      bad_buf[off + 5u + 37u] = 99u;
+      check("Crafted bus.peers=99 rejected",
+            !rfu_state_load_console(&net, 0, bad_buf));
+      memcpy(bad_buf, base_buf, sizeof(bad_buf));
+      bad_buf[off + 5u + 33u] = 2u;
+      bad_buf[off + 5u + 37u] = 1u;
+      check("Crafted bus.self_id >= bus.peers rejected",
+            !rfu_state_load_console(&net, 0, bad_buf));
+
+      /* i) Invalid active_len > 255 (offset 70..71) */
+      memcpy(bad_buf, base_buf, sizeof(bad_buf));
+      bad_buf[off + 5u + 70u] = 0u;
+      bad_buf[off + 5u + 71u] = 1u; /* 256 */
+      check("Crafted active_len=256 rejected",
+            !rfu_state_load_console(&net, 0, bad_buf));
+
+      /* j) Invalid tx_blen > 127 (offset 93) */
+      memcpy(bad_buf, base_buf, sizeof(bad_buf));
+      bad_buf[off + 5u + 93u] = 200u;
+      check("Crafted tx_blen=200 rejected",
+            !rfu_state_load_console(&net, 0, bad_buf));
+
+      /* k) Invalid client.clnum >= 4 (offset 123..124) */
+      memcpy(bad_buf, base_buf, sizeof(bad_buf));
+      bad_buf[off + 5u + 123u] = 5u;
+      check("Crafted client.clnum=5 rejected",
+            !rfu_state_load_console(&net, 0, bad_buf));
+
+      /* l) Invalid host client pkt_count > 32 (first client header at 130, pkt_count at +14) */
+      memcpy(bad_buf, base_buf, sizeof(bad_buf));
+      bad_buf[off + 5u + 130u + 14u] = 33u;
+      check("Crafted host client pkt_count=33 rejected",
+            !rfu_state_load_console(&net, 0, bad_buf));
+
+      /* l2) Invalid client_pkt_count > 32 (after 4 empty 15-byte client headers = 130 + 60) */
+      memcpy(bad_buf, base_buf, sizeof(bad_buf));
+      bad_buf[off + 5u + 130u + 60u] = 33u;
+      check("Crafted client_pkt_count=33 rejected",
+            !rfu_state_load_console(&net, 0, bad_buf));
+
+      /* l3) Invalid bcst_count > 32 and invalid bcst slot >= 32 (130 + 60 + 1) */
+      memcpy(bad_buf, base_buf, sizeof(bad_buf));
+      bad_buf[off + 5u + 130u + 60u + 1u] = 33u;
+      check("Crafted bcst_count=33 rejected",
+            !rfu_state_load_console(&net, 0, bad_buf));
+      memcpy(bad_buf, base_buf, sizeof(bad_buf));
+      bad_buf[off + 5u + 130u + 60u + 2u] = 32u;
+      check("Crafted bcst slot=32 rejected",
+            !rfu_state_load_console(&net, 0, bad_buf));
+
+      /* l4) Invalid ptx_count > 16 (after 1 bcst entry = 130 + 60 + 1 + 1 + 28) */
+      memcpy(bad_buf, base_buf, sizeof(bad_buf));
+      bad_buf[off + 5u + 130u + 60u + 1u + 1u + 28u] = 17u;
+      check("Crafted ptx_count=17 rejected",
+            !rfu_state_load_console(&net, 0, bad_buf));
+
+      /* m) Invalid link_bus queue_count inside rfu-state (queue header at orig_len - (4 + 14 + 108)) */
+      if (orig_len >= 4u + 14u + 108u)
+      {
+         memcpy(bad_buf, base_buf, sizeof(bad_buf));
+         /* queue_count is right before the single 108-byte + 14-byte queued msg */
+         bad_buf[off + 5u + orig_len - (4u + 14u + 108u)] = 99u;
+         check("Crafted rfu_bus queue_count=99 rejected",
+               !rfu_state_load_console(&net, 0, bad_buf));
+      }
+
+      /* n) Mutually exclusive link-sio + rfu-state both present rejected */
+      memcpy(bad_buf, base_buf, sizeof(bad_buf));
+      {
+         const u8 *zb = bson_find_key(bad_buf, "zpadding");
+         u32 zlen = zb ? bson_read_u32(zb) : 0u;
+         if (zb && zlen > 20u)
+         {
+            size_t zhdr = (size_t)(zb - bad_buf) - 10u; /* start of 0x05 "zpadding\0" */
+            u8 *wp = bad_buf + zhdr;
+            *wp++ = BSON_TYPE_INT32;
+            memcpy(wp, "link-sio", 9u);
+            wp += 9u;
+            bson_write_u32(wp, 0u);
+            *wp++ = BSON_TYPE_BIN;
+            memcpy(wp, "zpadding", 9u);
+            wp += 9u;
+            {
+               u32 nz = zlen - 14u;
+               bson_write_u32(wp, nz);
+               *wp++ = 0u;
+               memset(wp, 0, nz);
+               wp += nz;
+               *wp++ = 0u;
+            }
+            check("Crafted state with both link-sio and rfu-state rejected",
+                  !rfu_state_load_console(&net, 0, bad_buf));
+         }
+      }
+
+      rfu_con_enter(&net, 0);
+      check("All crafted rejections left live RFU state untouched",
+            rfu_get_state() == saved_state &&
+            rfu_get_comstate() == saved_comstate &&
+            rfu_get_node_id() == saved_node_id &&
+            rfu_get_host_devid() == saved_hdev &&
+            rfu_get_link_bus()->now == saved_now);
+      rfu_con_leave(&net, 0);
+   }
+
+   rfu_net_close_all(&net);
+   state_shutdown_rom();
+}
+
+static void test_rfu_state_load_preserves_ioregs_and_resave(void)
+{
+   static struct rfu_net_bus net;
+   static u8 orig_buf[GBA_STATE_MEM_SIZE];
+   static u8 resaved_buf[GBA_STATE_MEM_SIZE];
+   int prev_serial_mode = serial_mode;
+   u16 rcnt_after;
+   u16 siocnt_after;
+   bool loaded;
+
+   state_boot_rom();
+   serial_mode = SERIAL_MODE_RFU;
+
+   rfu_net_init_bus(&net, 2, 2);
+   rfu_net_open_all(&net);
+
+   rfu_con_enter(&net, 0);
+   rfu_reset();
+   rfu_test_handshake();
+   write_ioreg(REG_RCNT, 0x0000u);
+   write_ioreg(REG_SIOCNT, 0x5007u);
+   rfu_con_leave(&net, 0);
+
+   rfu_state_save_console(&net, 0, orig_buf);
+   check("RFU state for resave test has rfu-state and no link-sio",
+         bson_contains_key(orig_buf, "rfu-state", BSON_TYPE_BIN) &&
+         bson_find_key(orig_buf, "link-sio") == NULL);
+
+   rfu_con_enter(&net, 0);
+   write_ioreg(REG_RCNT, 0x8000u);
+   write_ioreg(REG_SIOCNT, 0x0000u);
+   rfu_con_leave(&net, 0);
+
+   loaded = rfu_state_load_console(&net, 0, orig_buf);
+   rfu_con_enter(&net, 0);
+   rcnt_after = read_ioreg(REG_RCNT);
+   siocnt_after = read_ioreg(REG_SIOCNT);
+   rfu_con_leave(&net, 0);
+   check("Loading RFU state preserves REG_RCNT and REG_SIOCNT",
+         loaded && rcnt_after == 0x0000u && siocnt_after == 0x5007u);
+
+   rfu_state_save_console(&net, 0, resaved_buf);
+   check("Immediate resave after loading RFU state is byte-identical",
+         memcmp(orig_buf, resaved_buf, GBA_STATE_MEM_SIZE) == 0);
+
+   rfu_net_close_all(&net);
+   serial_mode = prev_serial_mode;
+   state_shutdown_rom();
+}
+
+static void test_rfu_state_wrapped_ring_roundtrip(void)
+{
+   static struct rfu_net_bus net;
+   static u8 st_buf[GBA_STATE_MEM_SIZE];
+   struct rfu_net_event ev;
+   u16 hdev;
+   u16 cdev = 0;
+   u8 req[16];
+   u8 pat[16];
+   unsigned i;
+   bool order_ok = true;
+
+   state_boot_rom();
+   rfu_net_init_bus(&net, 2, 2);
+   rfu_net_open_all(&net);
+
+   rfu_con_enter(&net, 0);
+   rfu_reset();
+   rfu_test_handshake();
+   memset(&ev, 0, sizeof(ev));
+   ev.cmd = RFU_TCMD_HOST_START;
+   rfu_test_spi_cmd(&ev);
+   hdev = rfu_get_host_devid();
+   rfu_con_leave(&net, 0);
+
+   rfu_test_pack_be32(req + 0, RFU_TEST_MAGIC_RFU2);
+   rfu_test_pack_be32(req + 4, 1u); /* CONNECT_REQ */
+   rfu_test_pack_be16(req + 8, 0x1001u);
+   rfu_test_pack_be16(req + 10, hdev);
+   rfu_test_pack_be32(req + 12, hdev);
+   net_enqueue_inbox(&net.slots[0], 1000ULL, 1u, req, sizeof(req));
+   rfu_net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST, false);
+
+   for (i = 0; i < net.wire_count; i++)
+   {
+      const struct net_sent_rec *w = &net.wire_log[i];
+      if (w->len == 16u && rfu_test_be32(w->data + 4) == 2u &&
+          rfu_test_be16(w->data + 10) == 0x1001u)
+      {
+         cdev = (u16)(rfu_test_be32(w->data + 12) & 0xFFFFu);
+         break;
+      }
+   }
+   check("Wrapped ring test connected client slot 0", cdev != 0);
+
+   /* Push 20 packets to host slot 0, read 18 (advancing qhead=18), then push 20 more
+    * so the ring wraps across slot 31 -> slot 0 with 22 live packets. */
+   for (i = 0; i < 20u; i++)
+   {
+      memset(pat, (int)(0x10u + i), 8u);
+      rfu_push_bus_client_pkt(&net.slots[0], LINK_GBA_FRAME_SPAN + 1000ULL + i * 16u,
+            1u, cdev, hdev, 0u, pat, 8u);
+   }
+   rfu_net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST, false);
+
+   rfu_con_enter(&net, 0);
+   for (i = 0; i < 18u; i++)
+   {
+      memset(&ev, 0, sizeof(ev));
+      ev.cmd = RFU_TCMD_RECV_DATA;
+      rfu_test_spi_cmd(&ev);
+   }
+   rfu_con_leave(&net, 0);
+
+   for (i = 20u; i < 40u; i++)
+   {
+      memset(pat, (int)(0x10u + i), 8u);
+      rfu_push_bus_client_pkt(&net.slots[0], 2ULL * LINK_GBA_FRAME_SPAN + 1000ULL + i * 16u,
+            1u, cdev, hdev, 0u, pat, 8u);
+   }
+   rfu_net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST, false);
+
+   rfu_state_save_console(&net, 0, st_buf);
+   check("Wrapped ring savestate loads cleanly",
+         rfu_state_load_console(&net, 0, st_buf));
+
+   rfu_con_enter(&net, 0);
+   for (i = 18u; i < 40u; i++)
+   {
+      u8 exp = (u8)(0x10u + i);
+      memset(&ev, 0, sizeof(ev));
+      ev.cmd = RFU_TCMD_RECV_DATA;
+      if (!rfu_test_spi_cmd(&ev) || ev.resp_len != 3u ||
+          ((ev.resp[0] >> 8) & 0x1Fu) != 8u ||
+          (ev.resp[1] & 0xFFu) != exp ||
+          ((ev.resp[2] >> 24) & 0xFFu) != exp)
+         order_ok = false;
+   }
+   memset(&ev, 0, sizeof(ev));
+   ev.cmd = RFU_TCMD_RECV_DATA;
+   if (!rfu_test_spi_cmd(&ev) || ev.resp_len != 1u || ev.resp[0] != 0u)
+      order_ok = false;
+   rfu_con_leave(&net, 0);
+   check("Wrapped ring savestate restores exact 22 live packets in FIFO order",
+         order_ok);
+
+   rfu_net_close_all(&net);
+   state_shutdown_rom();
+}
+
+static void rfu_state_test_run_all(void)
+{
+   test_rfu_state_mid_exchange_roundtrip();
+   test_rfu_state_worst_case_fits_budget();
+   test_rfu_state_legacy_and_crafted();
+   test_rfu_state_load_preserves_ioregs_and_resave();
+   test_rfu_state_wrapped_ring_roundtrip();
 }

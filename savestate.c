@@ -18,6 +18,7 @@
  */
 
 #include "common.h"
+#include "link_sio.h"
 
 const u8 *state_mem_read_ptr;
 u8 *state_mem_write_ptr;
@@ -231,14 +232,21 @@ bool gba_load_state(const void* src)
       !input_check_savestate(srcptr) ||
       !main_check_savestate(srcptr) ||
       !memory_check_savestate(srcptr) ||
-      !sound_check_savestate(srcptr))
+      !sound_check_savestate(srcptr) ||
+      !link_sio_check_savestate(srcptr) ||
+      !rfu_check_savestate(srcptr))
+     return false;
+
+  if (bson_find_key(srcptr, "link-sio") && bson_find_key(srcptr, "rfu-state"))
      return false;
 
   if (!(cpu_read_savestate(srcptr) &&
       input_read_savestate(srcptr) &&
       main_read_savestate(srcptr) &&
       memory_read_savestate(srcptr) &&
-      sound_read_savestate(srcptr)))
+      sound_read_savestate(srcptr) &&
+      link_sio_read_savestate(srcptr) &&
+      rfu_read_savestate(srcptr)))
   {
      // TODO: this should not happen if the validation above is accurate.
      return false;
@@ -282,22 +290,41 @@ void gba_save_state(void* dst)
   wrptr += memory_write_savestate(wrptr);
   {
     unsigned used = (unsigned)(wrptr - stptr);
-    unsigned reserve = 4096u;
-    unsigned avail = (GBA_STATE_MEM_SIZE > used + reserve) ?
-          (GBA_STATE_MEM_SIZE - used - reserve) : 0u;
+    /* Reserve space for sound base fields (~2.2 KiB) and minimum zpadding. */
+    unsigned sound_reserve = 3072u;
+    unsigned avail = (GBA_STATE_MEM_SIZE > used + sound_reserve) ?
+          (GBA_STATE_MEM_SIZE - used - sound_reserve) : 0u;
+    unsigned link_written = 0u;
+    if (!rfu_link_is_attached() && serial_mode != SERIAL_MODE_RFU)
+      link_written = link_sio_write_savestate(wrptr, avail);
+    if (link_written == 0u)
+      link_written = rfu_write_savestate(wrptr, avail);
+    wrptr += link_written;
+  }
+
+  {
+    unsigned used = (unsigned)(wrptr - stptr);
+    unsigned zpad_overhead = 1 + 9 + 4 + 1 + 1;
+    unsigned min_zpad = zpad_overhead + 1u;
+    unsigned avail = (GBA_STATE_MEM_SIZE > used + min_zpad) ?
+          (GBA_STATE_MEM_SIZE - used - min_zpad) : 0u;
     wrptr += sound_write_savestate(wrptr, avail);
   }
 
   // The padding space is pushed into a padding field for easy parsing
   {
-    unsigned padsize = GBA_STATE_MEM_SIZE - (wrptr - stptr);
-    padsize -= 1 + 9 + 4 + 1 + 1;
-    *wrptr++ = 0x05;    // Byte array
-    bson_write_cstring(wrptr, "zpadding");
-    bson_write_u32(wrptr, padsize);
-    *wrptr++ = 0;
-    memset(wrptr, 0, padsize);
-    wrptr += padsize;
+    unsigned used = (unsigned)(wrptr - stptr);
+    unsigned zpad_overhead = 1 + 9 + 4 + 1 + 1;
+    if (GBA_STATE_MEM_SIZE >= used + zpad_overhead)
+    {
+      unsigned padsize = GBA_STATE_MEM_SIZE - used - zpad_overhead;
+      *wrptr++ = 0x05;    // Byte array
+      bson_write_cstring(wrptr, "zpadding");
+      bson_write_u32(wrptr, padsize);
+      *wrptr++ = 0;
+      memset(wrptr, 0, padsize);
+      wrptr += padsize;
+    }
   }
 
   *wrptr++ = 0;

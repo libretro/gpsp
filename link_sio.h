@@ -95,6 +95,9 @@ cpu_alert_type link_sio_write_rcnt(u16 value);
 u32 link_sio_next_event(void);
 bool link_sio_update(unsigned completed_cycles);
 void link_sio_forget(void);
+bool link_sio_check_savestate(const u8 *src);
+bool link_sio_read_savestate(const u8 *src);
+unsigned link_sio_write_savestate(u8 *dst, unsigned max_bytes);
 
 void link_sio_ctx_init(struct link_sio_ctx *ctx);
 bool link_sio_ctx_open(struct link_sio_ctx *ctx, retro_environment_t env_cb);
@@ -108,6 +111,11 @@ cpu_alert_type link_sio_ctx_write_rcnt(struct link_sio_ctx *ctx, u16 value);
 u32 link_sio_ctx_next_event(const struct link_sio_ctx *ctx);
 bool link_sio_ctx_update(struct link_sio_ctx *ctx, unsigned completed_cycles);
 void link_sio_ctx_forget(struct link_sio_ctx *ctx);
+bool link_sio_ctx_check_savestate(const u8 *src);
+bool link_sio_ctx_read_savestate(struct link_sio_ctx *ctx, const u8 *src);
+unsigned link_sio_ctx_write_savestate(const struct link_sio_ctx *ctx,
+      u8 *dst, unsigned max_bytes);
+void link_sio_set_active_ctx(struct link_sio_ctx *ctx);
 
 #ifdef __cplusplus
 }
