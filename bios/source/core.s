@@ -89,8 +89,9 @@ swi_vector:
 	orr r11, r11, #0x1f
 	msr cpsr_cf, r11
 	
-	@ We have to now save system-mode lr register as well
-	stmfd sp!, {r2, r3, lr}
+	@ We have to now save system-mode lr register as well (and r2; r3 is
+	@ not restored: Div and DivArm return |quotient| in it)
+	stmfd sp!, {r2, lr}
 	
 	@ Set return address
 	adr lr, swi_complete
@@ -99,7 +100,7 @@ swi_vector:
 	
 swi_complete:
 	@ Restore system mode lr
-	ldmfd sp!, {r2, r3, lr}
+	ldmfd sp!, {r2, lr}
 	
 	@ Go back to supervisor mode to get back to that stack
 	mov r12, #0xD3
