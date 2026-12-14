@@ -1055,7 +1055,8 @@ inline cpu_alert_type exec_arm_block_mem(u32 rn, u32 reglist, s32 &cycles_remain
       if (mode == AccLoad) {
         load_aligned32(address, reg[i]);
       } else {
-        store_aligned32(address, (i == REG_PC) ? reg[REG_PC] + 4 : reg[i]);
+        // (PC was advanced above: a stored PC is the STM's address + 12)
+        store_aligned32(address, (i == REG_PC) ? reg[REG_PC] + 8 : reg[i]);
       }
       address += 4;
     }
