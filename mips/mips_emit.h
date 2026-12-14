@@ -1326,9 +1326,11 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
 #define arm_block_memory_final_load(writeback_type)                           \
   arm_block_memory_load()                                                     \
 
+/* (The last register stored can be the PC: it stores the STM's address + 12,
+   as the other dynarecs do.) */
 #define arm_block_memory_final_store(writeback_type)                          \
   generate_load_pc(reg_a2, (pc + 4));                                         \
-  generate_load_reg(reg_a1, i);                                               \
+  generate_load_reg_pc(reg_a1, i, 12);                                        \
   arm_block_memory_writeback_post_store(writeback_type);                      \
   generate_function_call_swap_delay(execute_store_u32);                       \
 
