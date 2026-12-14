@@ -1406,7 +1406,9 @@ inline cpu_alert_type exec_thumb_block_mem(u32 rn, u32 reglist, s32 &cycles_rema
 // reg[13] and reg[14] into reg_mode[cpu_mode][5] and reg_mode[cpu_mode][6]
 // respectively and load into reg[13] and reg[14] reg_mode[new_mode][5] and
 // reg_mode[new_mode][6]. When swapping to/from FIQ retire/load reg[8]
-// through reg[14] to/from reg_mode[MODE_FIQ][0] through reg_mode[MODE_FIQ][6].
+// through reg[14] to/from reg_mode[MODE_FIQ][0] through reg_mode[MODE_FIQ][6],
+// and load/retire the reg[8] through reg[12] the other modes share from/to
+// reg_mode[MODE_USER][0] through reg_mode[MODE_USER][4].
 
 const u32 cpu_modes[16] =
 {
@@ -1424,28 +1426,42 @@ u32 instruction_count = 0;
 void set_cpu_mode(cpu_mode_type new_mode)
 {
   cpu_mode_type cpu_mode = reg[CPU_MODE];
+  u32 i;
 
   if(cpu_mode == new_mode)
      return;
 
-  if(new_mode == MODE_FIQ)
+  /* r8-r12 have two banks: FIQ's, and the one every other mode shares
+     (kept in the user/system slots); r13-r14 have one per mode. Retire
+     the current mode's registers, then load the new mode's. */
+  if(cpu_mode == MODE_FIQ)
   {
-     for (u32 i = 8; i < 15; i++)
-        REG_MODE(cpu_mode)[i - 8] = reg[i];
+     for (i = 8; i < 15; i++)
+        REG_MODE(MODE_FIQ)[i - 8] = reg[i];
   }
   else
   {
+     if(new_mode == MODE_FIQ)
+     {
+        for (i = 8; i < 13; i++)
+           REG_MODE(MODE_USER)[i - 8] = reg[i];
+     }
      REG_MODE(cpu_mode)[5] = reg[REG_SP];
      REG_MODE(cpu_mode)[6] = reg[REG_LR];
   }
 
-  if(cpu_mode == MODE_FIQ)
+  if(new_mode == MODE_FIQ)
   {
-     for (u32 i = 8; i < 15; i++)
-        reg[i] = REG_MODE(new_mode)[i - 8];
+     for (i = 8; i < 15; i++)
+        reg[i] = REG_MODE(MODE_FIQ)[i - 8];
   }
   else
   {
+     if(cpu_mode == MODE_FIQ)
+     {
+        for (i = 8; i < 13; i++)
+           reg[i] = REG_MODE(MODE_USER)[i - 8];
+     }
      reg[REG_SP] = REG_MODE(new_mode)[5];
      reg[REG_LR] = REG_MODE(new_mode)[6];
   }
