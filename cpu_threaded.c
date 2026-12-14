@@ -212,6 +212,12 @@ typedef struct
 #define thumb_decode_branch()                                                 \
   u32 offset = opcode & 0x07FF                                                \
 
+/* In a data processing instruction shifted by a register, the PC reads as
+   the instruction's address + 12 (the register read takes an extra cycle);
+   otherwise as its address + 8. */
+#define arm_data_proc_rn_pc()                                                 \
+  ((((opcode) & 0x02000010) == 0x10) ? 12 : 8)
+
 /* Include the right emitter headers */
 #if defined(MIPS_ARCH)
   #include "mips/mips_emit.h"

@@ -1075,7 +1075,8 @@ u32 execute_spsr_restore_body(u32 pc)
 
 
 #define arm_prepare_load_rn_yes()                                             \
-  u32 _rn = arm_prepare_load_reg_pc(&translation_ptr, reg_rn, rn, pc + 8)     \
+  u32 _rn = arm_prepare_load_reg_pc(&translation_ptr, reg_rn, rn,             \
+                                    pc + arm_data_proc_rn_pc())               \
 
 #define arm_prepare_load_rn_no()                                              \
 

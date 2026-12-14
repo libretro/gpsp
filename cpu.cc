@@ -238,12 +238,12 @@ static const u8 gba_header_logo[156] = {
   u32 offset = opcode & 0x07FF                                                \
 
 
+/* (The PC reads as the instruction's address + 12 here: see
+   arm_data_proc_reg) */
 #define get_shift_register(dest)                                              \
   u32 shift = reg[(opcode >> 8) & 0x0F] & 0xFF;                               \
   using_register(arm, ((opcode >> 8) & 0x0F), op_shift);                      \
-  dest = reg[rm];                                                             \
-  if(rm == 15)                                                                \
-    dest += 4                                                                 \
+  dest = reg[rm]                                                              \
 
 
 #define calculate_z_flag(dest)                                                \
@@ -643,13 +643,26 @@ static const u8 gba_header_logo[156] = {
     arm_spsr_restore()                                                        \
   }                                                                           \
 
+/* Shifted by a register, the instruction reads the PC (as Rn or Rm) as its
+   address + 12 rather than + 8: the PC goes 4 further until the result is
+   computed (arm_data_proc_pc_done). */
 #define arm_data_proc_flags_reg()                                             \
   arm_decode_data_proc_reg(opcode);                                           \
+  if(opcode & 0x10)                                                           \
+    arm_pc_offset(4);                                                         \
   calculate_reg_sh_flags()                                                    \
 
 #define arm_data_proc_reg()                                                   \
   arm_decode_data_proc_reg(opcode);                                           \
+  if(opcode & 0x10)                                                           \
+    arm_pc_offset(4);                                                         \
   calculate_reg_sh()                                                          \
+
+#define arm_data_proc_pc_done_reg()                                           \
+  arm_pc_offset((opcode & 0x10) ? -8 : -4)                                    \
+
+#define arm_data_proc_pc_done_imm()                                           \
+  arm_pc_offset(-4)                                                           \
 
 #define arm_data_proc_flags_imm()                                             \
   arm_decode_data_proc_imm(opcode)                                            \
@@ -665,7 +678,7 @@ static const u8 gba_header_logo[156] = {
   arm_pc_offset(8);                                                           \
   arm_data_proc_##type();                                                     \
   dest = expr;                                                                \
-  arm_pc_offset(-4);                                                          \
+  arm_data_proc_pc_done_##type();                                             \
   reg[rd] = dest;                                                             \
 }                                                                             \
 
@@ -680,7 +693,7 @@ static const u8 gba_header_logo[156] = {
   arm_data_proc_flags_##type();                                               \
   u32 dest = expr;                                                            \
   calculate_flags_logic(dest);                                                \
-  arm_pc_offset(-4);                                                          \
+  arm_data_proc_pc_done_##type();                                             \
   reg[rd] = dest;                                                             \
   arm_spsr_restore_check();                                                   \
 }                                                                             \
@@ -696,7 +709,7 @@ static const u8 gba_header_logo[156] = {
   dest += _sc;                                                                \
   c_flag |= (dest < _sc);                                                     \
   calculate_flags_add(dest, _sa, _sb);                                        \
-  arm_pc_offset(-4);                                                          \
+  arm_data_proc_pc_done_##type();                                             \
   reg[rd] = dest;                                                             \
   arm_spsr_restore_check();                                                   \
 }
@@ -709,7 +722,7 @@ static const u8 gba_header_logo[156] = {
   flags_vars(src_a, src_b);                                                   \
   dest = _sa + (~(_sb)) + _sc;                                                \
   calculate_flags_sub(dest, _sa, _sb, _sc);                                   \
-  arm_pc_offset(-4);                                                          \
+  arm_data_proc_pc_done_##type();                                             \
   reg[rd] = dest;                                                             \
   arm_spsr_restore_check();                                                   \
 }                                                                             \
@@ -720,7 +733,7 @@ static const u8 gba_header_logo[156] = {
   arm_data_proc_flags_##type();                                               \
   u32 dest = expr;                                                            \
   calculate_flags_logic(dest);                                                \
-  arm_pc_offset(-4);                                                          \
+  arm_data_proc_pc_done_##type();                                             \
 }                                                                             \
 
 #define arm_data_proc_test_add(src_a, src_b, type)                            \
@@ -731,7 +744,7 @@ static const u8 gba_header_logo[156] = {
   dest = _sa + _sb;                                                           \
   c_flag = (dest < _sb);                                                      \
   calculate_flags_add(dest, _sa, _sb);                                        \
-  arm_pc_offset(-4);                                                          \
+  arm_data_proc_pc_done_##type();                                             \
 }                                                                             \
 
 #define arm_data_proc_test_sub(src_a, src_b, type)                            \
@@ -741,7 +754,7 @@ static const u8 gba_header_logo[156] = {
   flags_vars(src_a, src_b);                                                   \
   dest = _sa - _sb;                                                           \
   calculate_flags_sub(dest, _sa, _sb, 1);                                     \
-  arm_pc_offset(-4);                                                          \
+  arm_data_proc_pc_done_##type();                                             \
 }                                                                             \
 
 #define arm_multiply_flags_yes(_dest)                                         \

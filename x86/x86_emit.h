@@ -1329,14 +1329,14 @@ u32 function_cc execute_spsr_restore(u32 address)
 #define arm_data_proc(name, type, flags_op)                                   \
 {                                                                             \
   arm_data_proc_##type();                                                     \
-  generate_load_reg_pc(a1, rn, 8);                                            \
+  generate_load_reg_pc(a1, rn, arm_data_proc_rn_pc());                        \
   arm_data_proc_##name(rd, generate_store_reg_pc_##flags_op);                 \
 }                                                                             \
 
 #define arm_data_proc_test(name, type)                                        \
 {                                                                             \
   arm_data_proc_##type();                                                     \
-  generate_load_reg_pc(a1, rn, 8);                                            \
+  generate_load_reg_pc(a1, rn, arm_data_proc_rn_pc());                        \
   arm_data_proc_test_##name();                                                \
 }                                                                             \
 

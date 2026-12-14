@@ -1066,12 +1066,12 @@ u32 execute_spsr_restore_body(u32 address)
   generate_op_eors_imm(reg_temp, _rn)                                         \
 
 #define arm_generate_op_load_yes()                                            \
-  generate_load_reg_pc(reg_a1, rn, 8)                                         \
+  generate_load_reg_pc(reg_a1, rn, arm_data_proc_rn_pc())                     \
 
 #define arm_generate_op_load_no()                                             \
 
 #define arm_op_check_yes()                                                    \
-  check_load_reg_pc(arm_reg_a1, rn, 8)                                        \
+  check_load_reg_pc(arm_reg_a1, rn, arm_data_proc_rn_pc())                    \
 
 #define arm_op_check_no()                                                     \
 
