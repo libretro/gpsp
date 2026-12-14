@@ -1272,6 +1272,7 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address, u32 store_mask)
   generate_load_reg(reg_a0, rm)                                               \
 
 #define arm_psr_load_new_imm()                                                \
+  ror(imm, imm, imm_ror);                                                     \
   generate_load_imm(reg_a0, imm)                                              \
 
 #define arm_psr_store_cpsr(op_type)                                           \
