@@ -414,6 +414,20 @@ defsymbl(execute_swi_##mode)                                                 ;\
 execute_swi_builder(arm)
 execute_swi_builder(thumb)
 
+@ An LDM/STM ^ that transfers the user registers (see arm_block_memory_s)
+@ Input:
+@ r0: opcode
+@ r1: pc
+
+defsymbl(arm_execute_block_user)
+  save_flags()
+  store_registers_arm()
+  call_c_function(execute_arm_block_user)
+  load_registers_arm()
+  restore_flags()
+  bx lr
+.size arm_execute_block_user, .-arm_execute_block_user
+
 
 @ Start program execution. Normally the mode should be Thumb and the
 @ PC should be 0x8000000, however if a save state is preloaded this

@@ -49,6 +49,7 @@ void execute_swi(u32 pc);
 void a64_cheat_hook(void);
 
 u32 execute_spsr_restore(u32 address);
+void a64_execute_block_user(u32 opcode, u32 pc);
 void execute_store_cpsr(u32 new_cpsr, u32 store_mask);
 void execute_store_spsr(u32 new_spsr, u32 store_mask);
 
@@ -1399,6 +1400,12 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address, u32 store_mask)
 #define arm_block_memory_store()                                              \
   generate_load_reg_pc(reg_a1, i, 8);                                         \
   generate_function_call(execute_aligned_store32)                             \
+
+/* (see arm_block_memory_s) */
+#define arm_block_memory_user()                                               \
+  generate_load_imm(reg_a0, opcode);                                          \
+  generate_load_pc(reg_a1, pc);                                               \
+  generate_function_call(a64_execute_block_user)                              \
 
 #define arm_block_memory_final_load(writeback_type)                           \
   arm_block_memory_load()                                                     \

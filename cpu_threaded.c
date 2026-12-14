@@ -228,6 +228,21 @@ typedef struct
     arm_test_spsr_restore();                                                  \
   }                                                                           \
 
+/* An LDM/STM with the S bit transfers the user mode registers (unless it is
+   an LDM with the PC, which restores the CPSR instead): the emitters hand
+   those to execute_arm_block_user, which banks the registers as the
+   interpreter does. They only appear in exception handlers. */
+#define arm_block_memory_s(access_type, offset_type, writeback_type)          \
+  if(!(opcode & 0x00100000) || !(opcode & 0x8000))                            \
+  {                                                                           \
+    cycle_count += 1 + bit_count[opcode & 0xFF] + bit_count[(opcode >> 8) & 0xFF]; \
+    arm_block_memory_user();                                                  \
+  }                                                                           \
+  else                                                                        \
+  {                                                                           \
+    arm_block_memory(access_type, offset_type, writeback_type, yes);          \
+  }                                                                           \
+
 /* Include the right emitter headers */
 #if defined(MIPS_ARCH)
   #include "mips/mips_emit.h"
@@ -1594,22 +1609,22 @@ void translate_icache_sync() {
                                                                               \
     case 0x84:                                                                \
       /* STMDA rn, rlist^ */                                                  \
-      arm_block_memory(store, down_a, no, yes);                               \
+      arm_block_memory_s(store, down_a, no);                                  \
       break;                                                                  \
                                                                               \
     case 0x85:                                                                \
       /* LDMDA rn, rlist^ */                                                  \
-      arm_block_memory(load, down_a, no, yes);                                \
+      arm_block_memory_s(load, down_a, no);                                   \
       break;                                                                  \
                                                                               \
     case 0x86:                                                                \
       /* STMDA rn!, rlist^ */                                                 \
-      arm_block_memory(store, down_a, down, yes);                             \
+      arm_block_memory_s(store, down_a, down);                                \
       break;                                                                  \
                                                                               \
     case 0x87:                                                                \
       /* LDMDA rn!, rlist^ */                                                 \
-      arm_block_memory(load, down_a, down, yes);                              \
+      arm_block_memory_s(load, down_a, down);                                 \
       break;                                                                  \
                                                                               \
     case 0x88:                                                                \
@@ -1634,22 +1649,22 @@ void translate_icache_sync() {
                                                                               \
     case 0x8C:                                                                \
       /* STMIA rn, rlist^ */                                                  \
-      arm_block_memory(store, no, no, yes);                                   \
+      arm_block_memory_s(store, no, no);                                      \
       break;                                                                  \
                                                                               \
     case 0x8D:                                                                \
       /* LDMIA rn, rlist^ */                                                  \
-      arm_block_memory(load, no, no, yes);                                    \
+      arm_block_memory_s(load, no, no);                                       \
       break;                                                                  \
                                                                               \
     case 0x8E:                                                                \
       /* STMIA rn!, rlist^ */                                                 \
-      arm_block_memory(store, no, up, yes);                                   \
+      arm_block_memory_s(store, no, up);                                      \
       break;                                                                  \
                                                                               \
     case 0x8F:                                                                \
       /* LDMIA rn!, rlist^ */                                                 \
-      arm_block_memory(load, no, up, yes);                                    \
+      arm_block_memory_s(load, no, up);                                       \
       break;                                                                  \
                                                                               \
     case 0x90:                                                                \
@@ -1674,22 +1689,22 @@ void translate_icache_sync() {
                                                                               \
     case 0x94:                                                                \
       /* STMDB rn, rlist^ */                                                  \
-      arm_block_memory(store, down_b, no, yes);                               \
+      arm_block_memory_s(store, down_b, no);                                  \
       break;                                                                  \
                                                                               \
     case 0x95:                                                                \
       /* LDMDB rn, rlist^ */                                                  \
-      arm_block_memory(load, down_b, no, yes);                                \
+      arm_block_memory_s(load, down_b, no);                                   \
       break;                                                                  \
                                                                               \
     case 0x96:                                                                \
       /* STMDB rn!, rlist^ */                                                 \
-      arm_block_memory(store, down_b, down, yes);                             \
+      arm_block_memory_s(store, down_b, down);                                \
       break;                                                                  \
                                                                               \
     case 0x97:                                                                \
       /* LDMDB rn!, rlist^ */                                                 \
-      arm_block_memory(load, down_b, down, yes);                              \
+      arm_block_memory_s(load, down_b, down);                                 \
       break;                                                                  \
                                                                               \
     case 0x98:                                                                \
@@ -1714,22 +1729,22 @@ void translate_icache_sync() {
                                                                               \
     case 0x9C:                                                                \
       /* STMIB rn, rlist^ */                                                  \
-      arm_block_memory(store, up, no, yes);                                   \
+      arm_block_memory_s(store, up, no);                                      \
       break;                                                                  \
                                                                               \
     case 0x9D:                                                                \
       /* LDMIB rn, rlist^ */                                                  \
-      arm_block_memory(load, up, no, yes);                                    \
+      arm_block_memory_s(load, up, no);                                       \
       break;                                                                  \
                                                                               \
     case 0x9E:                                                                \
       /* STMIB rn!, rlist^ */                                                 \
-      arm_block_memory(store, up, up, yes);                                   \
+      arm_block_memory_s(store, up, up);                                      \
       break;                                                                  \
                                                                               \
     case 0x9F:                                                                \
       /* LDMIB rn!, rlist^ */                                                 \
-      arm_block_memory(load, up, up, yes);                                    \
+      arm_block_memory_s(load, up, up);                                       \
       break;                                                                  \
                                                                               \
     case 0xA0 ... 0xAF:                                                       \

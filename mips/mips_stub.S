@@ -443,6 +443,19 @@ defsymbl(execute_swi)
   jr $ra                          # return
   sw $2, REG_BUS_VALUE($16)
 
+# An LDM/STM ^ that transfers the user registers (see arm_block_memory_s)
+# $4: opcode
+# $5: pc
+
+defsymbl(mips_execute_block_user)
+  sw $ra, REG_SAVE3($16)
+  save_registers
+  cfncall execute_arm_block_user, 11
+  lw $ra, REG_SAVE3($16)
+  restore_registers
+  jr $ra
+  nop
+
 # $4: pc to restore to
 # returns in $4
 
@@ -640,6 +653,7 @@ fnptrs:
   .long process_cheats                 # 8
   .long check_and_raise_interrupts     # 9
   .long execute_arm_vram               # 10
+  .long execute_arm_block_user         # 11
 
 #if !defined(MMAP_JIT_CACHE)
 

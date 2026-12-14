@@ -1087,6 +1087,42 @@ inline cpu_alert_type exec_arm_block_mem(u32 rn, u32 reglist, s32 &cycles_remain
   return cpu_alert;
 }
 
+/* (see cpu.h) The memory accesses' alerts (an IRQ, SMC) are not acted on:
+   these instructions are only found in exception handlers. */
+#define arm_block_user_case(bits, acc, wb, am)                                \
+  case bits:                                                                  \
+    exec_arm_block_mem<acc, wb, true, am>(rn, reglist, block_user_cycles);    \
+    break                                                                     \
+
+void function_cc execute_arm_block_user(u32 opcode, u32 pc)
+{
+  const u32 rn = (opcode >> 16) & 0x0F;
+  const u32 reglist = opcode & 0xFFFF;
+  s32 block_user_cycles = 0;
+
+  reg[REG_PC] = pc;
+  /* P U W L, from bits 24, 23, 21 and 20 */
+  switch((opcode >> 20) & 0x1B)
+  {
+    arm_block_user_case(0x00, AccStore, false, AddrPostDec);
+    arm_block_user_case(0x01, AccLoad,  false, AddrPostDec);
+    arm_block_user_case(0x02, AccStore, true,  AddrPostDec);
+    arm_block_user_case(0x03, AccLoad,  true,  AddrPostDec);
+    arm_block_user_case(0x08, AccStore, false, AddrPostInc);
+    arm_block_user_case(0x09, AccLoad,  false, AddrPostInc);
+    arm_block_user_case(0x0A, AccStore, true,  AddrPostInc);
+    arm_block_user_case(0x0B, AccLoad,  true,  AddrPostInc);
+    arm_block_user_case(0x10, AccStore, false, AddrPreDec);
+    arm_block_user_case(0x11, AccLoad,  false, AddrPreDec);
+    arm_block_user_case(0x12, AccStore, true,  AddrPreDec);
+    arm_block_user_case(0x13, AccLoad,  true,  AddrPreDec);
+    arm_block_user_case(0x18, AccStore, false, AddrPreInc);
+    arm_block_user_case(0x19, AccLoad,  false, AddrPreInc);
+    arm_block_user_case(0x1A, AccStore, true,  AddrPreInc);
+    arm_block_user_case(0x1B, AccLoad,  true,  AddrPreInc);
+  }
+}
+
 template<AccMode mode, AddrMode addr_mode>
 inline cpu_alert_type exec_thumb_block_mem(u32 rn, u32 reglist, s32 &cycles_remaining) {
   cpu_alert_type cpu_alert = CPU_ALERT_NONE;

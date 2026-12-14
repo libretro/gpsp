@@ -338,6 +338,20 @@ defsymbl(execute_swi)
   ret
 .size execute_swi, .-execute_swi
 
+// An LDM/STM ^ that transfers the user registers (see arm_block_memory_s)
+// Input:
+// w0: opcode
+// w1: pc
+
+defsymbl(a64_execute_block_user)
+  str lr, [reg_base, #REG_SAVE]
+  store_registers()
+  bl execute_arm_block_user
+  ldr lr, [reg_base, #REG_SAVE]
+  load_registers()
+  ret
+.size a64_execute_block_user, .-a64_execute_block_user
+
 // The cached stub supplies the actual VRAM PC, including for direct exits.
 // No VRAM opcodes are translated, so writes/DMA cannot leave stale code.
 defsymbl(execute_vram_arm)

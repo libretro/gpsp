@@ -1659,6 +1659,12 @@ u32 execute_store_cpsr_body()
   arm_block_memory_adjust_pc_##access_type();                                 \
 }                                                                             \
 
+/* (see arm_block_memory_s; ARM registers live in reg[] here) */
+#define arm_block_memory_user()                                               \
+  generate_load_imm(arg0, opcode);                                            \
+  generate_load_imm(arg1, pc);                                                \
+  generate_c_function_call(execute_arm_block_user)                            \
+
 #define arm_swap(type)                                                        \
 {                                                                             \
   arm_decode_swap();                                                          \

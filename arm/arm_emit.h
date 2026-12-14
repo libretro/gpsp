@@ -55,6 +55,7 @@ void execute_vram_thumb(u32 address);
 void execute_store_cpsr(u32 new_cpsr);
 u32 execute_store_cpsr_body(u32 _cpsr, u32 store_mask, u32 address);
 u32 execute_spsr_restore(u32 address);
+void arm_execute_block_user(u32 opcode, u32 pc);
 
 void execute_swi_arm(u32 pc);
 void execute_swi_thumb(u32 pc);
@@ -74,6 +75,7 @@ void execute_swi_thumb(u32 pc);
 #define armfn_indirect_dual_arm   12
 #define armfn_indirect_dual_thumb 13
 #define armfn_debug_trace         14
+#define armfn_block_user          15
 
 #define STORE_TBL_OFF     0x118
 #define SPSR_RAM_OFF      0x100
@@ -1510,6 +1512,12 @@ static void trace_instruction(u32 pc, u32 mode)
   arm_generate_load_reg_pc(reg_a1, i, 8);                                     \
   generate_store_call_u32_safe()                                              \
 
+/* (see arm_block_memory_s) */
+#define arm_block_memory_user()                                               \
+  arm_load_imm_32bit(reg_a0, opcode);                                         \
+  arm_load_imm_32bit(reg_a1, pc);                                             \
+  generate_function_far_call(armfn_block_user)                                \
+
 #define arm_block_memory_final_load(writeback_type)                           \
   arm_block_memory_load()                                                     \
 
@@ -2095,6 +2103,7 @@ void init_emitter(bool must_swap) {
   reg[REG_USERDEF + armfn_gbaup_idle_thumb] = (u32)arm_update_gba_idle_thumb;
   reg[REG_USERDEF + armfn_gbaup_arm]   = (u32)arm_update_gba_arm;
   reg[REG_USERDEF + armfn_gbaup_thumb] = (u32)arm_update_gba_thumb;
+  reg[REG_USERDEF + armfn_block_user] = (u32)arm_execute_block_user;
   reg[REG_USERDEF + armfn_swi_arm]   = (u32)execute_swi_arm;
   reg[REG_USERDEF + armfn_swi_thumb] = (u32)execute_swi_thumb;
   reg[REG_USERDEF + armfn_cheat_arm]   = (u32)arm_cheat_hook;
