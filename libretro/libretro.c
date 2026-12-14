@@ -59,6 +59,21 @@ static s16 *audio_sample_buffer        = NULL;
 static float audio_samples_per_frame   = 0.0f;
 static float audio_samples_accumulator = 0.0f;
 
+u32 gpsp_audio_get_acc_bits(void)
+{
+   u32 bits;
+   memcpy(&bits, &audio_samples_accumulator, sizeof(bits));
+   return bits;
+}
+
+void gpsp_audio_set_acc_bits(u32 bits)
+{
+   float f;
+   memcpy(&f, &bits, sizeof(f));
+   if (f >= 0.0f && f < 1.0f)
+      audio_samples_accumulator = f;
+}
+
 /* Apply the gpsp_sound_rate core option. reinit_env is non-NULL only for
  * mid-session changes (retro_run variable check), where issuing
  * RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO is legal; at load time the new rate

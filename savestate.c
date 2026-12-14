@@ -22,46 +22,146 @@
 const u8 *state_mem_read_ptr;
 u8 *state_mem_write_ptr;
 
-bool bson_contains_key(const u8 *srcp, const char *key, u8 keytype)
+static bool bson_elem_skip(u8 tp, const u8 *val, unsigned rem, unsigned *out_skip)
 {
-  unsigned keyl = strlen(key) + 1;
-  unsigned doclen = bson_read_u32(srcp);
-  const u8* p = &srcp[4];
-  while (*p != 0 && (p - srcp) < doclen) {
-    u8 tp = *p;
-    unsigned tlen = strlen((char*)&p[1]) + 1;
-    if (keyl == tlen && !memcmp(key, &p[1], tlen))
-      return tp == keytype;  // Found it, check type
-    p += 1 + tlen;
-    if (tp == BSON_TYPE_DOC || tp == BSON_TYPE_ARR)
-      p += bson_read_u32(p);
-    else if (tp == BSON_TYPE_BIN)
-      p += bson_read_u32(p) + 1 + 4;
-    else if (tp == BSON_TYPE_INT32)
-      p += 4;
+  if (tp == BSON_TYPE_DOC || tp == BSON_TYPE_ARR) {
+    unsigned skip;
+    if (rem < 5u)
+      return false;
+    skip = bson_read_u32(val);
+    if (skip < 5u || skip > rem)
+      return false;
+    *out_skip = skip;
+    return true;
+  }
+  if (tp == BSON_TYPE_BIN) {
+    unsigned blen;
+    if (rem < 5u)
+      return false;
+    blen = bson_read_u32(val);
+    if (blen > rem - 5u)
+      return false;
+    *out_skip = 5u + blen;
+    return true;
+  }
+  if (tp == BSON_TYPE_INT32) {
+    if (rem < 4u)
+      return false;
+    *out_skip = 4u;
+    return true;
+  }
+  if (tp == BSON_TYPE_STR) {
+    unsigned slen;
+    if (rem < 4u)
+      return false;
+    slen = bson_read_u32(val);
+    if (slen < 1u || slen > rem - 4u)
+      return false;
+    *out_skip = 4u + slen;
+    return true;
   }
   return false;
 }
 
-const u8* bson_find_key(const u8 *srcp, const char *key)
+static bool bson_validate_doc(const u8 *srcp, unsigned max_len, unsigned depth)
 {
-  unsigned keyl = strlen(key) + 1;
-  unsigned doclen = bson_read_u32(srcp);
-  const u8* p = &srcp[4];
-  while (*p != 0 && (p - srcp) < doclen) {
+  unsigned doclen;
+  const u8 *p;
+
+  if (!srcp || max_len < 5u || depth > 8u)
+    return false;
+  doclen = bson_read_u32(srcp);
+  if (doclen < 5u || doclen > max_len || srcp[doclen - 1u] != 0u)
+    return false;
+
+  p = &srcp[4];
+  while ((unsigned)(p - srcp) < doclen - 1u && *p != 0u) {
     u8 tp = *p;
-    unsigned tlen = strlen((char*)&p[1]) + 1;
-    if (keyl == tlen && !memcmp(key, &p[1], tlen))
-      return &p[tlen + 1];
-    p += 1 + tlen;
-    if (tp == BSON_TYPE_DOC || tp == BSON_TYPE_ARR)
-      p += bson_read_u32(p);
-    else if (tp == BSON_TYPE_BIN)
-      p += bson_read_u32(p) + 1 + 4;
-    else if (tp == BSON_TYPE_INT32)
-      p += 4;
+    unsigned off = (unsigned)(p - srcp) + 1u;
+    unsigned rem = (doclen - 1u) - off;
+    unsigned tlen = 0u;
+    unsigned skip = 0u;
+    const u8 *val;
+
+    while (tlen < rem && p[1u + tlen] != 0u)
+      tlen++;
+    if (tlen >= rem)
+      return false;
+    tlen++;
+
+    val = &p[1u + tlen];
+    off = (unsigned)(val - srcp);
+    if (off >= doclen - 1u)
+      return false;
+    rem = (doclen - 1u) - off;
+    if (!bson_elem_skip(tp, val, rem, &skip))
+      return false;
+    if ((tp == BSON_TYPE_DOC || tp == BSON_TYPE_ARR) &&
+        !bson_validate_doc(val, skip, depth + 1u))
+      return false;
+    p = val + skip;
+  }
+  return (unsigned)(p - srcp) == doclen - 1u && *p == 0u;
+}
+
+static const u8 *bson_lookup_key(const u8 *srcp, const char *key, u8 *out_type)
+{
+  unsigned keyl;
+  unsigned doclen;
+  const u8 *p;
+
+  if (!srcp || !key)
+    return NULL;
+
+  keyl = (unsigned)strlen(key) + 1u;
+  doclen = bson_read_u32(srcp);
+  if (doclen < 5u)
+    return NULL;
+
+  p = &srcp[4];
+  while ((unsigned)(p - srcp) < doclen - 1u && *p != 0u) {
+    u8 tp = *p;
+    unsigned off = (unsigned)(p - srcp) + 1u;
+    unsigned rem = (doclen - 1u) - off;
+    unsigned tlen = 0u;
+    unsigned skip = 0u;
+    const u8 *val;
+
+    while (tlen < rem && p[1u + tlen] != 0u)
+      tlen++;
+    if (tlen >= rem)
+      return NULL;
+    tlen++;
+
+    val = &p[1u + tlen];
+    off = (unsigned)(val - srcp);
+    if (off >= doclen - 1u)
+      return NULL;
+    rem = (doclen - 1u) - off;
+    if (!bson_elem_skip(tp, val, rem, &skip))
+      return NULL;
+
+    if (keyl == tlen && !memcmp(key, &p[1], tlen)) {
+      if (out_type)
+        *out_type = tp;
+      return val;
+    }
+    p = val + skip;
   }
   return NULL;
+}
+
+bool bson_contains_key(const u8 *srcp, const char *key, u8 keytype)
+{
+  u8 tp = 0;
+  if (!bson_lookup_key(srcp, key, &tp))
+    return false;
+  return tp == keytype;
+}
+
+const u8* bson_find_key(const u8 *srcp, const char *key)
+{
+  return bson_lookup_key(srcp, key, NULL);
 }
 
 bool bson_read_int32(const u8 *srcp, const char *key, u32* value)
@@ -117,7 +217,8 @@ bool gba_load_state(const void* src)
   u32 i, tmp;
   u8* srcptr = (u8*)src;
   u32 docsize = bson_read_u32(srcptr);
-  if (docsize != GBA_STATE_MEM_SIZE)
+  if (docsize != GBA_STATE_MEM_SIZE ||
+      !bson_validate_doc(srcptr, GBA_STATE_MEM_SIZE, 0u))
     return false;
 
   if (!bson_read_int32(srcptr, "info-magic", &tmp) || tmp != GBA_STATE_MAGIC)
@@ -179,7 +280,13 @@ void gba_save_state(void* dst)
   wrptr += input_write_savestate(wrptr);
   wrptr += main_write_savestate(wrptr);
   wrptr += memory_write_savestate(wrptr);
-  wrptr += sound_write_savestate(wrptr);
+  {
+    unsigned used = (unsigned)(wrptr - stptr);
+    unsigned reserve = 4096u;
+    unsigned avail = (GBA_STATE_MEM_SIZE > used + reserve) ?
+          (GBA_STATE_MEM_SIZE - used - reserve) : 0u;
+    wrptr += sound_write_savestate(wrptr, avail);
+  }
 
   // The padding space is pushed into a padding field for easy parsing
   {
