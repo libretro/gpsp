@@ -2297,7 +2297,7 @@ unsigned rfu_write_savestate(u8 *dst, unsigned max_bytes) {
 
   if (!ctx || !dst)
     return 0u;
-  if (link_sio_is_attached())
+  if (serial_mode == SERIAL_MODE_LINK_CABLE || link_sio_is_attached())
     return 0u;
   if (!ctx->bus.attached &&
       ctx->comstate == RFU_COMSTATE_RESET &&

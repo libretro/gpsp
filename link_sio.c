@@ -890,7 +890,7 @@ void link_sio_ctx_forget(struct link_sio_ctx *ctx)
    ctx->mode           = link_sio_calc_mode(ctx->siocnt_written,
          ctx->rcnt_written);
    ctx->sync_grain     = LINK_GBA_FRAME_SPAN;
-   if (ctx->bus.attached)
+   if (ctx->bus.attached || serial_mode == SERIAL_MODE_LINK_CABLE)
       link_sio_refresh_regs(ctx);
 }
 

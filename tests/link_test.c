@@ -1,5 +1,5 @@
 /* Link bus & GBA serial regression harness.
- * Usage: link_test <bus|bus_shared|serial_fix|sio_multi|sio_normal|sio_gpio|sio_topo|sio_state|rfu_bus|rfu_state> */
+ * Usage: link_test <bus|bus_shared|serial_fix|sio_multi|sio_normal|sio_gpio|sio_topo|sio_state|core_lifecycle|rfu_bus|rfu_state> */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1209,8 +1209,28 @@ static void core_video_cb(const void *d, unsigned w, unsigned h, size_t p)
 {
    (void)d; (void)w; (void)h; (void)p;
 }
+static s16 *g_audio_cap_buf;
+static size_t g_audio_cap_max_samples;
+static size_t g_audio_cap_samples;
+
 static void core_audio_cb(int16_t l, int16_t r) { (void)l; (void)r; }
-static size_t core_audio_batch_cb(const int16_t *d, size_t f) { (void)d; return f; }
+static size_t core_audio_batch_cb(const int16_t *d, size_t f)
+{
+   if (g_audio_cap_buf && d && f > 0u)
+   {
+      size_t want = f * 2u;
+      size_t rem = (g_audio_cap_samples < g_audio_cap_max_samples) ?
+         (g_audio_cap_max_samples - g_audio_cap_samples) : 0u;
+      if (want > rem)
+         want = rem;
+      if (want > 0u)
+      {
+         memcpy(g_audio_cap_buf + g_audio_cap_samples, d, want * sizeof(int16_t));
+         g_audio_cap_samples += want;
+      }
+   }
+   return f;
+}
 static void core_poll_cb(void) { }
 static int16_t core_state_cb(unsigned a, unsigned b, unsigned c, unsigned d)
 {
@@ -3570,6 +3590,864 @@ static void test_sio_state(void)
    state_shutdown_rom();
 }
 
+/* =========================================================================
+ * Core lifecycle integration tests (gpsp_serial, env 109, retro_run/reset)
+ * ========================================================================= */
+
+struct lifecycle_env_state
+{
+   const char *serial_option;
+   bool in_retro_init;
+   bool saw_cable_option;
+   bool saw_cable_desc;
+   unsigned env109_calls;
+   unsigned env109_calls_in_init;
+   bool env109_port_list_valid;
+   unsigned env109_port_num;
+   char env109_protocol_id[32];
+   uint64_t env109_clock_rate;
+   unsigned env109_max_ports;
+   unsigned env109_port_flags;
+   unsigned env109_iface_flags;
+   const struct retro_netpacket_callback *netpacket_cb;
+};
+
+static struct lifecycle_env_state g_lc;
+
+static void lifecycle_reset_env(const char *serial_opt, bool allow_link)
+{
+   mock_reset(allow_link);
+   memset(&g_lc, 0, sizeof(g_lc));
+   g_lc.serial_option = serial_opt;
+}
+
+static bool RETRO_CALLCONV lifecycle_env_cb(unsigned cmd, void *data)
+{
+   switch (cmd)
+   {
+      case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION:
+         if (data)
+            *(unsigned *)data = 1u;
+         return true;
+      case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL:
+      {
+         const struct retro_core_options_intl *intl =
+            (const struct retro_core_options_intl *)data;
+         const struct retro_core_option_definition *defs =
+            intl ? intl->us : NULL;
+         unsigned i;
+         for (i = 0; defs && defs[i].key; i++)
+         {
+            if (!strcmp(defs[i].key, "gpsp_serial"))
+            {
+               unsigned j;
+               for (j = 0; defs[i].values[j].value; j++)
+               {
+                  if (!strcmp(defs[i].values[j].value, "cable"))
+                  {
+                     g_lc.saw_cable_option = true;
+                     if (defs[i].values[j].label &&
+                         !strcmp(defs[i].values[j].label,
+                               "Link Cable (Local / Link Bus)"))
+                        g_lc.saw_cable_desc = true;
+                  }
+               }
+            }
+         }
+         return true;
+      }
+      case RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE:
+         g_lc.netpacket_cb = (const struct retro_netpacket_callback *)data;
+         return true;
+      case RETRO_ENVIRONMENT_GET_VARIABLE:
+      {
+         struct retro_variable *v = (struct retro_variable *)data;
+         v->value = NULL;
+         if (!strcmp(v->key, "gpsp_bios"))
+            v->value = "builtin";
+         else if (!strcmp(v->key, "gpsp_drc"))
+            v->value = "disabled";
+         else if (!strcmp(v->key, "gpsp_rtc"))
+            v->value = "disabled";
+         else if (!strcmp(v->key, "gpsp_serial"))
+            v->value = g_lc.serial_option;
+         return v->value != NULL;
+      }
+      case RETRO_ENVIRONMENT_GET_LINK_INTERFACE:
+      {
+         const struct retro_link_interface *iface =
+            (const struct retro_link_interface *)data;
+         g_lc.env109_calls++;
+         if (g_lc.in_retro_init)
+            g_lc.env109_calls_in_init++;
+         if (iface)
+         {
+            g_lc.env109_iface_flags = iface->flags;
+            if (iface->ports && iface->ports[0] && !iface->ports[1])
+            {
+               g_lc.env109_port_list_valid = true;
+               g_lc.env109_port_num        = iface->ports[0]->port;
+               snprintf(g_lc.env109_protocol_id,
+                     sizeof(g_lc.env109_protocol_id), "%s",
+                     iface->ports[0]->protocol_id ?
+                     iface->ports[0]->protocol_id : "");
+               g_lc.env109_clock_rate = iface->ports[0]->clock_rate;
+               g_lc.env109_max_ports  = iface->ports[0]->max_ports;
+               g_lc.env109_port_flags = iface->ports[0]->flags;
+            }
+         }
+         return mock_env_cb(cmd, data);
+      }
+      case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
+         ((struct retro_log_callback *)data)->log = core_log_cb;
+         return true;
+      case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
+      case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
+         *(const char **)data = ".";
+         return true;
+      case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT:
+         return true;
+      default:
+         break;
+   }
+   return false;
+}
+
+static void lifecycle_write_rom(const char *title12, const char *code4,
+      bool emit_sio_multi)
+{
+   static unsigned char rom[0x10000];
+   unsigned i;
+   unsigned char c = 0;
+   FILE *f;
+
+   memset(rom, 0, sizeof(rom));
+   /* 0x08000000: b 0x080000E0 */
+   put_le32(rom + 0x00, 0xEA000036u);
+   memcpy(rom + 0xA0, title12, 12);
+   memcpy(rom + 0xAC, code4, 4);
+   rom[0xB2] = 0x96;
+   for (i = 0xA0; i < 0xBD; i++)
+      c -= rom[i];
+   rom[0xBD] = (unsigned char)(c - 0x19);
+
+   if (emit_sio_multi)
+   {
+      /* Set REG_RCNT = 0x0000, REG_SIOMLT_SEND = 0x1357, REG_SIOCNT = 0x6083 */
+      put_le32(rom + 0xE0, 0xE3A00301u); /* mov r0, #0x04000000 */
+      put_le32(rom + 0xE4, 0xE2800F4Au); /* add r0, r0, #0x128 */
+      put_le32(rom + 0xE8, 0xE3A01000u); /* mov r1, #0 */
+      put_le32(rom + 0xEC, 0xE1C010BCu); /* strh r1, [r0, #0x0C] */
+      put_le32(rom + 0xF0, 0xE3A02C13u); /* mov r2, #0x1300 */
+      put_le32(rom + 0xF4, 0xE3822057u); /* orr r2, r2, #0x57 */
+      put_le32(rom + 0xF8, 0xE1C020B2u); /* strh r2, [r0, #2] */
+      put_le32(rom + 0xFC, 0xE3A01C60u); /* mov r1, #0x6000 */
+      put_le32(rom + 0x100, 0xE3811083u); /* orr r1, r1, #0x83 */
+      put_le32(rom + 0x104, 0xE1C010B0u); /* strh r1, [r0] */
+      put_le32(rom + 0x108, 0xEAFFFFFEu); /* b . */
+   }
+   else
+   {
+      put_le32(rom + 0xE0, 0xEAFFFFFEu); /* b . */
+   }
+
+   f = fopen(LINK_TEST_ROM_PATH, "wb");
+   if (!f || fwrite(rom, 1, sizeof(rom), f) != sizeof(rom))
+      exit(2);
+   fclose(f);
+}
+
+static bool lifecycle_boot(const char *title12, const char *code4,
+      bool emit_sio_multi)
+{
+   struct retro_game_info gi;
+   bool ok;
+
+   lifecycle_write_rom(title12, code4, emit_sio_multi);
+   memset(&gi, 0, sizeof(gi));
+   gi.path = LINK_TEST_ROM_PATH;
+
+   retro_set_environment(lifecycle_env_cb);
+   retro_set_video_refresh(core_video_cb);
+   retro_set_audio_sample(core_audio_cb);
+   retro_set_audio_sample_batch(core_audio_batch_cb);
+   retro_set_input_poll(core_poll_cb);
+   retro_set_input_state(core_state_cb);
+
+   g_lc.in_retro_init = true;
+   retro_init();
+   g_lc.in_retro_init = false;
+
+   ok = retro_load_game(&gi);
+   return ok;
+}
+
+static void lifecycle_run_frames(int n)
+{
+   int i;
+   for (i = 0; i < n; i++)
+   {
+      mock_begin_frame();
+      retro_run();
+      mock_end_frame();
+   }
+}
+
+static void lifecycle_shutdown(void)
+{
+   retro_unload_game();
+   retro_deinit();
+   remove(LINK_TEST_ROM_PATH);
+}
+
+static unsigned mock_count_sent_kind(uint8_t kind)
+{
+   unsigned i;
+   unsigned n = 0;
+   for (i = 0; i < g_mock.sent_count; i++)
+   {
+      if (g_mock.sent[i].len == 12 && g_mock.sent[i].data[0] == kind)
+         n++;
+   }
+   return n;
+}
+
+static void test_option_auto_rfu_uses_env109(void)
+{
+   unsigned f;
+   bool spans_ok = true;
+   unsigned f0_idx;
+   unsigned f1_idx;
+
+   lifecycle_reset_env("auto", true);
+   g_mock.self_id      = 0;
+   g_mock.peers        = 2;
+   g_mock.pending_wake = RETRO_LINK_WAKE_TOPOLOGY;
+
+   check("auto RFU (Emerald BPEE) boots cleanly",
+         lifecycle_boot("POKEMON EMER", "BPEE", false));
+   check("gpsp_serial core option includes cable / Link Cable (Local / Link Bus)",
+         g_lc.saw_cable_option && g_lc.saw_cable_desc);
+   check("env 109 never called during retro_init",
+         g_lc.env109_calls_in_init == 0);
+   check("auto RFU (Emerald BPEE) calls env 109 once in retro_load_game",
+         g_lc.env109_calls == 1);
+   check("auto RFU env 109 port list matches gba-rfu 16777216 Hz max_ports=32 SHARED_MEDIUM",
+         g_lc.env109_port_list_valid &&
+         g_lc.env109_port_num == 0u &&
+         strcmp(g_lc.env109_protocol_id, "gba-rfu") == 0 &&
+         g_lc.env109_clock_rate == 16777216ULL &&
+         g_lc.env109_max_ports == 32u &&
+         g_lc.env109_port_flags == RETRO_LINK_PORT_SHARED_MEDIUM &&
+         g_lc.env109_iface_flags == 0u);
+   check("auto RFU resolves SERIAL_MODE_RFU and attaches RFU link",
+         serial_mode == SERIAL_MODE_RFU &&
+         rfu_link_is_attached() &&
+         !link_sio_is_attached() &&
+         g_mock.attached);
+   check("netpacket_connected rejects attached gba-rfu without underflow",
+         g_lc.netpacket_cb && g_lc.netpacket_cb->connected &&
+         !g_lc.netpacket_cb->connected(1u));
+
+   lifecycle_run_frames(5);
+   if (g_mock.frame_record_count != 5)
+      spans_ok = false;
+   for (f = 0; f < g_mock.frame_record_count; f++)
+   {
+      if (g_mock.frame_records[f].start_local != (uint64_t)f * LINK_GBA_FRAME_SPAN ||
+          g_mock.frame_records[f].end_local != (uint64_t)(f + 1) * LINK_GBA_FRAME_SPAN ||
+          g_mock.frame_records[f].end_request != (uint64_t)(f + 1) * LINK_GBA_FRAME_SPAN)
+         spans_ok = false;
+   }
+   check("auto RFU 5 frames publish exact 280896-cycle frame-start/end",
+         spans_ok);
+   check("auto RFU 5 frames zero bus breaches", g_mock.breaches == 0);
+
+   /* Verify serial_next_event() and write_siocnt() CPU_ALERT_HALT wiring */
+   {
+      uint8_t bcst[40];
+      u32 nev_rfu;
+      u32 nev_serial;
+      cpu_alert_type alert;
+
+      memset(bcst, 0, sizeof(bcst));
+      bcst[0] = 0x52u; bcst[1] = 0x46u; bcst[2] = 0x55u; bcst[3] = 0x32u; /* RFU2 */
+      /* ptype = 0 (NET_RFU_BROADCAST) at bytes 4..7 */
+      bcst[8] = 0x42u; bcst[9] = 0x42u;   /* src_devid = 0x4242 */
+      bcst[14] = 0x42u; bcst[15] = 0x42u; /* h = 0x4242 */
+
+      /* Enqueue peer broadcast before frame_start so advance receives it */
+      mock_enqueue_msg(5ULL * LINK_GBA_FRAME_SPAN + 100ULL, 1u,
+            bcst, sizeof(bcst));
+      mock_begin_frame();
+      rfu_link_frame_start();
+      nev_rfu = rfu_next_event();
+      nev_serial = serial_next_event();
+      check("serial_next_event() mirrors rfu_next_event() when RFU attached",
+            nev_rfu != ~0U && nev_serial == nev_rfu);
+
+      /* Advance past broadcast landing_tick so peer appears in rfu_peer_bcst */
+      rfu_update(200u);
+
+      /* netpacket_stop/disconnected while gba-rfu is attached must not clear RFU2 state */
+      if (g_lc.netpacket_cb && g_lc.netpacket_cb->stop)
+         g_lc.netpacket_cb->stop();
+      if (g_lc.netpacket_cb && g_lc.netpacket_cb->disconnected)
+         g_lc.netpacket_cb->disconnected(0u);
+
+      /* Bring RFU out of reset and queue CONNECT (0x1F) via write_siocnt */
+      write_ioreg(REG_RCNT, 0x0000u);
+      write_ioreg(REG_SIOCNT, 0x5003u);
+      rfu_transfer(0xB0BB494Eu);
+      rfu_transfer(0xB0BB8001u);
+      rfu_transfer(0x9966011Fu);
+      write_ioreg(REG_SIODATA32_L, 0x4242u);
+      write_ioreg(REG_SIODATA32_H, 0x0000u);
+      alert = __real_write_siocnt(0x5083u);
+      check("write_siocnt() returns CPU_ALERT_HALT when RFU queues RFU2 packet",
+            alert == CPU_ALERT_HALT);
+      check("serial_next_event() is 0 while RFU2 pending_tx waits to flush",
+            serial_next_event() == 0u);
+      rfu_update(0u);
+      check("serial_next_event() stays bounded when both serial_irq and RFU event pending",
+            serial_next_event() <= rfu_next_event() &&
+            serial_next_event() > 0u);
+
+      rfu_update((unsigned)(LINK_GBA_FRAME_SPAN - 200ULL));
+      rfu_link_frame_end();
+      mock_end_frame();
+   }
+
+   /* retro_reset keeps RFU port attached and re-joins cleanly on next retro_run */
+   retro_reset();
+   g_mock.has_prev_frame_end = false;
+   check("retro_reset keeps RFU port attached without detach/re-attach",
+         rfu_link_is_attached() && g_mock.attached &&
+         g_mock.attach_calls == 1 && g_mock.detach_calls == 0);
+
+   f0_idx = g_mock.frame_record_count;
+   lifecycle_run_frames(2);
+   f1_idx = f0_idx + 1;
+   check("post-reset RFU frames run cleanly with 280896 spans and zero breaches",
+         g_mock.frame_record_count == f0_idx + 2 &&
+         g_mock.frame_records[f0_idx].end_local -
+            g_mock.frame_records[f0_idx].start_local == LINK_GBA_FRAME_SPAN &&
+         g_mock.frame_records[f1_idx].start_local ==
+            g_mock.frame_records[f0_idx].end_local &&
+         g_mock.frame_records[f1_idx].end_local -
+            g_mock.frame_records[f1_idx].start_local == LINK_GBA_FRAME_SPAN &&
+         g_mock.frame_records[f1_idx].end_request ==
+            g_mock.frame_records[f1_idx].end_local &&
+         g_mock.breaches == 0);
+
+   /* retro_unload_game detaches RFU port; retro_deinit does not double-detach */
+   retro_unload_game();
+   check("retro_unload_game detaches RFU port cleanly",
+         !rfu_link_is_attached() && !g_mock.attached &&
+         g_mock.detach_calls == 1 && g_mock.breaches == 0);
+   retro_deinit();
+   check("retro_deinit after RFU unload causes no double-detach or breaches",
+         g_mock.detach_calls == 1 && g_mock.breaches == 0);
+   remove(LINK_TEST_ROM_PATH);
+}
+
+static void test_option_rfu_no_env109_netpacket_fallback(void)
+{
+   /* Part A: auto on Emerald with env 109 returning false -> RFU1 netpacket */
+   lifecycle_reset_env("auto", false);
+   check("auto RFU (Emerald) without env 109 boots cleanly",
+         lifecycle_boot("POKEMON EMER", "BPEE", false));
+   check("auto RFU asked env 109 once and got false",
+         g_lc.env109_calls == 1 && !rfu_link_is_attached() &&
+         !link_sio_is_attached());
+   check("auto RFU without env 109 keeps SERIAL_MODE_RFU netpacket fallback",
+         serial_mode == SERIAL_MODE_RFU);
+   check("netpacket_connected accepts RFU1 fallback and disconnects cleanly",
+         g_lc.netpacket_cb && g_lc.netpacket_cb->connected &&
+         g_lc.netpacket_cb->disconnected &&
+         g_lc.netpacket_cb->connected(1u));
+   if (g_lc.netpacket_cb && g_lc.netpacket_cb->disconnected)
+      g_lc.netpacket_cb->disconnected(1u);
+   lifecycle_run_frames(2);
+   check("auto RFU netpacket fallback zero breaches", g_mock.breaches == 0);
+   lifecycle_shutdown();
+
+   /* Part B: explicit rfu on Emerald with env 109 returning false -> RFU1 netpacket */
+   lifecycle_reset_env("rfu", false);
+   check("explicit rfu without env 109 boots cleanly",
+         lifecycle_boot("POKEMON EMER", "BPEE", false));
+   check("explicit rfu asked env 109 once and got false",
+         g_lc.env109_calls == 1 && !rfu_link_is_attached() &&
+         !link_sio_is_attached());
+   check("explicit rfu without env 109 keeps SERIAL_MODE_RFU netpacket fallback",
+         serial_mode == SERIAL_MODE_RFU);
+   lifecycle_run_frames(2);
+   check("explicit rfu netpacket fallback zero breaches", g_mock.breaches == 0);
+   lifecycle_shutdown();
+}
+
+static void test_option_auto_cable_uses_env109(void)
+{
+   unsigned f;
+   bool spans_ok = true;
+
+   /* Part A: Pokemon Ruby (AXVE) with guest SIO Multi write + 5 frames */
+   lifecycle_reset_env("auto", true);
+   g_mock.self_id      = 0;
+   g_mock.peers        = 2;
+   g_mock.pending_wake = RETRO_LINK_WAKE_TOPOLOGY;
+
+   check("auto Ruby (AXVE) boots cleanly",
+         lifecycle_boot("POKEMON RUBY", "AXVE", true));
+   check("auto Ruby never calls env 109 in retro_init",
+         g_lc.env109_calls_in_init == 0);
+   check("auto Ruby calls env 109 once in retro_load_game",
+         g_lc.env109_calls == 1);
+   check("auto Ruby env 109 port list matches gba-sio 16777216 Hz max_ports=4 flags=0",
+         g_lc.env109_port_list_valid &&
+         g_lc.env109_port_num == 0u &&
+         strcmp(g_lc.env109_protocol_id, "gba-sio") == 0 &&
+         g_lc.env109_clock_rate == 16777216ULL &&
+         g_lc.env109_max_ports == 4u &&
+         g_lc.env109_port_flags == 0u &&
+         g_lc.env109_iface_flags == 0u);
+   check("auto Ruby resolves SERIAL_MODE_LINK_CABLE and attaches",
+         serial_mode == SERIAL_MODE_LINK_CABLE &&
+         link_sio_is_attached() && g_mock.attached);
+
+   lifecycle_run_frames(5);
+   if (g_mock.frame_record_count != 5)
+      spans_ok = false;
+   for (f = 0; f < g_mock.frame_record_count; f++)
+   {
+      if (g_mock.frame_records[f].start_local != (uint64_t)f * LINK_GBA_FRAME_SPAN ||
+          g_mock.frame_records[f].end_local != (uint64_t)(f + 1) * LINK_GBA_FRAME_SPAN ||
+          g_mock.frame_records[f].end_request != (uint64_t)(f + 1) * LINK_GBA_FRAME_SPAN)
+         spans_ok = false;
+   }
+   check("auto Ruby 5 frames publish exact 280896-cycle frame-start/end",
+         spans_ok);
+   check("auto Ruby dispatches guest SIO write via serial.c onto link bus",
+         mock_count_sent_kind(LINK_SIO_MSG_XFER_START) >= 1 &&
+         mock_count_sent_kind(LINK_SIO_MSG_XFER_DATA) >= 1 &&
+         read_ioreg(REG_SIOMULTI0) == 0x1357u &&
+         (read_ioreg(REG_SIOCNT) & 0x0080u) == 0);
+   check("auto Ruby zero bus breaches", g_mock.breaches == 0);
+   lifecycle_shutdown();
+
+   /* Part B: Generic ROM with gpsp_serial = "auto" and env 109 enabled */
+   lifecycle_reset_env("auto", true);
+   g_mock.self_id      = 0;
+   g_mock.peers        = 2;
+   g_mock.pending_wake = RETRO_LINK_WAKE_TOPOLOGY;
+
+   check("auto generic ROM boots cleanly",
+         lifecycle_boot("LINKTEST    ", "ZZZZ", false));
+   check("auto generic ROM calls env 109 with gba-sio and resolves LINK_CABLE",
+         g_lc.env109_calls == 1 &&
+         g_lc.env109_port_list_valid &&
+         strcmp(g_lc.env109_protocol_id, "gba-sio") == 0 &&
+         g_lc.env109_clock_rate == 16777216ULL &&
+         g_lc.env109_max_ports == 4u &&
+         g_lc.env109_port_flags == 0u &&
+         g_lc.env109_iface_flags == 0u &&
+         serial_mode == SERIAL_MODE_LINK_CABLE &&
+         link_sio_is_attached());
+
+   lifecycle_run_frames(5);
+   spans_ok = (g_mock.frame_record_count == 5);
+   for (f = 0; f < g_mock.frame_record_count; f++)
+   {
+      if (g_mock.frame_records[f].start_local != (uint64_t)f * LINK_GBA_FRAME_SPAN ||
+          g_mock.frame_records[f].end_local != (uint64_t)(f + 1) * LINK_GBA_FRAME_SPAN ||
+          g_mock.frame_records[f].end_request != (uint64_t)(f + 1) * LINK_GBA_FRAME_SPAN)
+         spans_ok = false;
+   }
+   check("auto generic ROM 5 frames publish exact 280896-cycle frame-start/end",
+         spans_ok);
+   check("auto generic ROM zero bus breaches", g_mock.breaches == 0);
+   lifecycle_shutdown();
+}
+
+static void test_option_auto_no_env109_fallback(void)
+{
+   lifecycle_reset_env("auto", false);
+   check("auto Ruby without env 109 boots cleanly",
+         lifecycle_boot("POKEMON RUBY", "AXVE", false));
+   check("auto Ruby asked env 109 once and got false",
+         g_lc.env109_calls == 1 && !link_sio_is_attached());
+   check("auto Ruby without env 109 keeps SERIAL_MODE_SERIAL_POKE fallback",
+         serial_mode == SERIAL_MODE_SERIAL_POKE);
+   lifecycle_run_frames(2);
+   lifecycle_shutdown();
+}
+
+static void test_option_explicit_cable_and_explicit_netpacket(void)
+{
+   /* 1. Explicit "cable" on Emerald (BPEE) with env 109 enabled */
+   lifecycle_reset_env("cable", true);
+   g_mock.self_id      = 0;
+   g_mock.peers        = 2;
+   g_mock.pending_wake = RETRO_LINK_WAKE_TOPOLOGY;
+   check("explicit cable on Emerald boots cleanly",
+         lifecycle_boot("POKEMON EMER", "BPEE", false));
+   check("explicit cable on Emerald calls env 109 and enters LINK_CABLE",
+         g_lc.env109_calls == 1 &&
+         serial_mode == SERIAL_MODE_LINK_CABLE &&
+         link_sio_is_attached());
+   check("netpacket_connected rejects LINK_CABLE without underflow",
+         g_lc.netpacket_cb && g_lc.netpacket_cb->connected &&
+         !g_lc.netpacket_cb->connected(1u));
+   lifecycle_run_frames(2);
+   check("explicit cable on Emerald zero breaches", g_mock.breaches == 0);
+   lifecycle_shutdown();
+
+   /* 2. Explicit "cable" on Emerald (BPEE) with env 109 returning false */
+   lifecycle_reset_env("cable", false);
+   check("explicit cable without env 109 boots cleanly",
+         lifecycle_boot("POKEMON EMER", "BPEE", true));
+   check("explicit cable without env 109 keeps LINK_CABLE standalone",
+         g_lc.env109_calls == 1 &&
+         serial_mode == SERIAL_MODE_LINK_CABLE &&
+         !link_sio_is_attached());
+   lifecycle_run_frames(2);
+   check("explicit cable standalone handles guest SIO writes without crashing",
+         (read_ioreg(REG_SIOCNT) & 0x0080u) == 0 &&
+         read_ioreg(REG_SIOMULTI0) == 0xFFFFu);
+   lifecycle_shutdown();
+
+   /* 2b. Missing gpsp_serial variable defaults to auto (Emerald uses gba-rfu) */
+   lifecycle_reset_env(NULL, true);
+   check("missing gpsp_serial on Emerald boots cleanly",
+         lifecycle_boot("POKEMON EMER", "BPEE", false));
+   check("missing gpsp_serial defaults to auto (Emerald attaches gba-rfu)",
+         g_lc.env109_calls == 1 &&
+         g_lc.env109_port_list_valid &&
+         strcmp(g_lc.env109_protocol_id, "gba-rfu") == 0 &&
+         serial_mode == SERIAL_MODE_RFU &&
+         rfu_link_is_attached() &&
+         !link_sio_is_attached());
+   lifecycle_shutdown();
+
+   /* 3. Explicit "mul_poke", "mul_aw1", "mul_aw2", "gbp" skip env 109 */
+   lifecycle_reset_env("mul_poke", true);
+   check("explicit mul_poke boots cleanly",
+         lifecycle_boot("POKEMON RUBY", "AXVE", false));
+   check("explicit mul_poke skips env 109",
+         g_lc.env109_calls == 0 &&
+         serial_mode == SERIAL_MODE_SERIAL_POKE &&
+         !link_sio_is_attached() &&
+         !rfu_link_is_attached());
+   check("netpacket_connected accepts SERIAL_POKE client and disconnects cleanly",
+         g_lc.netpacket_cb && g_lc.netpacket_cb->connected &&
+         g_lc.netpacket_cb->disconnected &&
+         g_lc.netpacket_cb->connected(1u));
+   if (g_lc.netpacket_cb && g_lc.netpacket_cb->disconnected)
+      g_lc.netpacket_cb->disconnected(1u);
+   lifecycle_run_frames(1);
+   lifecycle_shutdown();
+
+   lifecycle_reset_env("mul_aw1", true);
+   check("explicit mul_aw1 boots cleanly",
+         lifecycle_boot("ADVANCEWARS ", "AWRE", false));
+   check("explicit mul_aw1 skips env 109",
+         g_lc.env109_calls == 0 &&
+         serial_mode == SERIAL_MODE_SERIAL_AW1 &&
+         !link_sio_is_attached() &&
+         !rfu_link_is_attached());
+   lifecycle_run_frames(1);
+   lifecycle_shutdown();
+
+   lifecycle_reset_env("mul_aw2", true);
+   check("explicit mul_aw2 boots cleanly",
+         lifecycle_boot("ADVANCEWARS2", "AW2E", false));
+   check("explicit mul_aw2 skips env 109",
+         g_lc.env109_calls == 0 &&
+         serial_mode == SERIAL_MODE_SERIAL_AW2 &&
+         !link_sio_is_attached() &&
+         !rfu_link_is_attached());
+   lifecycle_run_frames(1);
+   lifecycle_shutdown();
+
+   lifecycle_reset_env("gbp", true);
+   check("explicit gbp boots cleanly",
+         lifecycle_boot("LINKTEST    ", "ZZZZ", false));
+   check("explicit gbp skips env 109",
+         g_lc.env109_calls == 0 &&
+         serial_mode == SERIAL_MODE_GBP &&
+         !link_sio_is_attached() &&
+         !rfu_link_is_attached());
+   lifecycle_run_frames(1);
+   lifecycle_shutdown();
+
+   /* 4. Explicit "rfu" calls env 109 with gba-rfu */
+   lifecycle_reset_env("rfu", true);
+   g_mock.self_id      = 0;
+   g_mock.peers        = 2;
+   g_mock.pending_wake = RETRO_LINK_WAKE_TOPOLOGY;
+   check("explicit rfu boots cleanly",
+         lifecycle_boot("POKEMON EMER", "BPEE", false));
+   check("explicit rfu calls env 109 with gba-rfu and attaches RFU link",
+         g_lc.env109_calls == 1 &&
+         g_lc.env109_port_list_valid &&
+         strcmp(g_lc.env109_protocol_id, "gba-rfu") == 0 &&
+         g_lc.env109_clock_rate == 16777216ULL &&
+         g_lc.env109_max_ports == 32u &&
+         g_lc.env109_port_flags == RETRO_LINK_PORT_SHARED_MEDIUM &&
+         serial_mode == SERIAL_MODE_RFU &&
+         rfu_link_is_attached() &&
+         !link_sio_is_attached());
+   lifecycle_run_frames(2);
+   check("explicit rfu zero breaches", g_mock.breaches == 0);
+   lifecycle_shutdown();
+
+   /* 5. Explicit "disabled" skips env 109 */
+   lifecycle_reset_env("disabled", true);
+   check("explicit disabled boots cleanly",
+         lifecycle_boot("LINKTEST    ", "ZZZZ", false));
+   check("explicit disabled skips env 109",
+         g_lc.env109_calls == 0 &&
+         serial_mode == SERIAL_MODE_DISABLED &&
+         !link_sio_is_attached() &&
+         !rfu_link_is_attached());
+   check("netpacket_connected rejects DISABLED without underflow",
+         g_lc.netpacket_cb && g_lc.netpacket_cb->connected &&
+         !g_lc.netpacket_cb->connected(1u));
+   lifecycle_run_frames(1);
+   lifecycle_shutdown();
+}
+
+static void test_core_reset_and_unload(void)
+{
+   static u8 st_buf[GBA_STATE_MEM_SIZE];
+   static struct mock_link_env saved_mock;
+   size_t sz;
+   unsigned sent_before_reset;
+   unsigned sent_after_reset;
+   unsigned f0_idx;
+   unsigned f1_idx;
+
+   lifecycle_reset_env("auto", true);
+   g_mock.self_id      = 0;
+   g_mock.peers        = 2;
+   g_mock.pending_wake = RETRO_LINK_WAKE_TOPOLOGY;
+
+   check("reset/unload test boots Ruby cleanly",
+         lifecycle_boot("POKEMON RUBY", "AXVE", false));
+   lifecycle_run_frames(2);
+   check("attached after 2 frames",
+         link_sio_is_attached() && g_mock.attached &&
+         g_mock.attach_calls == 1 && g_mock.detach_calls == 0);
+
+   /* Serialize / unserialize round-trip via real retro_* entry points */
+   write_memory16(0x04000204u, 0x4317u);
+   sz = retro_serialize_size();
+   {
+      const u8 *snd = NULL;
+      const u8 *rb = NULL;
+      static u8 bad_snd[GBA_STATE_MEM_SIZE];
+      check("retro_serialize succeeds with link-sio and sound ring-buf/audio-acc",
+            sz == GBA_STATE_MEM_SIZE &&
+            retro_serialize(st_buf, sz) &&
+            bson_contains_key(st_buf, "link-sio", BSON_TYPE_BIN) &&
+            (snd = bson_find_key(st_buf, "sound")) != NULL &&
+            bson_find_key(snd, "ring-buf") != NULL &&
+            bson_find_key(snd, "audio-acc") != NULL);
+      if (snd && (rb = bson_find_key(snd, "ring-buf")) != NULL)
+      {
+         u8 *lp;
+         u8 *sp;
+         memcpy(bad_snd, st_buf, sz);
+         lp = &bad_snd[(size_t)(rb - st_buf)];
+         bson_write_u32(lp, 3u);
+         check("Crafted ring-buf misaligned length rejected by retro_unserialize",
+               !retro_unserialize(bad_snd, sz));
+
+         memcpy(bad_snd, st_buf, sz);
+         sp = &bad_snd[(size_t)(snd - st_buf)];
+         lp = &bad_snd[(size_t)(rb - st_buf)];
+         bson_write_u32(sp, 0x7FFFFFFFu);
+         bson_write_u32(lp, (u32)(BUFFER_SIZE * 4u));
+         check("Crafted sound doclen=0x7FFFFFFF with oversized ring-buf rejected",
+               !retro_unserialize(bad_snd, sz));
+      }
+   }
+   {
+      static s16 audio_orig[8192];
+      static s16 audio_reload[8192];
+      size_t orig_len;
+      size_t reload_len;
+      saved_mock = g_mock;
+
+      g_audio_cap_buf = audio_orig;
+      g_audio_cap_max_samples = 8192u;
+      g_audio_cap_samples = 0u;
+      lifecycle_run_frames(3);
+      orig_len = g_audio_cap_samples;
+
+      {
+         bool cur_att = g_mock.attached;
+         const u8 *snd = bson_find_key(st_buf, "sound");
+         const u8 *acc = snd ? bson_find_key(snd, "audio-acc") : NULL;
+         if (acc)
+         {
+            static u8 legacy_snd[GBA_STATE_MEM_SIZE];
+            memcpy(legacy_snd, st_buf, sz);
+            legacy_snd[(size_t)(acc - st_buf) - 10u] = 'x';
+            g_mock = saved_mock;
+            g_mock.attached = cur_att;
+            gpsp_audio_set_acc_bits(0x3F000000u);
+            check("Legacy savestate missing audio-acc resets accumulator to 0",
+                  retro_unserialize(legacy_snd, sz) &&
+                  gpsp_audio_get_acc_bits() == 0u);
+         }
+         g_mock = saved_mock;
+         g_mock.attached = cur_att;
+      }
+      gpsp_audio_set_acc_bits(0u); /* simulate fresh-process accumulator */
+      write_memory16(0x04000204u, 0x0000u); /* simulate cold boot REG_WAITCNT=0 */
+      check("retro_unserialize succeeds and keeps port attached",
+            retro_unserialize(st_buf, sz) &&
+            link_sio_is_attached() && g_mock.attached &&
+            g_mock.attach_calls == 1 && g_mock.detach_calls == 0);
+      check("retro_unserialize reloads REG_WAITCNT cycle timings",
+            read_ioreg(REG_WAITCNT) == 0x4317u &&
+            ws_cyc_seq[8][0] == 2 && ws_cyc_nseq[8][0] == 4);
+
+      g_audio_cap_buf = audio_reload;
+      g_audio_cap_max_samples = 8192u;
+      g_audio_cap_samples = 0u;
+      lifecycle_run_frames(3);
+      reload_len = g_audio_cap_samples;
+      g_audio_cap_buf = NULL;
+
+      check("post-unserialize audio matches pre-load across fractional frames",
+            orig_len > 0u && orig_len == reload_len &&
+            memcmp(audio_orig, audio_reload, orig_len * sizeof(s16)) == 0);
+   }
+   check("post-unserialize frame publishes exact 280896 span with 0 breaches",
+         g_mock.frame_record_count >= 5 &&
+         g_mock.frame_records[4].start_local == 4ULL * LINK_GBA_FRAME_SPAN &&
+         g_mock.frame_records[4].end_local == 5ULL * LINK_GBA_FRAME_SPAN &&
+         g_mock.frame_records[4].end_request == 5ULL * LINK_GBA_FRAME_SPAN &&
+         g_mock.breaches == 0);
+
+   /* retro_reset keeps port attached and re-joins cleanly on next retro_run */
+   sent_before_reset = g_mock.sent_count;
+   retro_reset();
+   g_mock.has_prev_frame_end = false; /* env 109 numbering change on reset */
+   check("retro_reset keeps port attached without detach/re-attach",
+         link_sio_is_attached() && g_mock.attached &&
+         g_mock.attach_calls == 1 && g_mock.detach_calls == 0);
+
+   f0_idx = g_mock.frame_record_count;
+   lifecycle_run_frames(2);
+   f1_idx = f0_idx + 1;
+   sent_after_reset = g_mock.sent_count;
+   check("post-reset frames run cleanly with 280896 spans and re-announced MODE",
+         g_mock.frame_record_count == f0_idx + 2 &&
+         g_mock.frame_records[f0_idx].end_local -
+            g_mock.frame_records[f0_idx].start_local == LINK_GBA_FRAME_SPAN &&
+         g_mock.frame_records[f1_idx].start_local ==
+            g_mock.frame_records[f0_idx].end_local &&
+         g_mock.frame_records[f1_idx].end_local -
+            g_mock.frame_records[f1_idx].start_local == LINK_GBA_FRAME_SPAN &&
+         g_mock.frame_records[f1_idx].end_request ==
+            g_mock.frame_records[f1_idx].end_local &&
+         sent_after_reset > sent_before_reset &&
+         g_mock.breaches == 0);
+
+   /* Regression: inactive DirectSound channels frozen at buffer_index=0
+    * while GBC PSG runs past BUFFER_SIZE / 2 must not suppress or corrupt ring-buf. */
+   {
+      static s16 psg_orig[8192];
+      static s16 psg_reload[8192];
+      size_t psg_orig_len;
+      size_t psg_reload_len;
+      size_t k;
+      int nonzero = 0;
+      const u8 *wrap_snd = NULL;
+
+      retro_reset();
+      g_mock.has_prev_frame_end = false;
+      /* Enable PSG Ch1 continuous square tone with DirectSound inactive. */
+      write_memory16(0x04000084u, 0x0080u); /* REG_SOUNDCNT_X master enable */
+      write_memory16(0x04000080u, 0xFF77u); /* REG_SOUNDCNT_L PSG L/R enable + max vol */
+      write_memory16(0x04000082u, 0x0002u); /* REG_SOUNDCNT_H PSG 100%, DS off */
+      write_memory16(0x04000060u, 0x0000u); /* REG_SOUND1CNT_L sweep off */
+      write_memory16(0x04000062u, 0xF080u); /* REG_SOUND1CNT_H init vol 15, continuous */
+      write_memory16(0x04000064u, 0x8700u); /* REG_SOUND1CNT_X trigger */
+
+      /* 18 frames * ~2194 samples ~= 39,492 inside [32769 .. 60000]. */
+      lifecycle_run_frames(18);
+      check("idle DirectSound channels stayed frozen at buffer_index=0",
+            direct_sound_channel[0].status == DIRECT_SOUND_INACTIVE &&
+            direct_sound_channel[1].status == DIRECT_SOUND_INACTIVE &&
+            direct_sound_channel[0].buffer_index == 0u &&
+            direct_sound_channel[1].buffer_index == 0u);
+
+      {
+         u32 wrap_base = 0u;
+         check("wrap-around retro_serialize keeps ring-buf",
+               retro_serialize(st_buf, sz) &&
+               (wrap_snd = bson_find_key(st_buf, "sound")) != NULL &&
+               bson_read_int32(wrap_snd, "buf-base", &wrap_base) &&
+               wrap_base > (BUFFER_SIZE / 2u) && wrap_base < 60000u &&
+               bson_find_key(wrap_snd, "ring-buf") != NULL);
+      }
+
+      saved_mock = g_mock;
+      g_audio_cap_buf = psg_orig;
+      g_audio_cap_max_samples = 8192u;
+      g_audio_cap_samples = 0u;
+      lifecycle_run_frames(3);
+      psg_orig_len = g_audio_cap_samples;
+
+      for (k = 0; k < psg_orig_len; k++)
+         if (psg_orig[k] != 0)
+            nonzero = 1;
+      check("PSG audio produces non-zero samples past wrap-around", nonzero);
+
+      {
+         bool cur_att = g_mock.attached;
+         g_mock = saved_mock;
+         g_mock.attached = cur_att;
+      }
+      check("wrap-around retro_unserialize succeeds",
+            retro_unserialize(st_buf, sz));
+      g_audio_cap_buf = psg_reload;
+      g_audio_cap_max_samples = 8192u;
+      g_audio_cap_samples = 0u;
+      lifecycle_run_frames(3);
+      psg_reload_len = g_audio_cap_samples;
+      g_audio_cap_buf = NULL;
+
+      check("wrap-around post-unserialize PSG audio matches identically",
+            psg_orig_len > 0u && psg_orig_len == psg_reload_len &&
+            memcmp(psg_orig, psg_reload, psg_orig_len * sizeof(s16)) == 0);
+   }
+
+   /* retro_unload_game detaches port cleanly; retro_deinit does not double-detach */
+   retro_unload_game();
+   check("retro_unload_game detaches port cleanly",
+         !link_sio_is_attached() && !g_mock.attached &&
+         g_mock.detach_calls == 1 && g_mock.breaches == 0);
+   retro_deinit();
+   check("retro_deinit after unload causes no double-detach or breaches",
+         g_mock.detach_calls == 1 && g_mock.breaches == 0);
+   remove(LINK_TEST_ROM_PATH);
+}
+
+static void test_core_lifecycle(void)
+{
+   test_option_auto_rfu_uses_env109();
+   test_option_rfu_no_env109_netpacket_fallback();
+   test_option_auto_cable_uses_env109();
+   test_option_auto_no_env109_fallback();
+   test_option_explicit_cable_and_explicit_netpacket();
+   test_core_reset_and_unload();
+}
+
 static void rfu_test_run_all(void);
 static void rfu_state_test_run_all(void);
 
@@ -3603,6 +4481,8 @@ int main(int argc, char **argv)
       test_sio_hotplug_renumber_and_release();
    else if (!strcmp(mode, "sio_state"))
       test_sio_state();
+   else if (!strcmp(mode, "core_lifecycle"))
+      test_core_lifecycle();
    else if (!strcmp(mode, "rfu_bus"))
       rfu_test_run_all();
    else if (!strcmp(mode, "rfu_state"))
@@ -4909,12 +5789,119 @@ static void test_rfu2_release_disconnects(void)
    rfu_net_close_all(&net);
 }
 
+static struct {
+   unsigned count;
+   u16 to[16];
+   size_t len[16];
+   u8 data[16][128];
+} g_rfu1_cap;
+
+static void rfu1_mock_send(int flags, const void *buf, size_t len, uint16_t client_id)
+{
+   (void)flags;
+   if (g_rfu1_cap.count < 16u && len <= 128u)
+   {
+      unsigned idx = g_rfu1_cap.count++;
+      g_rfu1_cap.to[idx] = client_id;
+      g_rfu1_cap.len[idx] = len;
+      if (len > 0 && buf)
+         memcpy(g_rfu1_cap.data[idx], buf, len);
+   }
+}
+
+static void rfu1_mock_poll(void) { }
+
+static void test_rfu1_netpacket_unchanged(void)
+{
+   struct rfu_net_event ev;
+   u16 hdev;
+   u8 creq[16];
+   unsigned i;
+   bool saw_bcast = false, saw_cack = false, saw_hsend = false, saw_disc = false;
+
+   memset(&g_rfu1_cap, 0, sizeof(g_rfu1_cap));
+   lifecycle_reset_env("rfu", false);
+   check("Boot Emerald for RFU1 netpacket test",
+         lifecycle_boot("POKEMON EMER", "BPEE", false));
+   check("rfu_link_is_attached() == false for RFU1", !rfu_link_is_attached());
+
+   if (g_lc.netpacket_cb && g_lc.netpacket_cb->start)
+   {
+      g_lc.netpacket_cb->start(0, rfu1_mock_send, rfu1_mock_poll);
+      if (g_lc.netpacket_cb->connected)
+         g_lc.netpacket_cb->connected(1);
+   }
+
+   rfu_reset();
+   rfu_test_handshake();
+
+   memset(&ev, 0, sizeof(ev));
+   ev.cmd = RFU_TCMD_BCST_DATA;
+   ev.plen = 6;
+   ev.params[0] = 0x11223344u;
+   rfu_test_spi_cmd(&ev);
+
+   memset(&ev, 0, sizeof(ev));
+   ev.cmd = RFU_TCMD_HOST_START;
+   rfu_test_spi_cmd(&ev);
+   hdev = rfu_get_host_devid();
+   rfu_frame_update(); /* emits RFU1 BROADCAST (36 bytes) */
+
+   /* Inject RFU1 CONNECT_REQ from client_id=1 -> emits RFU1 CONNECT_ACK (16 bytes) */
+   memset(creq, 0, sizeof(creq));
+   creq[0] = 0x52u; creq[1] = 0x46u; creq[2] = 0x55u; creq[3] = 0x31u;
+   creq[7] = 0x01u; /* NET_RFU_CONNECT_REQ */
+   creq[10] = (u8)(hdev >> 8);
+   creq[11] = (u8)(hdev & 0xFFu);
+   if (g_lc.netpacket_cb && g_lc.netpacket_cb->receive)
+      g_lc.netpacket_cb->receive(creq, sizeof(creq), 1);
+
+   memset(&ev, 0, sizeof(ev));
+   ev.cmd = RFU_TCMD_SEND_DATA;
+   ev.plen = 2;
+   ev.params[0] = 4u;
+   ev.params[1] = 0x55667788u;
+   rfu_test_spi_cmd(&ev);
+   check("RFU1 does not arm rfu_consume_pending_send()",
+         !rfu_consume_pending_send());
+
+   memset(&ev, 0, sizeof(ev));
+   ev.cmd = RFU_TCMD_DISCONNECT;
+   ev.plen = 1;
+   ev.params[0] = 1u;
+   rfu_test_spi_cmd(&ev);
+
+   for (i = 0; i < g_rfu1_cap.count; i++)
+   {
+      u32 magic = g_rfu1_cap.len[i] >= 12u ? rfu_test_be32(g_rfu1_cap.data[i]) : 0u;
+      u32 ptype = g_rfu1_cap.len[i] >= 12u ? rfu_test_be32(g_rfu1_cap.data[i] + 4) : 0xFFu;
+      if (magic == RFU_TEST_MAGIC_RFU1)
+      {
+         if (ptype == 0u && g_rfu1_cap.len[i] == 36u && g_rfu1_cap.to[i] == 0xFFFFu)
+            saw_bcast = true;
+         else if (ptype == 2u && g_rfu1_cap.len[i] == 16u && g_rfu1_cap.to[i] == 1u)
+            saw_cack = true;
+         else if (ptype == 5u && g_rfu1_cap.len[i] == 104u && g_rfu1_cap.to[i] == 1u)
+            saw_hsend = true;
+         else if (ptype == 4u && g_rfu1_cap.len[i] == 16u && g_rfu1_cap.to[i] == 1u)
+            saw_disc = true;
+      }
+   }
+   check("RFU1 netpacket_send still emits RFU1 (0x52465531) bcast/ack/data/disc",
+         saw_bcast && saw_cack && saw_hsend && saw_disc);
+
+   if (g_lc.netpacket_cb && g_lc.netpacket_cb->stop)
+      g_lc.netpacket_cb->stop();
+   lifecycle_shutdown();
+}
+
 static void rfu_test_run_all(void)
 {
    test_rfu2_devid_uniqueness_lockstep();
    test_rfu2_full_session_exchange();
    test_rfu2_survives_third_console_renumber();
    test_rfu2_release_disconnects();
+   test_rfu1_netpacket_unchanged();
 }
 
 /* =========================================================================

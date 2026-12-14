@@ -10,6 +10,7 @@
 
 #include "../common.h"
 #include "../memmap.h"
+#include "../link_sio.h"
 #include "libretro_core_options.h"
 
 #include "../gba_memory.h"
@@ -518,7 +519,7 @@ static void netpacket_start(uint16_t client_id, retro_netpacket_send_t send_fn, 
 static void netpacket_stop(void) {
   netpacket_send_fn_ptr = NULL;
   netpacket_pollrcv_fn_ptr = NULL;
-  if (serial_mode == SERIAL_MODE_RFU)
+  if (serial_mode == SERIAL_MODE_RFU && !rfu_link_is_attached())
     rfu_net_disconnect(-1);
 }
 
@@ -547,9 +548,15 @@ static bool netpacket_connected(uint16_t client_id) {
      MAX_SERMULT_NETPLAYERS,   // SERIAL_MODE_SERIAL_AW1
      MAX_SERMULT_NETPLAYERS,   // SERIAL_MODE_SERIAL_AW2
      0,                        // SERIAL_MODE_AUTO
+     0,                        // SERIAL_MODE_LINK_CABLE
   };
-  const u32 max_clients = maxpl[serial_mode] - 1U;
+  u32 max_clients;
 
+  if (serial_mode < 0 || (size_t)serial_mode >= sizeof(maxpl) / sizeof(maxpl[0]) ||
+      maxpl[serial_mode] == 0 || rfu_link_is_attached())
+    return false;
+
+  max_clients = maxpl[serial_mode] - 1U;
   if (netplay_num_clients >= max_clients)
     return false;
 
@@ -560,7 +567,7 @@ static bool netpacket_connected(uint16_t client_id) {
 static void netpacket_disconnected(uint16_t client_id) {
   if (netplay_num_clients)
     netplay_num_clients--;
-  if (serial_mode == SERIAL_MODE_RFU)
+  if (serial_mode == SERIAL_MODE_RFU && !rfu_link_is_attached())
     rfu_net_disconnect(client_id);
 }
 
@@ -751,10 +758,15 @@ void retro_init(void)
    update_audio_latency   = false;
    selected_bios          = auto_detect;
    selected_boot_mode     = boot_game;
+   serial_setting         = SERIAL_MODE_AUTO;
+   link_sio_init();
+   rfu_link_close();
 }
 
 void retro_deinit(void)
 {
+   link_sio_close();
+   rfu_link_close();
    perf_cb.perf_log();
    memory_term();
    rtc_set_calendar(NULL);
@@ -1053,9 +1065,13 @@ static void check_variables(bool started_from_load)
            serial_setting = SERIAL_MODE_SERIAL_AW2;
         else if (!strcmp(var.value, "gbp"))
            serial_setting = SERIAL_MODE_GBP;
+        else if (!strcmp(var.value, "cable"))
+           serial_setting = SERIAL_MODE_LINK_CABLE;
         else
            serial_setting = SERIAL_MODE_AUTO;
      }
+     else
+        serial_setting = SERIAL_MODE_AUTO;
 
      var.key                = "gpsp_rumble";
      var.value              = 0;
@@ -1340,6 +1356,24 @@ bool retro_load_game(const struct retro_game_info* info)
    else
       rumble_cb = NULL;
 
+   link_sio_close();
+   rfu_link_close();
+   if (serial_setting == SERIAL_MODE_LINK_CABLE)
+   {
+      (void)link_sio_open(environ_cb);
+      serial_mode = SERIAL_MODE_LINK_CABLE;
+   }
+   else if (serial_mode == SERIAL_MODE_RFU)
+   {
+      (void)rfu_link_open(environ_cb);
+   }
+   else if (serial_setting == SERIAL_MODE_AUTO &&
+            serial_mode != SERIAL_MODE_GBP)
+   {
+      if (link_sio_open(environ_cb))
+         serial_mode = SERIAL_MODE_LINK_CABLE;
+   }
+
    reset_gba();
 
    set_memory_descriptors();
@@ -1355,6 +1389,9 @@ bool retro_load_game_special(unsigned game_type,
 
 void retro_unload_game(void)
 {
+   link_sio_close();
+   rfu_link_close();
+
    if (libretro_ff_enabled)
       set_fastforward_override(false);
 
@@ -1474,6 +1511,11 @@ void retro_run(void)
       update_audio_latency = false;
    }
 
+   if (serial_mode == SERIAL_MODE_LINK_CABLE)
+      link_sio_frame_start();
+   else if (serial_mode == SERIAL_MODE_RFU && rfu_link_is_attached())
+      rfu_link_frame_start();
+
    /* This runs just a frame */
    #ifdef HAVE_DYNAREC
    if (dynarec_enable)
@@ -1499,9 +1541,14 @@ void retro_run(void)
    switch (serial_mode) {
    case SERIAL_MODE_RFU:
      rfu_frame_update();
+     if (rfu_link_is_attached())
+       rfu_link_frame_end();
      break;
    case SERIAL_MODE_SERIAL_POKE:
      serialpoke_frame_update();
+     break;
+   case SERIAL_MODE_LINK_CABLE:
+     link_sio_frame_end();
      break;
    };
 

@@ -24,6 +24,7 @@
 #define SERIAL_MODE_SERIAL_AW1    4  // Connected to serial cable (AdvWars emulation mode)
 #define SERIAL_MODE_SERIAL_AW2    5  // Connected to serial cable (AdvWars emulation mode)
 #define SERIAL_MODE_AUTO          6  // Choose best fit automatically
+#define SERIAL_MODE_LINK_CABLE    7  // Connected to link cable (env 109 / gba-sio)
 
 extern int serial_mode;
 

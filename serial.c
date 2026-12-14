@@ -18,6 +18,7 @@
  */
 
 #include "common.h"
+#include "link_sio.h"
 
 int serial_mode = SERIAL_MODE_AUTO;
 
@@ -74,10 +75,18 @@ uint16_t serial_mul_siocnt() {
 }
 
 cpu_alert_type write_rcnt(u16 value) {
-  u16 siocnt = read_ioreg(REG_SIOCNT);
-  u16 oldval = read_ioreg(REG_RCNT);
-  u32 pvmode = get_serial_mode(siocnt, oldval);
-  u32 nwmode = get_serial_mode(siocnt, value);
+  u16 siocnt;
+  u16 oldval;
+  u32 pvmode;
+  u32 nwmode;
+
+  if (serial_mode == SERIAL_MODE_LINK_CABLE)
+    return link_sio_write_rcnt(value);
+
+  siocnt = read_ioreg(REG_SIOCNT);
+  oldval = read_ioreg(REG_RCNT);
+  pvmode = get_serial_mode(siocnt, oldval);
+  nwmode = get_serial_mode(siocnt, value);
 
   write_ioreg(REG_RCNT, value);
 
@@ -106,10 +115,18 @@ cpu_alert_type write_rcnt(u16 value) {
 }
 
 cpu_alert_type write_siocnt(u16 value) {
-  u16 oldval = read_ioreg(REG_SIOCNT);
-  u16 newval = (value & 0x7F8B) | (oldval & 0x0004);
-  u32 pvmode = get_serial_mode(oldval, read_ioreg(REG_RCNT));
-  u32 nwmode = get_serial_mode(newval, read_ioreg(REG_RCNT));
+  u16 oldval;
+  u16 newval;
+  u32 pvmode;
+  u32 nwmode;
+
+  if (serial_mode == SERIAL_MODE_LINK_CABLE)
+    return link_sio_write_siocnt(value);
+
+  oldval = read_ioreg(REG_SIOCNT);
+  newval = (value & 0x7F8B) | (oldval & 0x0004);
+  pvmode = get_serial_mode(oldval, read_ioreg(REG_RCNT));
+  nwmode = get_serial_mode(newval, read_ioreg(REG_RCNT));
 
   switch (nwmode) {
   case SERIAL_MODE_NORMAL:
@@ -187,11 +204,22 @@ cpu_alert_type write_siocnt(u16 value) {
   // Update reg with its new value
   write_ioreg(REG_SIOCNT, newval);
 
+  if (serial_mode == SERIAL_MODE_RFU && rfu_consume_pending_send())
+    return CPU_ALERT_HALT;
+
   return CPU_ALERT_NONE;
 }
 
 // How many cycles until the next serial event happens. Return MAX otherwise.
 u32 serial_next_event() {
+  if (serial_mode == SERIAL_MODE_LINK_CABLE)
+    return link_sio_next_event();
+  if (serial_mode == SERIAL_MODE_RFU && rfu_link_is_attached()) {
+    u32 rfu_ev = rfu_next_event();
+    if (serial_irq_cycles)
+      return MIN(serial_irq_cycles, rfu_ev);
+    return rfu_ev;
+  }
   if (serial_irq_cycles)
     return serial_irq_cycles;
   return ~0U;
@@ -199,8 +227,11 @@ u32 serial_next_event() {
 
 // Account for consumed cycles and return if a serial IRQ should be raised.
 bool update_serial(unsigned cycles) {
+  bool trigger_irq = false;
   // Might wanna check if the connected device has some update (IRQ).
   switch (serial_mode) {
+  case SERIAL_MODE_LINK_CABLE:
+    return link_sio_update(cycles);
   case SERIAL_MODE_RFU:
     if (rfu_update(cycles))
       return true;
@@ -216,7 +247,6 @@ bool update_serial(unsigned cycles) {
     break;
   };
 
-  bool trigger_irq = false;
   if (serial_irq_cycles) {
     if (serial_irq_cycles > cycles)
       serial_irq_cycles -= cycles;
