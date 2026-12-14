@@ -88,7 +88,7 @@ static union {
       u16 data[MAX_FPACK];
       u16 count;                 // Number of queued bytes (full packets
       u16 rdpos;                 // Start of the oldest queued frame
-      u8 recvd;                  // Whether we are sending any data
+      u16 recvd;                 // Position in the frame being sent (0: none)
       u8 timeout;                // Number of frames since last heard from.
     } peer[4];                   // One of them not used really
 
