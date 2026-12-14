@@ -20,7 +20,10 @@
 #include "common.h"
 
 // Per-peer packet queue depth, sized for TCP bursts without dropping frames.
+// The queues are rings (a power of two): packets are written once, where
+// they arrive, and read in place.
 #define RFU_PKT_QUEUE_SIZE 32
+#define RFU_PKT_QUEUE_MASK (RFU_PKT_QUEUE_SIZE - 1)
 
 // If a client's queue stays at or above RFU_PKT_STALE_MIN across
 // RFU_PKT_STALE_READS reads, drop empty (all-zero payload) frames to drain
@@ -165,6 +168,8 @@ static struct {
     u8 qowed;        // Empty packets that may still be skipped
     u16 recent;      // A bit per read (newest lowest): an answer was there
     u8 slack;        // Late answers let queue up (RFU_HOST_SLACK)
+    u8 qhead;        // Ring position of the oldest packet
+    u8 qcount;       // Packets queued
     struct {
       u32 datalen;   // Byte count of data waiting to be polled.
       u8  data[16];  // Data received from client.
@@ -177,12 +182,29 @@ static struct {
   u16 clnum;         // Client number (0 to 3)
   u16 host_id;       // Client ID for the host device.
   u8 frame_reads;    // Host packets the game read this frame.
+  u8 qhead;          // Ring position of the oldest packet
+  u8 qcount;         // Packets queued
   // Store host received packets
   struct {
     u16 hblen;       // Bytes received from the host.
     u8 hdata[128];   // Data received from the host (accumulated).
   } pkts[RFU_PKT_QUEUE_SIZE];
 } rfu_client;
+
+// The n-th queued packet (0 is the oldest)
+#define rfu_host_pkt(c, n) \
+  (rfu_host.clients[c].pkts[(rfu_host.clients[c].qhead + (n)) & RFU_PKT_QUEUE_MASK])
+#define rfu_client_pkt(n) \
+  (rfu_client.pkts[(rfu_client.qhead + (n)) & RFU_PKT_QUEUE_MASK])
+
+// Byte count of the oldest queued packet (0 with none)
+static inline u32 rfu_host_front_len(u32 c) {
+  return rfu_host.clients[c].qcount ? rfu_host_pkt(c, 0).datalen : 0;
+}
+
+static inline u32 rfu_client_front_len(void) {
+  return rfu_client.qcount ? rfu_client_pkt(0).hblen : 0;
+}
 
 typedef struct {
   u8 valid;
@@ -295,9 +317,7 @@ static u16 new_devid() {
 // Client slot `c` is about to be read: skips stale empty packets in its
 // queue (see RFU_PKT_STALE_READS).
 static void rfu_host_skip_stale(u32 c) {
-  u32 n = 0, j;
-  while (n < RFU_PKT_QUEUE_SIZE && rfu_host.clients[c].pkts[n].datalen)
-    n++;
+  u32 n = rfu_host.clients[c].qcount, j;
 
   if (!rfu_host.clients[c].qreads || n < rfu_host.clients[c].qmin)
     rfu_host.clients[c].qmin = n;
@@ -310,11 +330,11 @@ static void rfu_host_skip_stale(u32 c) {
 
   j = 0;
   while (rfu_host.clients[c].qowed && j + 1 < n) {
-    const u32 len = MIN(16, rfu_host.clients[c].pkts[j].datalen);
+    const u32 len = MIN(16, rfu_host_pkt(c, j).datalen);
     bool empty = len > 2;
     u32 k;
     for (k = 2; k < len && empty; k++)
-      if (rfu_host.clients[c].pkts[j].data[k])
+      if (rfu_host_pkt(c, j).data[k])
         empty = false;
     if (!empty) {
       j++;
@@ -323,9 +343,12 @@ static void rfu_host_skip_stale(u32 c) {
     RFU_DEBUG_LOG("Host skips a stale empty packet (client slot %d)\n", c);
     if (rfu_host.clients[c].slack)
       rfu_host.clients[c].slack--;
-    memmove(&rfu_host.clients[c].pkts[j], &rfu_host.clients[c].pkts[j + 1],
-            (RFU_PKT_QUEUE_SIZE - 1 - j) * sizeof(rfu_host.clients[c].pkts[0]));
-    rfu_host.clients[c].pkts[RFU_PKT_QUEUE_SIZE - 1].datalen = 0;
+    // The packets before it move up one place (usually none: the oldest
+    // packet is the stale one) and the ring starts one later.
+    for (k = j; k; k--)
+      rfu_host_pkt(c, k) = rfu_host_pkt(c, k - 1);
+    rfu_host.clients[c].qhead = (rfu_host.clients[c].qhead + 1) & RFU_PKT_QUEUE_MASK;
+    rfu_host.clients[c].qcount--;
     rfu_host.clients[c].qowed--;
     n--;
   }
@@ -571,20 +594,19 @@ static s32 rfu_process_command() {
         u32 dlen;
         if (rfu_host.clients[i].devid)
           rfu_host_skip_stale(i);
-        dlen = MIN(16, rfu_host.clients[i].pkts[0].datalen);
+        dlen = MIN(16, rfu_host_front_len(i));
         if (rfu_host.clients[i].devid)
           rfu_host.clients[i].recent = (rfu_host.clients[i].recent << 1) | (dlen != 0);
         if (rfu_host.clients[i].devid && dlen != 0) {
           RFU_DEBUG_LOG("Host reads data from client buffer (%d bytes)\n", dlen);
           // Accumulate into temp buffer
-          memcpy(&tmpbuf[bufbytes], &rfu_host.clients[i].pkts[0].data[0], dlen);
+          memcpy(&tmpbuf[bufbytes], &rfu_host_pkt(i, 0).data[0], dlen);
           bufbytes += dlen;
           // Update byte count header for this client
           rfu_buf[0] |= dlen << (8 + i * 5);
           // Discard front packet
-          memmove(&rfu_host.clients[i].pkts[0], &rfu_host.clients[i].pkts[1],
-                  (RFU_PKT_QUEUE_SIZE - 1) * sizeof(rfu_host.clients[i].pkts[0]));
-          rfu_host.clients[i].pkts[RFU_PKT_QUEUE_SIZE - 1].datalen = 0;
+          rfu_host.clients[i].qhead = (rfu_host.clients[i].qhead + 1) & RFU_PKT_QUEUE_MASK;
+          rfu_host.clients[i].qcount--;
         }
       }
       // Copy data into words into the RFU buffer.
@@ -594,22 +616,23 @@ static s32 rfu_process_command() {
     }
     else if (rfu_state == RFU_STATE_CLIENT) {
       u32 cnt = 0;
-      u32 dlen = rfu_client.pkts[0].hblen;
+      u32 dlen = rfu_client_front_len();
       if (dlen)
         rfu_client.frame_reads++;
       RFU_DEBUG_LOG("Client reads data from host buffer (%d bytes)\n", dlen);
       rfu_buf[cnt++] = dlen;   // Header contains byte count.
       for (j = 0; j < (dlen + 3) / 4; j++)
-        rfu_buf[cnt++] = leupack32(&rfu_client.pkts[0].hdata[j*4]);
+        rfu_buf[cnt++] = leupack32(&rfu_client_pkt(0).hdata[j*4]);
 
       // (Bytes past the packet are zero, not whatever the slot held before)
       if (dlen & 3)
         rfu_buf[cnt - 1] &= 0xFFFFFFFFu >> (8 * (4 - (dlen & 3)));
 
       // Move to the next packet
-      memmove(&rfu_client.pkts[0], &rfu_client.pkts[1],
-              sizeof(rfu_client.pkts[0]) * (RFU_PKT_QUEUE_SIZE - 1));
-      rfu_client.pkts[RFU_PKT_QUEUE_SIZE - 1].hblen = 0;
+      if (dlen) {
+        rfu_client.qhead = (rfu_client.qhead + 1) & RFU_PKT_QUEUE_MASK;
+        rfu_client.qcount--;
+      }
       return cnt;
     }
     break;
@@ -647,7 +670,7 @@ static s32 rfu_process_command() {
 // A client that answers steadily and has not answered this time yet.
 static bool rfu_host_client_late(u32 c) {
   u32 bits = rfu_host.clients[c].recent, n = 0;
-  if (!rfu_host.clients[c].devid || rfu_host.clients[c].pkts[0].datalen)
+  if (!rfu_host.clients[c].devid || rfu_host_front_len(c))
     return false;
   for (; bits; bits &= bits - 1)
     n++;
@@ -668,14 +691,11 @@ static bool rfu_host_late() {
 // Returns true if a Wait event can finish due to new data being available.
 static bool rfu_data_avail() {
   if (rfu_state == RFU_STATE_CLIENT) {
-    u32 n = 0;
-    if (!rfu_client.pkts[0].hblen)
+    if (!rfu_client_front_len())
       return false;
     if (!rfu_client.frame_reads)
       return true;
-    while (n < RFU_PKT_QUEUE_SIZE && rfu_client.pkts[n].hblen)
-      n++;
-    return rfu_client.frame_reads < 2 && n > RFU_CLIENT_BACKLOG;
+    return rfu_client.frame_reads < 2 && rfu_client.qcount > RFU_CLIENT_BACKLOG;
   }
   else if (rfu_state == RFU_STATE_HOST) {
     // Returns true if any data from any client is available (and no steady
@@ -683,7 +703,7 @@ static bool rfu_data_avail() {
     u32 i;
     bool any = false;
     for (i = 0; i < 4; i++)
-      if (rfu_host.clients[i].devid && rfu_host.clients[i].pkts[0].datalen)
+      if (rfu_host.clients[i].devid && rfu_host_front_len(i))
         any = true;
     return any && !rfu_host_late();
   }
@@ -959,18 +979,19 @@ void rfu_net_receive(const void* buf, size_t len, uint16_t client_id) {
       if (rfu_state == RFU_STATE_CLIENT) {
         u32 blen = hdata & 0x7f;
         if (len >= blen + 12) {
-          u32 i;
           // ACK the reception (so they know we are alive!)
           rfu_net_send_cmd(client_id, NET_RFU_CLIENT_ACK,
                            rfu_client.devid | (rfu_client.clnum << 16));
           // Receive data from the host. Queue que packet if possible
-          for (i = 0; i < RFU_PKT_QUEUE_SIZE; i++) {
-            if (!rfu_client.pkts[i].hblen) {
-              memcpy(&rfu_client.pkts[i].hdata, payl, blen);
-              rfu_client.pkts[i].hblen = blen;
-              RFU_DEBUG_LOG("Recv host packet (%d bytes) Q[#%d]\n", blen, i);
-              return;
+          // (an empty one carries nothing to queue)
+          if (rfu_client.qcount < RFU_PKT_QUEUE_SIZE) {
+            if (blen) {
+              memcpy(&rfu_client_pkt(rfu_client.qcount).hdata, payl, blen);
+              rfu_client_pkt(rfu_client.qcount).hblen = blen;
+              rfu_client.qcount++;
+              RFU_DEBUG_LOG("Recv host packet (%d bytes) Q[#%d]\n", blen, rfu_client.qcount - 1);
             }
+            return;
           }
           RFU_DEBUG_LOG("Client dropped a host packet\n");
         }
@@ -980,7 +1001,6 @@ void rfu_net_receive(const void* buf, size_t len, uint16_t client_id) {
     case NET_RFU_CLIENT_SEND:
       // Only available when we are hosting
       if (rfu_state == RFU_STATE_HOST) {
-        u32 i;
         u16 cdevid = hdata & 0xffff;
         u32 clid = (hdata >> 16) & 0x3;
         u32 blen = hdata >> 24;
@@ -991,13 +1011,16 @@ void rfu_net_receive(const void* buf, size_t len, uint16_t client_id) {
             blen <= sizeof(rfu_host.clients[clid].pkts[0].data) &&
             len >= blen + 12) {
           rfu_host.clients[clid].clttl = 0;   // Account for packet reception
-          for (i = 0; i < RFU_PKT_QUEUE_SIZE; i++) {
-            if (!rfu_host.clients[clid].pkts[i].datalen) {
-              memcpy(rfu_host.clients[clid].pkts[i].data, payl, blen);
-              rfu_host.clients[clid].pkts[i].datalen = blen;
-              RFU_DEBUG_LOG("Recv client packet (%d bytes) Q[#%d]\n", blen, i);
-              return;
+          // (an empty packet carries nothing to queue)
+          if (rfu_host.clients[clid].qcount < RFU_PKT_QUEUE_SIZE) {
+            if (blen) {
+              const u32 q = rfu_host.clients[clid].qcount;
+              memcpy(rfu_host_pkt(clid, q).data, payl, blen);
+              rfu_host_pkt(clid, q).datalen = blen;
+              rfu_host.clients[clid].qcount++;
+              RFU_DEBUG_LOG("Recv client packet (%d bytes) Q[#%d]\n", blen, q);
             }
+            return;
           }
           RFU_DEBUG_LOG("Host dropped a client packet\n");
         }
