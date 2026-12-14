@@ -1,11 +1,12 @@
 /* Link bus & GBA serial regression harness.
- * Usage: link_test <bus|bus_shared|serial_fix> */
+ * Usage: link_test <bus|bus_shared|serial_fix|sio_multi|sio_normal|sio_gpio|sio_topo> */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "libretro.h"
 #include "link_bus.h"
+#include "link_sio.h"
 #include "common.h"
 
 #define LINK_TEST_ROM_PATH "link_test_rom.gba"
@@ -1330,6 +1331,1679 @@ static void test_interp_alert_halt_active_reschedules(void)
    remove(LINK_TEST_ROM_PATH);
 }
 
+/* =========================================================================
+ * Multi-console (up to 4P) deterministic mock link bus for gba-sio tests
+ * ========================================================================= */
+
+#define NET_MAX_CONSOLES 4
+#define NET_MAX_INBOX    256
+#define NET_MAX_SENT     256
+#define NET_MAX_WIRE     512
+#define NET_MAX_EVENTS   32
+
+enum net_step_order
+{
+   NET_ORDER_LOWEST   = 0,
+   NET_ORDER_REVERSED = 1
+};
+
+struct net_sent_rec
+{
+   uint64_t stamp;
+   unsigned from;
+   unsigned to;
+   size_t len;
+   uint8_t data[LINK_BUS_MAX_MSG];
+};
+
+struct net_slot
+{
+   unsigned index;
+   bool attached;
+   bool in_frame;
+   bool cabled;
+   bool detached;
+   int self_id;
+   unsigned peers;
+   uint32_t pending_wake;
+
+   bool has_last_local;
+   uint64_t last_local;
+   bool has_last_safe;
+   uint64_t last_safe;
+   bool has_last_grant;
+   uint64_t last_grant;
+
+   bool has_frame_start;
+   uint64_t frame_anchor;
+   bool has_prev_frame_end;
+   uint64_t prev_frame_end_local;
+   bool span_valid;
+   uint64_t frame_span;
+
+   unsigned advance_count;
+   struct mock_inbox_rec inbox[NET_MAX_INBOX];
+   unsigned inbox_count;
+   struct net_sent_rec sent[NET_MAX_SENT];
+   unsigned sent_count;
+};
+
+struct net_console
+{
+   struct link_sio_ctx sio;
+   u16 io[512];
+   unsigned irq_count;
+   uint64_t last_irq_tick;
+   unsigned overshoot_cycles;
+};
+
+struct net_event
+{
+   unsigned console;
+   uint64_t tick;
+   int kind; /* 0 = write_siocnt, 1 = write_rcnt, 2 = write_ioreg */
+   u32 reg_idx;
+   u16 val;
+   bool fired;
+};
+
+struct net_bus
+{
+   unsigned num_consoles;
+   unsigned breaches;
+   unsigned open_idx;
+   struct net_slot slots[NET_MAX_CONSOLES];
+   struct net_console cons[NET_MAX_CONSOLES];
+   struct net_sent_rec wire_log[NET_MAX_WIRE];
+   unsigned wire_count;
+};
+
+static struct net_bus *g_net = NULL;
+
+static void net_con_enter(struct net_bus *net, unsigned idx)
+{
+   memcpy(io_registers, net->cons[idx].io, sizeof(io_registers));
+}
+
+static void net_con_leave(struct net_bus *net, unsigned idx)
+{
+   memcpy(net->cons[idx].io, io_registers, sizeof(io_registers));
+}
+
+static void net_reset_bus(struct net_bus *net, unsigned count, bool linked)
+{
+   unsigned i;
+   memset(net, 0, sizeof(*net));
+   net->num_consoles = count;
+   for (i = 0; i < count; i++)
+   {
+      net->slots[i].index = i;
+      if (linked && count >= 2)
+      {
+         net->slots[i].cabled       = true;
+         net->slots[i].self_id      = (int)i;
+         net->slots[i].peers        = count;
+         net->slots[i].pending_wake = RETRO_LINK_WAKE_TOPOLOGY;
+      }
+      else
+      {
+         net->slots[i].cabled       = false;
+         net->slots[i].self_id      = -1;
+         net->slots[i].peers        = 0;
+         net->slots[i].pending_wake = RETRO_LINK_WAKE_NONE;
+      }
+      memset(net->cons[i].io, 0, sizeof(net->cons[i].io));
+      net->cons[i].io[REG_RCNT] = eswap16(0x8000u);
+      link_sio_ctx_init(&net->cons[i].sio);
+   }
+}
+
+static void net_enqueue_inbox(struct net_slot *dst, uint64_t tick,
+      unsigned from, const void *buf, size_t len)
+{
+   unsigned pos;
+   unsigned i;
+   if (dst->inbox_count >= NET_MAX_INBOX || len > sizeof(dst->inbox[0].data))
+      return;
+   pos = dst->inbox_count;
+   for (i = 0; i < dst->inbox_count; i++)
+   {
+      if (tick < dst->inbox[i].tick ||
+          (tick == dst->inbox[i].tick && from < dst->inbox[i].from))
+      {
+         pos = i;
+         break;
+      }
+   }
+   if (pos < dst->inbox_count)
+      memmove(&dst->inbox[pos + 1], &dst->inbox[pos],
+            (dst->inbox_count - pos) * sizeof(dst->inbox[0]));
+   dst->inbox[pos].tick = tick;
+   dst->inbox[pos].from = from;
+   dst->inbox[pos].len  = len;
+   if (len > 0 && buf)
+      memcpy(dst->inbox[pos].data, buf, len);
+   dst->inbox_count++;
+}
+
+static retro_link_port_t *RETRO_CALLCONV net_attach(unsigned port,
+      const char *protocol_id, uint64_t clock_rate)
+{
+   struct net_slot *slot;
+   if (!g_net || g_net->open_idx >= g_net->num_consoles)
+      return NULL;
+   if (port != 0 || !protocol_id ||
+       strcmp(protocol_id, RETRO_LINK_PROTOCOL_GBA_SIO) != 0 ||
+       clock_rate != LINK_GBA_CLOCK)
+   {
+      g_net->breaches++;
+      return NULL;
+   }
+   slot = &g_net->slots[g_net->open_idx];
+   slot->attached = true;
+   return (retro_link_port_t *)slot;
+}
+
+static void RETRO_CALLCONV net_detach(retro_link_port_t *handle)
+{
+   struct net_slot *slot = (struct net_slot *)handle;
+   if (!g_net || !slot || !slot->attached)
+   {
+      if (g_net)
+         g_net->breaches++;
+      return;
+   }
+   slot->attached = false;
+}
+
+static int RETRO_CALLCONV net_peers(retro_link_port_t *handle, unsigned *count)
+{
+   struct net_slot *slot = (struct net_slot *)handle;
+   if (!slot || !slot->attached || slot->detached || !slot->cabled ||
+       slot->self_id < 0)
+   {
+      if (count)
+         *count = 0;
+      return -1;
+   }
+   if (count)
+      *count = slot->peers;
+   return slot->self_id;
+}
+
+static bool RETRO_CALLCONV net_send_msg(retro_link_port_t *handle,
+      uint64_t tick, unsigned to, const void *buf, size_t len)
+{
+   struct net_slot *slot = (struct net_slot *)handle;
+   unsigned i;
+   bool delivered = false;
+
+   if (!g_net || !slot || !slot->attached)
+   {
+      if (g_net)
+         g_net->breaches++;
+      return false;
+   }
+   if (!slot->in_frame)
+      g_net->breaches++;
+   if (len > RETRO_LINK_MAX_PAYLOAD || (!buf && len > 0))
+   {
+      g_net->breaches++;
+      return false;
+   }
+   if (slot->has_last_local && tick < slot->last_local)
+      g_net->breaches++;
+   if (slot->has_last_safe && tick < slot->last_safe)
+      g_net->breaches++;
+
+   if (slot->sent_count < NET_MAX_SENT && len <= LINK_BUS_MAX_MSG)
+   {
+      struct net_sent_rec *sr = &slot->sent[slot->sent_count++];
+      sr->stamp = tick;
+      sr->from  = slot->self_id >= 0 ? (unsigned)slot->self_id : slot->index;
+      sr->to    = to;
+      sr->len   = len;
+      if (len > 0)
+         memcpy(sr->data, buf, len);
+   }
+   if (g_net->wire_count < NET_MAX_WIRE && len <= LINK_BUS_MAX_MSG)
+   {
+      struct net_sent_rec *wr = &g_net->wire_log[g_net->wire_count++];
+      wr->stamp = tick;
+      wr->from  = slot->self_id >= 0 ? (unsigned)slot->self_id : slot->index;
+      wr->to    = to;
+      wr->len   = len;
+      if (len > 0)
+         memcpy(wr->data, buf, len);
+   }
+
+   if (slot->detached || !slot->cabled || slot->self_id < 0 || slot->peers < 2)
+      return true;
+
+   if (to == RETRO_LINK_BROADCAST)
+   {
+      for (i = 0; i < g_net->num_consoles; i++)
+      {
+         struct net_slot *dst = &g_net->slots[i];
+         if (dst == slot || !dst->attached || dst->detached ||
+             !dst->cabled || dst->self_id < 0)
+            continue;
+         net_enqueue_inbox(dst, tick, (unsigned)slot->self_id, buf, len);
+      }
+      return true;
+   }
+
+   for (i = 0; i < g_net->num_consoles; i++)
+   {
+      struct net_slot *dst = &g_net->slots[i];
+      if (dst != slot && dst->attached && !dst->detached &&
+          dst->cabled && dst->self_id == (int)to)
+      {
+         net_enqueue_inbox(dst, tick, (unsigned)slot->self_id, buf, len);
+         delivered = true;
+         break;
+      }
+   }
+   if (!delivered)
+      g_net->breaches++;
+   return delivered;
+}
+
+static bool net_msg_receivable(const struct net_slot *slot,
+      const struct mock_inbox_rec *m)
+{
+   if (!slot->has_last_grant)
+      return false;
+   if (slot->last_grant == RETRO_LINK_UNBOUNDED)
+      return true;
+   return m->tick < slot->last_grant;
+}
+
+static bool RETRO_CALLCONV net_recv_msg(retro_link_port_t *handle,
+      uint64_t *tick, unsigned *from, void *buf, size_t *len)
+{
+   struct net_slot *slot = (struct net_slot *)handle;
+   struct mock_inbox_rec *m;
+   if (!g_net || !slot || !slot->attached)
+   {
+      if (g_net)
+         g_net->breaches++;
+      if (len)
+         *len = 0;
+      return false;
+   }
+   if (!slot->in_frame)
+      g_net->breaches++;
+   if (slot->inbox_count == 0 || !net_msg_receivable(slot, &slot->inbox[0]))
+   {
+      if (len)
+         *len = 0;
+      return false;
+   }
+   m = &slot->inbox[0];
+   if (!buf)
+   {
+      if (tick) *tick = m->tick;
+      if (from) *from = m->from;
+      slot->inbox_count--;
+      if (slot->inbox_count > 0)
+         memmove(&slot->inbox[0], &slot->inbox[1],
+               slot->inbox_count * sizeof(slot->inbox[0]));
+      return true;
+   }
+   if (!len)
+      return false;
+   if (*len < m->len)
+   {
+      *len = m->len;
+      return false;
+   }
+   if (m->len > 0)
+      memcpy(buf, m->data, m->len);
+   *len = m->len;
+   if (tick) *tick = m->tick;
+   if (from) *from = m->from;
+   slot->inbox_count--;
+   if (slot->inbox_count > 0)
+      memmove(&slot->inbox[0], &slot->inbox[1],
+            slot->inbox_count * sizeof(slot->inbox[0]));
+   return true;
+}
+
+static uint64_t RETRO_CALLCONV net_advance(retro_link_port_t *handle,
+      uint64_t local_tick, uint64_t safe_tick, uint64_t request_tick,
+      uint32_t *wake_flags)
+{
+   struct net_slot *slot = (struct net_slot *)handle;
+   uint64_t grant;
+   uint32_t out_wake = RETRO_LINK_WAKE_NONE;
+   unsigned i;
+
+   if (!g_net || !slot || !slot->attached)
+   {
+      if (g_net)
+         g_net->breaches++;
+      if (wake_flags)
+         *wake_flags = RETRO_LINK_WAKE_DETACHED;
+      return RETRO_LINK_UNBOUNDED;
+   }
+   if (!slot->in_frame)
+      g_net->breaches++;
+   if (safe_tick < local_tick || request_tick < local_tick ||
+       request_tick > safe_tick)
+      g_net->breaches++;
+   if (slot->has_last_local && local_tick < slot->last_local)
+      g_net->breaches++;
+   if (slot->has_last_safe && safe_tick < slot->last_safe)
+      g_net->breaches++;
+
+   if (!slot->has_frame_start)
+   {
+      slot->has_frame_start = true;
+      slot->frame_anchor    = local_tick;
+      if (slot->has_prev_frame_end && local_tick != slot->prev_frame_end_local)
+         g_net->breaches++;
+   }
+   if (slot->span_valid &&
+       request_tick > slot->frame_anchor + slot->frame_span)
+      g_net->breaches++;
+
+   slot->last_local     = local_tick;
+   slot->has_last_local = true;
+   slot->last_safe      = safe_tick;
+   slot->has_last_safe  = true;
+
+   if (slot->detached)
+   {
+      grant = RETRO_LINK_UNBOUNDED;
+      if (wake_flags)
+         out_wake = RETRO_LINK_WAKE_DETACHED;
+   }
+   else if (!slot->cabled || slot->self_id < 0 || slot->peers < 2u)
+   {
+      grant = RETRO_LINK_UNBOUNDED;
+      if (wake_flags)
+      {
+         out_wake           = slot->pending_wake;
+         slot->pending_wake = RETRO_LINK_WAKE_NONE;
+      }
+   }
+   else
+   {
+      grant = request_tick;
+      for (i = 0; i < g_net->num_consoles; i++)
+      {
+         const struct net_slot *peer = &g_net->slots[i];
+         if (peer == slot || !peer->attached || peer->detached ||
+             !peer->cabled || peer->self_id < 0)
+            continue;
+         if (!peer->has_frame_start)
+         {
+            uint64_t edge = peer->has_prev_frame_end ?
+               peer->prev_frame_end_local : 0;
+            if (edge < grant)
+               grant = edge;
+         }
+         else if (peer->has_last_safe && peer->last_safe < grant)
+         {
+            grant = peer->last_safe;
+         }
+      }
+      if (grant < local_tick)
+         grant = local_tick;
+      if (slot->has_last_grant &&
+          slot->last_grant != RETRO_LINK_UNBOUNDED &&
+          grant < slot->last_grant)
+         grant = slot->last_grant;
+
+      if (slot->inbox_count > 0 && slot->inbox[0].tick < grant)
+         slot->pending_wake |= RETRO_LINK_WAKE_MESSAGE;
+
+      if (wake_flags)
+      {
+         out_wake           = slot->pending_wake;
+         slot->pending_wake = RETRO_LINK_WAKE_NONE;
+      }
+   }
+
+   if (wake_flags)
+      *wake_flags = out_wake;
+
+   slot->last_grant     = grant;
+   slot->has_last_grant = true;
+   slot->advance_count++;
+   return grant;
+}
+
+static void RETRO_CALLCONV net_advance_multi(
+      struct retro_link_wait *const *waits, unsigned count)
+{
+   unsigned i;
+   for (i = 0; i < count; i++)
+   {
+      uint32_t wake = waits[i]->wake_flags;
+      waits[i]->grant = net_advance(waits[i]->handle,
+            waits[i]->local_tick, waits[i]->safe_tick,
+            waits[i]->request_tick,
+            wake != RETRO_LINK_WAKE_NONE ? &wake : NULL);
+      if (waits[i]->wake_flags != RETRO_LINK_WAKE_NONE)
+         waits[i]->wake_flags = wake;
+   }
+}
+
+static const void *RETRO_CALLCONV net_peek(retro_link_port_t *handle,
+      uint64_t *tick, unsigned *from, size_t *len)
+{
+   struct net_slot *slot = (struct net_slot *)handle;
+   const struct mock_inbox_rec *m;
+   if (!slot || !slot->attached || slot->inbox_count == 0 ||
+       !net_msg_receivable(slot, &slot->inbox[0]))
+   {
+      if (len)
+         *len = 0;
+      return NULL;
+   }
+   m = &slot->inbox[0];
+   if (tick) *tick = m->tick;
+   if (from) *from = m->from;
+   if (len)  *len  = m->len;
+   return m->data;
+}
+
+static bool RETRO_CALLCONV net_env_cb(unsigned cmd, void *data)
+{
+   if (cmd == RETRO_ENVIRONMENT_GET_LINK_INTERFACE)
+   {
+      struct retro_link_interface *iface = (struct retro_link_interface *)data;
+      if (!g_net || !iface || iface->interface_version == 0)
+         return false;
+      if (!iface->ports || !iface->ports[0] || iface->ports[1] ||
+          iface->ports[0]->port != 0 ||
+          strcmp(iface->ports[0]->protocol_id, RETRO_LINK_PROTOCOL_GBA_SIO) != 0 ||
+          iface->ports[0]->clock_rate != LINK_GBA_CLOCK ||
+          iface->ports[0]->max_ports != 4 ||
+          iface->ports[0]->flags != 0 ||
+          iface->flags != 0)
+      {
+         g_net->breaches++;
+         return false;
+      }
+      iface->interface_version = RETRO_LINK_INTERFACE_VERSION;
+      iface->attach            = net_attach;
+      iface->detach            = net_detach;
+      iface->peers             = net_peers;
+      iface->send_msg          = net_send_msg;
+      iface->recv_msg          = net_recv_msg;
+      iface->advance           = net_advance;
+      iface->advance_multi     = net_advance_multi;
+      iface->peek              = net_peek;
+      return true;
+   }
+   return false;
+}
+
+static void net_open_all(struct net_bus *net)
+{
+   unsigned i;
+   g_net = net;
+   for (i = 0; i < net->num_consoles; i++)
+   {
+      bool ok;
+      net->open_idx = i;
+      net_con_enter(net, i);
+      ok = link_sio_ctx_open(&net->cons[i].sio, net_env_cb);
+      net_con_leave(net, i);
+      check("net_open_all opens port", ok);
+   }
+}
+
+static void net_close_all(struct net_bus *net)
+{
+   unsigned i;
+   g_net = net;
+   for (i = 0; i < net->num_consoles; i++)
+   {
+      net_con_enter(net, i);
+      link_sio_ctx_close(&net->cons[i].sio);
+      net_con_leave(net, i);
+   }
+   g_net = NULL;
+}
+
+static void net_begin_frame(struct net_bus *net, enum net_step_order order)
+{
+   unsigned k;
+   g_net = net;
+   for (k = 0; k < net->num_consoles; k++)
+   {
+      unsigned i = (order == NET_ORDER_REVERSED) ?
+         (net->num_consoles - 1u - k) : k;
+      net->slots[i].in_frame        = true;
+      net->slots[i].has_frame_start = false;
+      net_con_enter(net, i);
+      link_sio_ctx_frame_start(&net->cons[i].sio);
+      net_con_leave(net, i);
+   }
+}
+
+static void net_end_frame(struct net_bus *net, enum net_step_order order)
+{
+   unsigned k;
+   g_net = net;
+   for (k = 0; k < net->num_consoles; k++)
+   {
+      unsigned i = (order == NET_ORDER_REVERSED) ?
+         (net->num_consoles - 1u - k) : k;
+      net_con_enter(net, i);
+      link_sio_ctx_frame_end(&net->cons[i].sio);
+      net_con_leave(net, i);
+      if (net->slots[i].has_last_local)
+      {
+         net->slots[i].has_prev_frame_end   = true;
+         net->slots[i].prev_frame_end_local = net->slots[i].last_local;
+         if (net->slots[i].has_frame_start &&
+             net->slots[i].last_local > net->slots[i].frame_anchor)
+         {
+            net->slots[i].frame_span =
+               net->slots[i].last_local - net->slots[i].frame_anchor;
+            net->slots[i].span_valid = true;
+         }
+      }
+      net->slots[i].in_frame        = false;
+      net->slots[i].has_frame_start = false;
+   }
+}
+
+static void net_fire_events_at_now(struct net_bus *net, unsigned idx,
+      struct net_event *ev, unsigned ev_count)
+{
+   unsigned e;
+   for (e = 0; e < ev_count; e++)
+   {
+      if (!ev[e].fired && ev[e].console == idx &&
+          ev[e].tick <= net->cons[idx].sio.bus.now)
+      {
+         ev[e].fired = true;
+         net_con_enter(net, idx);
+         if (ev[e].kind == 0)
+            link_sio_ctx_write_siocnt(&net->cons[idx].sio, ev[e].val);
+         else if (ev[e].kind == 1)
+            link_sio_ctx_write_rcnt(&net->cons[idx].sio, ev[e].val);
+         else
+            write_ioreg(ev[e].reg_idx, ev[e].val);
+         link_sio_ctx_update(&net->cons[idx].sio, 0);
+         net_con_leave(net, idx);
+      }
+   }
+}
+
+static uint64_t net_next_event_tick(const struct net_bus *net, unsigned idx,
+      const struct net_event *ev, unsigned ev_count, uint64_t target)
+{
+   uint64_t now = net->cons[idx].sio.bus.now;
+   uint64_t best = target;
+   u32 sio_dt;
+   unsigned e;
+
+   sio_dt = link_sio_ctx_next_event(&net->cons[idx].sio);
+   if (sio_dt != ~0U && now + (uint64_t)sio_dt < best)
+      best = now + (uint64_t)sio_dt;
+
+   for (e = 0; e < ev_count; e++)
+   {
+      if (!ev[e].fired && ev[e].console == idx && ev[e].tick < best)
+         best = ev[e].tick;
+   }
+   return best;
+}
+
+static void net_run_slice(struct net_bus *net, const uint64_t *targets,
+      struct net_event *ev, unsigned ev_count, enum net_step_order order)
+{
+   unsigned iter = 0;
+   g_net = net;
+
+   for (;;)
+   {
+      int chosen = -1;
+      uint64_t chosen_dt = 0;
+      bool any_remaining = false;
+      unsigned k;
+
+      for (k = 0; k < net->num_consoles; k++)
+      {
+         unsigned i = (order == NET_ORDER_REVERSED) ?
+            (net->num_consoles - 1u - k) : k;
+         uint64_t now;
+         uint64_t next_t;
+         u32 dt;
+         uint64_t prev_grant;
+
+         net_fire_events_at_now(net, i, ev, ev_count);
+         now = net->cons[i].sio.bus.now;
+         if (now >= targets[i])
+            continue;
+         any_remaining = true;
+
+         dt = link_sio_ctx_next_event(&net->cons[i].sio);
+         if (dt == 0)
+         {
+            prev_grant = net->cons[i].sio.bus.grant;
+            net_con_enter(net, i);
+            if (link_sio_ctx_update(&net->cons[i].sio, 0))
+            {
+               net->cons[i].irq_count++;
+               net->cons[i].last_irq_tick = net->cons[i].sio.bus.now;
+            }
+            net_con_leave(net, i);
+            net_fire_events_at_now(net, i, ev, ev_count);
+            if (net->cons[i].sio.bus.grant != prev_grant ||
+                link_sio_ctx_next_event(&net->cons[i].sio) > 0)
+            {
+               chosen = (int)i;
+               chosen_dt = 0;
+               break;
+            }
+            continue;
+         }
+
+         next_t = net_next_event_tick(net, i, ev, ev_count, targets[i]);
+         if (next_t > now)
+         {
+            uint64_t step = next_t - now;
+            if (net->cons[i].sio.bus.grant != RETRO_LINK_UNBOUNDED &&
+                now + step > net->cons[i].sio.bus.grant)
+            {
+               if (net->cons[i].sio.bus.grant > now)
+                  step = net->cons[i].sio.bus.grant - now;
+               else
+                  step = 0;
+            }
+            if (step > 0)
+            {
+               if (order == NET_ORDER_LOWEST)
+               {
+                  if (chosen < 0 || now < net->cons[chosen].sio.bus.now)
+                  {
+                     chosen = (int)i;
+                     chosen_dt = step;
+                  }
+               }
+               else
+               {
+                  chosen = (int)i;
+                  chosen_dt = step;
+                  break;
+               }
+            }
+         }
+      }
+
+      if (!any_remaining)
+         break;
+      if (chosen < 0)
+      {
+         /* No console could move: safety check against bus stall/deadlock */
+         g_net->breaches++;
+         break;
+      }
+      if (chosen_dt > 0)
+      {
+         unsigned c = (unsigned)chosen;
+         uint64_t step = chosen_dt + net->cons[c].overshoot_cycles;
+         net_con_enter(net, c);
+         if (link_sio_ctx_update(&net->cons[c].sio, (unsigned)step))
+         {
+            net->cons[c].irq_count++;
+            net->cons[c].last_irq_tick = net->cons[c].sio.bus.now;
+         }
+         net_con_leave(net, c);
+         net_fire_events_at_now(net, c, ev, ev_count);
+      }
+      if (++iter > 200000u)
+      {
+         g_net->breaches++;
+         break;
+      }
+   }
+}
+
+static void net_run_frame(struct net_bus *net, struct net_event *ev,
+      unsigned ev_count, enum net_step_order order)
+{
+   uint64_t targets[NET_MAX_CONSOLES];
+   unsigned i;
+   net_begin_frame(net, order);
+   for (i = 0; i < net->num_consoles; i++)
+      targets[i] = net->cons[i].sio.bus.frame_end;
+   net_run_slice(net, targets, ev, ev_count, order);
+   net_end_frame(net, order);
+}
+
+static u16 net_read_io(const struct net_bus *net, unsigned idx, u32 reg_idx)
+{
+   return eswap16(net->cons[idx].io[reg_idx]);
+}
+
+static u32 net_read_io32(const struct net_bus *net, unsigned idx, u32 reg_idx)
+{
+   return (u32)net_read_io(net, idx, reg_idx) |
+      ((u32)net_read_io(net, idx, reg_idx + 1) << 16);
+}
+
+static unsigned net_count_wire_kind(const struct net_bus *net, unsigned from,
+      uint8_t kind)
+{
+   unsigned i;
+   unsigned n = 0;
+   for (i = 0; i < net->wire_count; i++)
+   {
+      if (net->wire_log[i].from == from && net->wire_log[i].len == 12 &&
+          net->wire_log[i].data[0] == kind)
+         n++;
+   }
+   return n;
+}
+
+static int cmp_wire_rec(const struct net_sent_rec *a,
+      const struct net_sent_rec *b)
+{
+   size_t len;
+   if (a->stamp != b->stamp)
+      return a->stamp < b->stamp ? -1 : 1;
+   if (a->from != b->from)
+      return a->from < b->from ? -1 : 1;
+   if (a->to != b->to)
+      return a->to < b->to ? -1 : 1;
+   if (a->len != b->len)
+      return a->len < b->len ? -1 : 1;
+   len = a->len;
+   if (len > 0)
+      return memcmp(a->data, b->data, len);
+   return 0;
+}
+
+static int wire_logs_equal(const struct net_bus *a, const struct net_bus *b)
+{
+   unsigned c;
+   unsigned i;
+   unsigned j;
+   static struct net_sent_rec sa[NET_MAX_WIRE];
+   static struct net_sent_rec sb[NET_MAX_WIRE];
+
+   if (a->num_consoles != b->num_consoles || a->wire_count != b->wire_count)
+      return 0;
+
+   /* Per-console emitted order and stamps must match exactly */
+   for (c = 0; c < a->num_consoles; c++)
+   {
+      if (a->slots[c].sent_count != b->slots[c].sent_count)
+         return 0;
+      for (i = 0; i < a->slots[c].sent_count; i++)
+      {
+         if (cmp_wire_rec(&a->slots[c].sent[i], &b->slots[c].sent[i]) != 0)
+            return 0;
+      }
+   }
+
+   /* Canonical global wire trace sorted by (stamp, from, to) must match */
+   memcpy(sa, a->wire_log, a->wire_count * sizeof(sa[0]));
+   memcpy(sb, b->wire_log, b->wire_count * sizeof(sb[0]));
+   for (i = 0; i < a->wire_count; i++)
+   {
+      for (j = i + 1; j < a->wire_count; j++)
+      {
+         if (cmp_wire_rec(&sa[j], &sa[i]) < 0)
+         {
+            struct net_sent_rec tmp = sa[i];
+            sa[i] = sa[j];
+            sa[j] = tmp;
+         }
+         if (cmp_wire_rec(&sb[j], &sb[i]) < 0)
+         {
+            struct net_sent_rec tmp = sb[i];
+            sb[i] = sb[j];
+            sb[j] = tmp;
+         }
+      }
+   }
+   for (i = 0; i < a->wire_count; i++)
+   {
+      if (cmp_wire_rec(&sa[i], &sb[i]) != 0)
+         return 0;
+   }
+   return 1;
+}
+
+static void test_sio_multi_2p_and_4p(void)
+{
+   static struct net_bus bus_low;
+   static struct net_bus bus_rev;
+   int pass;
+
+   /* Part A: 2P Multiplayer @ 115200 baud + back-to-back word_ready_tick */
+   for (pass = 0; pass < 2; pass++)
+   {
+      struct net_bus *net = (pass == 0) ? &bus_low : &bus_rev;
+      enum net_step_order ord = (pass == 0) ?
+         NET_ORDER_LOWEST : NET_ORDER_REVERSED;
+      struct net_event ev[8];
+      uint64_t t_done;
+      unsigned i;
+
+      net_reset_bus(net, 2, true);
+      net_open_all(net);
+
+      memset(ev, 0, sizeof(ev));
+      /* Both enter MULTI @ 115200 with IRQ enabled (0x6003) at tick 100 */
+      for (i = 0; i < 2; i++)
+      {
+         ev[i * 2 + 0].console = i; ev[i * 2 + 0].tick = 100;
+         ev[i * 2 + 0].kind = 1;    ev[i * 2 + 0].val = 0x0000u;
+         ev[i * 2 + 1].console = i; ev[i * 2 + 1].tick = 100;
+         ev[i * 2 + 1].kind = 0;    ev[i * 2 + 1].val = 0x6003u;
+      }
+      /* Write send words at tick 5500, start transfer at tick 6000 (after MODE
+       * settled at 4608 and sync_grain = 359) */
+      ev[4].console = 0; ev[4].tick = 5500; ev[4].kind = 2;
+      ev[4].reg_idx = REG_SIOMLT_SEND; ev[4].val = 0x1111u;
+      ev[5].console = 1; ev[5].tick = 5500; ev[5].kind = 2;
+      ev[5].reg_idx = REG_SIOMLT_SEND; ev[5].val = 0x2222u;
+      ev[6].console = 0; ev[6].tick = 6000; ev[6].kind = 0; ev[6].val = 0x6083u;
+
+      net_run_frame(net, ev, 7, ord);
+
+      check("2P Multi seat 0 ID=0, Slave=0, SD=1, not busy",
+            (net_read_io(net, 0, REG_SIOCNT) & 0x00FCu) == 0x0008u);
+      check("2P Multi seat 1 ID=1, Slave=1, SD=1, not busy",
+            (net_read_io(net, 1, REG_SIOCNT) & 0x00FCu) == 0x001Cu);
+      check("2P Multi RCNT pins mirrored (master 0x0B, child 0x0F)",
+            (net_read_io(net, 0, REG_RCNT) & 0x000Fu) == 0x000Bu &&
+            (net_read_io(net, 1, REG_RCNT) & 0x000Fu) == 0x000Fu);
+      check("2P Multi seat 0 received both words",
+            net_read_io(net, 0, REG_SIOMULTI0) == 0x1111u &&
+            net_read_io(net, 0, REG_SIOMULTI1) == 0x2222u &&
+            net_read_io(net, 0, REG_SIOMULTI2) == 0xFFFFu &&
+            net_read_io(net, 0, REG_SIOMULTI3) == 0xFFFFu);
+      check("2P Multi seat 1 received both words",
+            net_read_io(net, 1, REG_SIOMULTI0) == 0x1111u &&
+            net_read_io(net, 1, REG_SIOMULTI1) == 0x2222u &&
+            net_read_io(net, 1, REG_SIOMULTI2) == 0xFFFFu &&
+            net_read_io(net, 1, REG_SIOMULTI3) == 0xFFFFu);
+      check("2P Multi IRQ_SERIAL fired on both seats",
+            net->cons[0].irq_count == 1 && net->cons[1].irq_count == 1);
+      check("2P Multi XFER_START duration == 5755 cycles",
+            net_count_wire_kind(net, 0, LINK_SIO_MSG_XFER_START) == 1 &&
+            net->cons[0].sio.finish_tick == 6000ULL + 359ULL + 5755ULL);
+
+      /* Frame 2: Back-to-back transfer testing word_ready_tick on child */
+      memset(ev, 0, sizeof(ev));
+      /* Seat 0 writes next word and immediately starts at frame 2 + 1000 */
+      ev[0].console = 0; ev[0].tick = LINK_GBA_FRAME_SPAN + 1000ULL;
+      ev[0].kind = 2; ev[0].reg_idx = REG_SIOMLT_SEND; ev[0].val = 0x3333u;
+      ev[1].console = 0; ev[1].tick = LINK_GBA_FRAME_SPAN + 1000ULL;
+      ev[1].kind = 0; ev[1].val = 0x6083u;
+      /* Seat 1 updates its send word after XFER_START stamp but before word_ready */
+      ev[2].console = 1; ev[2].tick = LINK_GBA_FRAME_SPAN + 1100ULL;
+      ev[2].kind = 2; ev[2].reg_idx = REG_SIOMLT_SEND; ev[2].val = 0x4444u;
+      net_run_frame(net, ev, 3, ord);
+      check("2P Multi back-to-back xfer updated words",
+            net_read_io(net, 0, REG_SIOMULTI0) == 0x3333u &&
+            net_read_io(net, 0, REG_SIOMULTI1) == 0x4444u &&
+            net_read_io(net, 1, REG_SIOMULTI0) == 0x3333u &&
+            net_read_io(net, 1, REG_SIOMULTI1) == 0x4444u);
+
+      /* Frame 3: Immediate back-to-back transfer at completion tick */
+      memset(ev, 0, sizeof(ev));
+      t_done = 2ULL * LINK_GBA_FRAME_SPAN + 1000ULL;
+      ev[0].console = 0; ev[0].tick = t_done;
+      ev[0].kind = 2; ev[0].reg_idx = REG_SIOMLT_SEND; ev[0].val = 0x6666u;
+      ev[1].console = 0; ev[1].tick = t_done;
+      ev[1].kind = 0; ev[1].val = 0x6083u;
+      ev[2].console = 1; ev[2].tick = t_done;
+      ev[2].kind = 2; ev[2].reg_idx = REG_SIOMLT_SEND; ev[2].val = 0x7777u;
+      ev[3].console = 0; ev[3].tick = t_done + 359ULL + 5755ULL;
+      ev[3].kind = 2; ev[3].reg_idx = REG_SIOMLT_SEND; ev[3].val = 0x8888u;
+      ev[4].console = 0; ev[4].tick = t_done + 359ULL + 5755ULL;
+      ev[4].kind = 0; ev[4].val = 0x6083u;
+      ev[5].console = 1; ev[5].tick = t_done + 359ULL + 5755ULL + 50ULL;
+      ev[5].kind = 2; ev[5].reg_idx = REG_SIOMLT_SEND; ev[5].val = 0x9999u;
+      net_run_frame(net, ev, 6, ord);
+
+      check("2P Multi back-to-back after IRQ updated words",
+            net_read_io(net, 0, REG_SIOMULTI0) == 0x8888u &&
+            net_read_io(net, 0, REG_SIOMULTI1) == 0x9999u &&
+            net_read_io(net, 1, REG_SIOMULTI0) == 0x8888u &&
+            net_read_io(net, 1, REG_SIOMULTI1) == 0x9999u);
+      check("2P Multi zero bus breaches", net->breaches == 0);
+      net_close_all(net);
+   }
+
+   check("2P Multi reversed order matches lowest registers",
+         net_read_io(&bus_low, 0, REG_SIOMULTI0) ==
+         net_read_io(&bus_rev, 0, REG_SIOMULTI0) &&
+         net_read_io(&bus_low, 0, REG_SIOMULTI1) ==
+         net_read_io(&bus_rev, 0, REG_SIOMULTI1) &&
+         net_read_io(&bus_low, 1, REG_SIOCNT) ==
+         net_read_io(&bus_rev, 1, REG_SIOCNT));
+   check("2P Multi reversed order produces identical wire logs",
+         wire_logs_equal(&bus_low, &bus_rev));
+
+   /* Verify child word_ready_tick defers latching until now >= word_ready_tick
+    * even when master's XFER_START lands earlier than child's word_ready_tick */
+   {
+      struct net_bus *net = &bus_low;
+      struct net_event ev[6];
+      uint64_t t_a = LINK_GBA_FRAME_SPAN + 1000ULL;
+      uint64_t t_fin_a = t_a + 359ULL + 5755ULL;
+      uint64_t targets[2];
+      net_reset_bus(net, 2, true);
+      net_open_all(net);
+
+      memset(ev, 0, sizeof(ev));
+      ev[0].console = 0; ev[0].tick = 100; ev[0].kind = 1; ev[0].val = 0x0000u;
+      ev[1].console = 0; ev[1].tick = 100; ev[1].kind = 0; ev[1].val = 0x6003u;
+      ev[2].console = 1; ev[2].tick = 100; ev[2].kind = 1; ev[2].val = 0x0000u;
+      ev[3].console = 1; ev[3].tick = 100; ev[3].kind = 0; ev[3].val = 0x6003u;
+      net_run_frame(net, ev, 4, NET_ORDER_LOWEST);
+
+      net_begin_frame(net, NET_ORDER_LOWEST);
+      net->cons[1].overshoot_cycles = 20;
+      memset(ev, 0, sizeof(ev));
+      ev[0].console = 0; ev[0].tick = t_a;
+      ev[0].kind = 2; ev[0].reg_idx = REG_SIOMLT_SEND; ev[0].val = 0x1010u;
+      ev[1].console = 0; ev[1].tick = t_a;
+      ev[1].kind = 0; ev[1].val = 0x6083u;
+      ev[2].console = 1; ev[2].tick = t_a;
+      ev[2].kind = 2; ev[2].reg_idx = REG_SIOMLT_SEND; ev[2].val = 0x2020u;
+      targets[0] = t_fin_a + 5ULL;
+      targets[1] = t_fin_a + 5ULL;
+      net_run_slice(net, targets, ev, 3, NET_ORDER_LOWEST);
+      net->cons[1].overshoot_cycles = 0;
+
+      /* Child overshot t_fin_a to t_fin_a + 20 -> word_ready_tick = t_fin_a + 379.
+       * Master starts B at t_fin_a + 5 -> t_start_b = t_fin_a + 364 (< 379).
+       * Child writes 0x4040 at t_fin_a + 370 (after t_start_b, before 379). */
+      memset(ev, 0, sizeof(ev));
+      ev[0].console = 0; ev[0].tick = t_fin_a + 5ULL;
+      ev[0].kind = 2; ev[0].reg_idx = REG_SIOMLT_SEND; ev[0].val = 0x3030u;
+      ev[1].console = 0; ev[1].tick = t_fin_a + 5ULL;
+      ev[1].kind = 0; ev[1].val = 0x6083u;
+      ev[2].console = 1; ev[2].tick = t_fin_a + 370ULL;
+      ev[2].kind = 2; ev[2].reg_idx = REG_SIOMLT_SEND; ev[2].val = 0x4040u;
+      targets[0] = t_fin_a + 372ULL;
+      targets[1] = t_fin_a + 372ULL;
+      net_run_slice(net, targets, ev, 3, NET_ORDER_LOWEST);
+      check("2P Multi child holds pending_start while now < word_ready_tick",
+            net->cons[1].sio.pending_start &&
+            net->cons[1].sio.bus.now < net->cons[1].sio.word_ready_tick);
+
+      targets[0] = 2ULL * LINK_GBA_FRAME_SPAN;
+      targets[1] = 2ULL * LINK_GBA_FRAME_SPAN;
+      net_run_slice(net, targets, ev, 3, NET_ORDER_LOWEST);
+      net_end_frame(net, NET_ORDER_LOWEST);
+
+      check("2P Multi child word_ready_tick defers latch past t_start_b",
+            net_read_io(net, 0, REG_SIOMULTI0) == 0x3030u &&
+            net_read_io(net, 0, REG_SIOMULTI1) == 0x4040u &&
+            net_read_io(net, 1, REG_SIOMULTI0) == 0x3030u &&
+            net_read_io(net, 1, REG_SIOMULTI1) == 0x4040u);
+      check("2P Multi word_ready_tick test zero breaches", net->breaches == 0);
+      net_close_all(net);
+   }
+
+   /* Part B: 4P Multiplayer @ 9600 baud */
+   for (pass = 0; pass < 2; pass++)
+   {
+      struct net_bus *net = (pass == 0) ? &bus_low : &bus_rev;
+      enum net_step_order ord = (pass == 0) ?
+         NET_ORDER_LOWEST : NET_ORDER_REVERSED;
+      struct net_event ev[16];
+      unsigned i;
+      unsigned evn = 0;
+
+      net_reset_bus(net, 4, true);
+      net_open_all(net);
+
+      memset(ev, 0, sizeof(ev));
+      for (i = 0; i < 4; i++)
+      {
+         ev[evn].console = i; ev[evn].tick = 100; ev[evn].kind = 1; ev[evn].val = 0x0000u; evn++;
+         ev[evn].console = i; ev[evn].tick = 100; ev[evn].kind = 0; ev[evn].val = 0x6000u; evn++;
+         ev[evn].console = i; ev[evn].tick = 5500; ev[evn].kind = 2;
+         ev[evn].reg_idx = REG_SIOMLT_SEND; ev[evn].val = (u16)(0xA000u + i * 0x1111u); evn++;
+      }
+      /* Seat 0 starts 4P @ 9600 baud at tick 6000 */
+      ev[evn].console = 0; ev[evn].tick = 6000; ev[evn].kind = 0; ev[evn].val = 0x6080u; evn++;
+
+      net_run_frame(net, ev, evn, ord);
+
+      for (i = 0; i < 4; i++)
+      {
+         u16 cnt = net_read_io(net, i, REG_SIOCNT);
+         u16 exp_slave = (i == 0) ? 0u : 0x0004u;
+         check("4P Multi SIOCNT ID/Slave/SD/not-busy",
+               (cnt & 0x00FCu) == (u16)((i << 4) | exp_slave | 0x0008u));
+         check("4P Multi all 4 SIOMULTI words received",
+               net_read_io(net, i, REG_SIOMULTI0) == 0xA000u &&
+               net_read_io(net, i, REG_SIOMULTI1) == 0xB111u &&
+               net_read_io(net, i, REG_SIOMULTI2) == 0xC222u &&
+               net_read_io(net, i, REG_SIOMULTI3) == 0xD333u);
+         check("4P Multi IRQ fired once", net->cons[i].irq_count == 1);
+      }
+      check("4P Multi 9600 duration == 125829",
+            net->cons[0].sio.finish_tick - (6000ULL + 655ULL) == 125829ULL);
+      check("4P Multi zero breaches", net->breaches == 0);
+      net_close_all(net);
+   }
+   check("4P Multi reversed order produces identical wire logs",
+         wire_logs_equal(&bus_low, &bus_rev));
+}
+
+static void test_sio_normal8_2mhz_and_normal32_chain(void)
+{
+   static struct net_bus net;
+   struct net_event ev[8];
+   unsigned f;
+
+   /* Part A: 2P Normal 8-bit @ 2 MHz (64 cycles, sync_grain = 32, no idle grain)
+    * with 16-cycle instruction overshoot across completion */
+   net_reset_bus(&net, 2, true);
+   net_open_all(&net);
+
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 100; ev[0].kind = 1; ev[0].val = 0x0000u;
+   ev[1].console = 0; ev[1].tick = 100; ev[1].kind = 0; ev[1].val = 0x4003u; /* Norm8 master 2MHz IRQ */
+   ev[2].console = 1; ev[2].tick = 100; ev[2].kind = 1; ev[2].val = 0x0000u;
+   ev[3].console = 1; ev[3].tick = 100; ev[3].kind = 0; ev[3].val = 0x4082u; /* Norm8 slave armed IRQ */
+   net_run_frame(&net, ev, 4, NET_ORDER_LOWEST);
+
+   /* Run 60 frames (~1 second) idle to confirm Normal mode NEVER uses 4096 idle grain */
+   for (f = 0; f < 60; f++)
+      net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST);
+   check("Normal-8 keeps sync_grain == 32 after 1s idle (no idle grain)",
+         net.cons[0].sio.sync_grain == 32ULL &&
+         net.cons[1].sio.sync_grain == 32ULL);
+   check("Normal-8 linked idle mirrors RCNT SC/SD/SI/SO and clears SIOCNT SI",
+         (net_read_io(&net, 0, REG_SIOCNT) & 0x0004u) == 0u &&
+         (net_read_io(&net, 0, REG_RCNT) & 0x000Fu) == 0x0003u);
+
+   /* Now run transfer with 16-cycle simulated instruction overshoot */
+   net.cons[0].overshoot_cycles = 16;
+   net.cons[1].overshoot_cycles = 16;
+   memset(ev, 0, sizeof(ev));
+   {
+      uint64_t base = 61ULL * LINK_GBA_FRAME_SPAN;
+      ev[0].console = 0; ev[0].tick = base + 500ULL;
+      ev[0].kind = 2; ev[0].reg_idx = REG_SIODATA8; ev[0].val = 0x005Au;
+      ev[1].console = 1; ev[1].tick = base + 500ULL;
+      ev[1].kind = 2; ev[1].reg_idx = REG_SIODATA8; ev[1].val = 0x00C3u;
+      ev[2].console = 0; ev[2].tick = base + 1000ULL;
+      ev[2].kind = 0; ev[2].val = 0x4083u;
+      net_run_frame(&net, ev, 3, NET_ORDER_LOWEST);
+   }
+   net.cons[0].overshoot_cycles = 0;
+   net.cons[1].overshoot_cycles = 0;
+
+   check("Normal-8 2MHz both sides exchanged bytes with 16-cycle overshoot",
+         (net_read_io(&net, 0, REG_SIODATA8) & 0xFFu) == 0xC3u &&
+         (net_read_io(&net, 1, REG_SIODATA8) & 0xFFu) == 0x5Au);
+   check("Normal-8 2MHz SIOCNT busy cleared & IRQ fired",
+         (net_read_io(&net, 0, REG_SIOCNT) & 0x0080u) == 0 &&
+         (net_read_io(&net, 1, REG_SIOCNT) & 0x0080u) == 0 &&
+         net.cons[0].irq_count == 1 && net.cons[1].irq_count == 1);
+   check("Normal-8 2MHz grant passed finish_tick",
+         net.cons[0].sio.bus.grant > net.cons[0].sio.finish_tick &&
+         net.cons[1].sio.bus.grant > net.cons[1].sio.finish_tick);
+   check("Normal-8 2MHz zero breaches", net.breaches == 0);
+   net_close_all(&net);
+
+   /* Part B: 3P Normal 32-bit @ 2 MHz (256 cycles, sync_grain = 128) daisy-chain */
+   net_reset_bus(&net, 3, true);
+   net_open_all(&net);
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 100; ev[0].kind = 1; ev[0].val = 0x0000u;
+   ev[1].console = 0; ev[1].tick = 100; ev[1].kind = 0; ev[1].val = 0x5003u; /* Norm32 master 2MHz */
+   ev[2].console = 1; ev[2].tick = 100; ev[2].kind = 1; ev[2].val = 0x0000u;
+   ev[3].console = 1; ev[3].tick = 100; ev[3].kind = 0; ev[3].val = 0x5082u;
+   ev[4].console = 2; ev[4].tick = 100; ev[4].kind = 1; ev[4].val = 0x0000u;
+   ev[5].console = 2; ev[5].tick = 100; ev[5].kind = 0; ev[5].val = 0x5002u; /* slave NOT armed still latches */
+   net_run_frame(&net, ev, 6, NET_ORDER_LOWEST);
+
+   check("Normal-32 sync_grain == 128",
+         net.cons[0].sio.sync_grain == 128ULL &&
+         net.cons[1].sio.sync_grain == 128ULL);
+
+   memset(ev, 0, sizeof(ev));
+   {
+      uint64_t base = LINK_GBA_FRAME_SPAN;
+      ev[0].console = 0; ev[0].tick = base + 500ULL;
+      ev[0].kind = 2; ev[0].reg_idx = REG_SIODATA32_L; ev[0].val = 0x3344u;
+      ev[1].console = 0; ev[1].tick = base + 500ULL;
+      ev[1].kind = 2; ev[1].reg_idx = REG_SIODATA32_H; ev[1].val = 0x1122u;
+      ev[2].console = 1; ev[2].tick = base + 500ULL;
+      ev[2].kind = 2; ev[2].reg_idx = REG_SIODATA32_L; ev[2].val = 0x7788u;
+      ev[3].console = 1; ev[3].tick = base + 500ULL;
+      ev[3].kind = 2; ev[3].reg_idx = REG_SIODATA32_H; ev[3].val = 0x5566u;
+      ev[4].console = 2; ev[4].tick = base + 500ULL;
+      ev[4].kind = 2; ev[4].reg_idx = REG_SIODATA32_L; ev[4].val = 0xBBCCu;
+      ev[5].console = 2; ev[5].tick = base + 500ULL;
+      ev[5].kind = 2; ev[5].reg_idx = REG_SIODATA32_H; ev[5].val = 0x99AAu;
+      ev[6].console = 0; ev[6].tick = base + 1000ULL;
+      ev[6].kind = 0; ev[6].val = 0x5083u;
+      net_run_frame(&net, ev, 7, NET_ORDER_LOWEST);
+   }
+   check("Normal-32 3P daisy-chain routing",
+         net_read_io32(&net, 0, REG_SIODATA32_L) == 0xFFFFFFFFu &&
+         net_read_io32(&net, 1, REG_SIODATA32_L) == 0x11223344u &&
+         net_read_io32(&net, 2, REG_SIODATA32_L) == 0x55667788u);
+   check("Normal-32 3P zero breaches", net.breaches == 0);
+   net_close_all(&net);
+
+   /* Part C: Normal-8 @ 2 MHz XFER_START landing during <= 32-cycle advance
+    * overshoot must latch XFER_DATA immediately without a dt == 0 retry */
+   net_reset_bus(&net, 2, true);
+   net_open_all(&net);
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 100; ev[0].kind = 1; ev[0].val = 0x0000u;
+   ev[1].console = 0; ev[1].tick = 100; ev[1].kind = 0; ev[1].val = 0x4003u;
+   ev[2].console = 1; ev[2].tick = 100; ev[2].kind = 1; ev[2].val = 0x0000u;
+   ev[3].console = 1; ev[3].tick = 100; ev[3].kind = 0; ev[3].val = 0x4082u;
+   net_run_frame(&net, ev, 4, NET_ORDER_LOWEST);
+
+   {
+      uint64_t base = LINK_GBA_FRAME_SPAN;
+      uint64_t targets[2];
+      unsigned xfer_data_before;
+      unsigned xfer_data_after;
+      u32 slave_nev;
+
+      net_begin_frame(&net, NET_ORDER_LOWEST);
+      memset(ev, 0, sizeof(ev));
+      ev[0].console = 0; ev[0].tick = base + 992ULL;
+      ev[0].kind = 2; ev[0].reg_idx = REG_SIODATA8; ev[0].val = 0x005Au;
+      ev[1].console = 1; ev[1].tick = base + 992ULL;
+      ev[1].kind = 2; ev[1].reg_idx = REG_SIODATA8; ev[1].val = 0x00C3u;
+      ev[2].console = 0; ev[2].tick = base + 992ULL;
+      ev[2].kind = 0; ev[2].val = 0x4083u;
+      targets[0] = base + 1000ULL;
+      targets[1] = base + 1000ULL;
+      net_run_slice(&net, targets, ev, 3, NET_ORDER_LOWEST);
+
+      /* Advance Master to base + 1024 and publish safe = base + 1056 */
+      targets[0] = base + 1024ULL;
+      net_run_slice(&net, targets, NULL, 0, NET_ORDER_LOWEST);
+      net_con_enter(&net, 0);
+      link_sio_ctx_update(&net.cons[0].sio, 0);
+      net_con_leave(&net, 0);
+
+      /* Slave is at base + 1000 with grant = base + 1024; XFER_START at
+       * base + 1024 is not yet receivable. Step Slave once by 40 cycles
+       * (16-cycle overshoot past grant = 1024, <= 32) without any dt == 0 retry. */
+      xfer_data_before = net_count_wire_kind(&net, 1, LINK_SIO_MSG_XFER_DATA);
+      g_net = &net;
+      net_con_enter(&net, 1);
+      link_sio_ctx_update(&net.cons[1].sio, 40);
+      slave_nev = link_sio_ctx_next_event(&net.cons[1].sio);
+      net_con_leave(&net, 1);
+      xfer_data_after = net_count_wire_kind(&net, 1, LINK_SIO_MSG_XFER_DATA);
+
+      check("Normal-8 overshoot landing latches XFER_DATA immediately in single update",
+            !net.cons[1].sio.pending_start &&
+            xfer_data_after == xfer_data_before + 1u &&
+            slave_nev > 0u);
+
+      targets[0] = 2ULL * LINK_GBA_FRAME_SPAN;
+      targets[1] = 2ULL * LINK_GBA_FRAME_SPAN;
+      net_run_slice(&net, targets, NULL, 0, NET_ORDER_LOWEST);
+      net_end_frame(&net, NET_ORDER_LOWEST);
+
+      check("Normal-8 overshoot landing exchanges both bytes cleanly",
+            (net_read_io(&net, 0, REG_SIODATA8) & 0xFFu) == 0xC3u &&
+            (net_read_io(&net, 1, REG_SIODATA8) & 0xFFu) == 0x5Au);
+      check("Normal-8 overshoot landing zero breaches", net.breaches == 0);
+   }
+   net_close_all(&net);
+}
+
+static void test_sio_gpio_lines(void)
+{
+   static struct net_bus net;
+   struct net_event ev[6];
+   unsigned lines_before;
+
+   /* Part A: Unlinked RCNT reads back as written */
+   net_reset_bus(&net, 1, false);
+   net_open_all(&net);
+   net_begin_frame(&net, NET_ORDER_LOWEST);
+   net_con_enter(&net, 0);
+   link_sio_ctx_write_rcnt(&net.cons[0].sio, 0x8035u);
+   link_sio_ctx_update(&net.cons[0].sio, 0);
+   net_con_leave(&net, 0);
+   check("Unlinked GPIO RCNT reads back as written",
+         net_read_io(&net, 0, REG_RCNT) == 0x8035u);
+   net_end_frame(&net, NET_ORDER_LOWEST);
+   net_close_all(&net);
+
+   /* Part B: 2P GPIO LINES publish, wired-AND SC/SD, SO->SI, output readback */
+   net_reset_bus(&net, 2, true);
+   net_open_all(&net);
+
+   net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST);
+   check("No LINES published before first RCNT write",
+         net_count_wire_kind(&net, 0, LINK_SIO_MSG_LINES) == 0 &&
+         net_count_wire_kind(&net, 1, LINK_SIO_MSG_LINES) == 0);
+
+   /* First RCNT write on seat 0 (even with low byte 0x00) publishes LINES */
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = LINK_GBA_FRAME_SPAN + 500ULL;
+   ev[0].kind = 1; ev[0].val = 0x8000u;
+   /* Repeated write with same low byte 0x00 does not publish again */
+   ev[1].console = 0; ev[1].tick = LINK_GBA_FRAME_SPAN + 20000ULL;
+   ev[1].kind = 1; ev[1].val = 0x8000u;
+   net_run_frame(&net, ev, 2, NET_ORDER_LOWEST);
+   check("First RCNT write publishes LINES once; same low byte does not",
+         net_count_wire_kind(&net, 0, LINK_SIO_MSG_LINES) == 1);
+
+   lines_before = net_count_wire_kind(&net, 0, LINK_SIO_MSG_LINES);
+   /* Seat 0: SC=out 0, SO=out 0, SD=in, SI=in (0x8090)
+    * Seat 1: SD=out 1, SC=in, SI=in, SO=in, SI_IRQ=1 (0x8122) */
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 2ULL * LINK_GBA_FRAME_SPAN + 100ULL;
+   ev[0].kind = 1; ev[0].val = 0x8090u;
+   ev[1].console = 1; ev[1].tick = 2ULL * LINK_GBA_FRAME_SPAN + 100ULL;
+   ev[1].kind = 1; ev[1].val = 0x8122u;
+   net_run_frame(&net, ev, 2, NET_ORDER_LOWEST);
+
+   check("LINES sent again when low byte changes",
+         net_count_wire_kind(&net, 0, LINK_SIO_MSG_LINES) == lines_before + 1);
+   check("Seat 1 sees wired-AND SC=0, local out SD=1, peer SO->SI=0, float SO=1",
+         net_read_io(&net, 1, REG_RCNT) == 0x812Au);
+   check("Seat 0 keeps local outputs SC=0/SO=0 and sees wired SD=1/undriven SI=1",
+         net_read_io(&net, 0, REG_RCNT) == 0x8096u);
+   check("GPIO LINES does not fire RCNT bit 8 SI IRQ",
+         net.cons[1].irq_count == 0);
+
+   /* Seat 0 drives SC=1, SO=1 (0x8099); Seat 1 drives SD=0 (0x8120) */
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 3ULL * LINK_GBA_FRAME_SPAN + 100ULL;
+   ev[0].kind = 1; ev[0].val = 0x8099u;
+   ev[1].console = 1; ev[1].tick = 3ULL * LINK_GBA_FRAME_SPAN + 100ULL;
+   ev[1].kind = 1; ev[1].val = 0x8120u;
+   net_run_frame(&net, ev, 2, NET_ORDER_LOWEST);
+
+   check("Seat 0 sees SD=0 wired-AND, SI=1, local SC=1/SO=1",
+         net_read_io(&net, 0, REG_RCNT) == 0x809Du);
+   check("Seat 1 sees SC=1, SI=1 from peer SO=1, local SD=0, float SO=1",
+         net_read_io(&net, 1, REG_RCNT) == 0x812Du);
+   check("GPIO zero breaches", net.breaches == 0);
+   net_close_all(&net);
+}
+
+static void test_sio_hotplug_renumber_and_release(void)
+{
+   static struct net_bus net;
+   struct net_event ev[8];
+   uint32_t gen_before;
+   unsigned i;
+   bool ack_mode_seen = false;
+   bool ack_lines_seen = false;
+   uint32_t expected_token;
+
+   /* 1. Hot-plug without guest register write */
+   net_reset_bus(&net, 2, false); /* Both start unlinked */
+   net_open_all(&net);
+
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 100; ev[0].kind = 1; ev[0].val = 0x0000u;
+   ev[1].console = 0; ev[1].tick = 100; ev[1].kind = 0; ev[1].val = 0x2003u;
+   net_run_frame(&net, ev, 2, NET_ORDER_LOWEST);
+
+   check("Unlinked MULTI has Slave=1, SD=1, ID=0, RCNT=0x0F",
+         (net_read_io(&net, 0, REG_SIOCNT) & 0x00FCu) == 0x000Cu &&
+         (net_read_io(&net, 0, REG_RCNT) & 0x000Fu) == 0x000Fu);
+   check("Unlinked frame makes only 2 advances (start+end)",
+         net.slots[0].advance_count == 2);
+
+   /* Hot-plug seat 0 & seat 1 via WAKE_TOPOLOGY (no write to SIOCNT on seat 0) */
+   net.slots[0].cabled = true; net.slots[0].self_id = 0; net.slots[0].peers = 2;
+   net.slots[0].pending_wake = RETRO_LINK_WAKE_TOPOLOGY;
+   net.slots[1].cabled = true; net.slots[1].self_id = 1; net.slots[1].peers = 2;
+   net.slots[1].pending_wake = RETRO_LINK_WAKE_TOPOLOGY;
+
+   net_begin_frame(&net, NET_ORDER_LOWEST);
+   check("Hot-plug immediately clears Slave (bit 2) and RCNT SI/SD on seat 0",
+         (net_read_io(&net, 0, REG_SIOCNT) & 0x003Cu) == 0x0000u &&
+         (net_read_io(&net, 0, REG_RCNT) & 0x000Fu) == 0x0009u);
+   /* Finish Frame 2 while seat 1 enters MULTI */
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 1; ev[0].tick = LINK_GBA_FRAME_SPAN + 500ULL;
+   ev[0].kind = 1; ev[0].val = 0x0000u;
+   ev[1].console = 1; ev[1].tick = LINK_GBA_FRAME_SPAN + 500ULL;
+   ev[1].kind = 0; ev[1].val = 0x2003u;
+   {
+      uint64_t targets[2];
+      targets[0] = net.cons[0].sio.bus.frame_end;
+      targets[1] = net.cons[1].sio.bus.frame_end;
+      net_run_slice(&net, targets, ev, 2, NET_ORDER_LOWEST);
+   }
+   net_end_frame(&net, NET_ORDER_LOWEST);
+
+   check("Hot-plug updates SD=1 on seat 0 once peer announces MULTI",
+         (net_read_io(&net, 0, REG_SIOCNT) & 0x003Cu) == 0x0008u &&
+         (net_read_io(&net, 0, REG_RCNT) & 0x0002u) == 0x0002u);
+
+   /* 2. Seat renumbering: (self_id=0, peers=2) -> (self_id=2, peers=4) */
+   gen_before = net.cons[0].sio.state_generation;
+
+   /* Queue a stale unicast held message before renumber and verify it is discarded */
+   {
+      const uint8_t stale[12] = { 0xDEu, 0xADu, 0xBEu, 0xEFu, 0, 0, 0, 0, 0, 0, 0, 0 };
+      link_bus_send(&net.cons[0].sio.bus, net.cons[0].sio.bus.now + 10ULL,
+            1u, stale, sizeof(stale));
+      check("Held message queued before renumber",
+            net.cons[0].sio.bus.held_count == 1u);
+   }
+
+   /* Swap slot 0 to seat 2 (peers=4) and slot 1 to seat 3 (peers=4) so
+    * seat 3 sends STATE_ACK to seat 2. */
+   net.slots[0].self_id = 2; net.slots[0].peers = 4;
+   net.slots[0].pending_wake = RETRO_LINK_WAKE_TOPOLOGY;
+   net.slots[1].self_id = 3; net.slots[1].peers = 4;
+   net.slots[1].pending_wake = RETRO_LINK_WAKE_TOPOLOGY;
+
+   net_begin_frame(&net, NET_ORDER_LOWEST);
+   check("Renumber discards stale held messages before flushing",
+         net.cons[0].sio.bus.held_count == 0u &&
+         net_count_wire_kind(&net, 2, 0xDEu) == 0u);
+   {
+      uint64_t targets[2];
+      targets[0] = net.cons[0].sio.bus.frame_end;
+      targets[1] = net.cons[1].sio.bus.frame_end;
+      net_run_slice(&net, targets, NULL, 0, NET_ORDER_LOWEST);
+   }
+   net_end_frame(&net, NET_ORDER_LOWEST);
+
+   check("Renumber increments state_generation",
+         net.cons[0].sio.state_generation > gen_before);
+   check("Renumber immediately updates SIOCNT ID=2 and Slave=1",
+         (net_read_io(&net, 0, REG_SIOCNT) & 0x0034u) == 0x0024u);
+   check("Renumber re-announces MODE and LINES",
+         net_count_wire_kind(&net, 2, LINK_SIO_MSG_MODE) >= 1 &&
+         net_count_wire_kind(&net, 2, LINK_SIO_MSG_LINES) >= 1);
+
+   expected_token = (net.cons[0].sio.state_generation & 0x3FFFFFFFu) |
+      LINK_SIO_TOKEN_CARTRIDGE;
+   for (i = 0; i < net.wire_count; i++)
+   {
+      if (net.wire_log[i].from == 3 && net.wire_log[i].to == 2 &&
+          net.wire_log[i].len == 12 &&
+          net.wire_log[i].data[0] == LINK_SIO_MSG_STATE_ACK)
+      {
+         const uint8_t *rp = net.wire_log[i].data + 4;
+         uint32_t mask = link_take32(&rp);
+         uint32_t tok  = link_take32(&rp);
+         if (tok == expected_token)
+         {
+            if (mask & 1u) ack_mode_seen = true;
+            if (mask & 2u) ack_lines_seen = true;
+         }
+      }
+   }
+   check("Renumber receives unicast STATE_ACK echoing state_token for MODE & LINES",
+         ack_mode_seen && ack_lines_seen &&
+         (net.cons[0].sio.peer_mode_acks & (1u << 3)) != 0 &&
+         (net.cons[0].sio.peer_line_acks & (1u << 3)) != 0);
+   check("Hot-plug & renumber zero breaches", net.breaches == 0);
+   net_close_all(&net);
+
+   /* 3. Bus release (WAKE_DETACHED) mid-transfer */
+   net_reset_bus(&net, 2, true);
+   net_open_all(&net);
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 100; ev[0].kind = 1; ev[0].val = 0x0000u;
+   ev[1].console = 0; ev[1].tick = 100; ev[1].kind = 0; ev[1].val = 0x6003u;
+   ev[2].console = 1; ev[2].tick = 100; ev[2].kind = 1; ev[2].val = 0x0000u;
+   ev[3].console = 1; ev[3].tick = 100; ev[3].kind = 0; ev[3].val = 0x6003u;
+   net_run_frame(&net, ev, 4, NET_ORDER_LOWEST);
+
+   /* Start transfer in Frame 2, then trigger WAKE_DETACHED mid-transfer */
+   {
+      uint64_t f2_start = LINK_GBA_FRAME_SPAN;
+      uint64_t targets[2];
+      net_begin_frame(&net, NET_ORDER_LOWEST);
+      memset(ev, 0, sizeof(ev));
+      ev[0].console = 0; ev[0].tick = f2_start + 500ULL;
+      ev[0].kind = 2; ev[0].reg_idx = REG_SIOMLT_SEND; ev[0].val = 0x1234u;
+      ev[1].console = 0; ev[1].tick = f2_start + 500ULL;
+      ev[1].kind = 0; ev[1].val = 0x6083u;
+      targets[0] = f2_start + 2000ULL;
+      targets[1] = f2_start + 2000ULL;
+      net_run_slice(&net, targets, ev, 2, NET_ORDER_LOWEST);
+
+      check("Transfer active before WAKE_DETACHED",
+            net.cons[0].sio.transfer_active &&
+            (net_read_io(&net, 0, REG_SIOCNT) & 0x0080u) != 0);
+
+      /* Trigger release */
+      net.slots[0].detached = true;
+      net.slots[1].detached = true;
+      targets[0] = 2ULL * LINK_GBA_FRAME_SPAN;
+      targets[1] = 2ULL * LINK_GBA_FRAME_SPAN;
+      net_run_slice(&net, targets, NULL, 0, NET_ORDER_LOWEST);
+      net_end_frame(&net, NET_ORDER_LOWEST);
+   }
+
+   check("WAKE_DETACHED finishes transfer cleanly with 0xFFFF and clears busy",
+         !net.cons[0].sio.transfer_active &&
+         !net.cons[1].sio.transfer_active &&
+         (net_read_io(&net, 0, REG_SIOCNT) & 0x0080u) == 0 &&
+         (net_read_io(&net, 1, REG_SIOCNT) & 0x0080u) == 0 &&
+         net_read_io(&net, 0, REG_SIOMULTI0) == 0xFFFFu &&
+         net_read_io(&net, 0, REG_SIOMULTI1) == 0xFFFFu &&
+         net_read_io(&net, 1, REG_SIOMULTI0) == 0xFFFFu &&
+         net_read_io(&net, 1, REG_SIOMULTI1) == 0xFFFFu);
+   check("WAKE_DETACHED zero breaches", net.breaches == 0);
+   net_close_all(&net);
+
+   /* 4. 30-cycle overshoot past frame_end during Multi start */
+   net_reset_bus(&net, 2, true);
+   net_open_all(&net);
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 100; ev[0].kind = 1; ev[0].val = 0x0000u;
+   ev[1].console = 0; ev[1].tick = 100; ev[1].kind = 0; ev[1].val = 0x6003u;
+   ev[2].console = 1; ev[2].tick = 100; ev[2].kind = 1; ev[2].val = 0x0000u;
+   ev[3].console = 1; ev[3].tick = 100; ev[3].kind = 0; ev[3].val = 0x6003u;
+   net_run_frame(&net, ev, 4, NET_ORDER_LOWEST);
+
+   {
+      uint64_t f2_end = 2ULL * LINK_GBA_FRAME_SPAN;
+      uint64_t targets[2];
+      unsigned xfer_sent_before;
+      unsigned xfer_sent_after_fstart;
+
+      net_begin_frame(&net, NET_ORDER_LOWEST);
+      targets[0] = f2_end - 10ULL;
+      targets[1] = f2_end;
+      net_run_slice(&net, targets, NULL, 0, NET_ORDER_LOWEST);
+
+      /* Simulate 40-cycle instruction overshoot on seat 0 (30 cycles past frame_end)
+       * writing SIOMLT_SEND and starting Multi transfer inside overshoot */
+      net_con_enter(&net, 0);
+      link_sio_ctx_update(&net.cons[0].sio, 40);
+      write_ioreg(REG_SIOMLT_SEND, 0xCAFEu);
+      link_sio_ctx_write_siocnt(&net.cons[0].sio, 0x6083u);
+      link_sio_ctx_update(&net.cons[0].sio, 0);
+      net_con_leave(&net, 0);
+
+      net_con_enter(&net, 1);
+      write_ioreg(REG_SIOMLT_SEND, 0xBABEu);
+      net_con_leave(&net, 1);
+
+      xfer_sent_before = net_count_wire_kind(&net, 0, LINK_SIO_MSG_XFER_START);
+      check("Overshoot send held in bus.held[] before frame_end",
+            xfer_sent_before == 0 && net.cons[0].sio.bus.held_count == 2);
+
+      net_end_frame(&net, NET_ORDER_LOWEST);
+      check("Overshoot send still held after frame_end",
+            net.cons[0].sio.bus.held_count == 2);
+
+      /* Frame 3 start flushes held sends and completes transfer cleanly */
+      net_begin_frame(&net, NET_ORDER_LOWEST);
+      xfer_sent_after_fstart =
+         net_count_wire_kind(&net, 0, LINK_SIO_MSG_XFER_START);
+      check("Held XFER_START flushed at next frame_start",
+            xfer_sent_after_fstart == 1 &&
+            net.cons[0].sio.bus.held_count == 0);
+      targets[0] = 3ULL * LINK_GBA_FRAME_SPAN;
+      targets[1] = 3ULL * LINK_GBA_FRAME_SPAN;
+      net_run_slice(&net, targets, NULL, 0, NET_ORDER_LOWEST);
+      net_end_frame(&net, NET_ORDER_LOWEST);
+
+      check("Overshoot transfer completes cleanly on both seats",
+            net_read_io(&net, 0, REG_SIOMULTI0) == 0xCAFEu &&
+            net_read_io(&net, 0, REG_SIOMULTI1) == 0xBABEu &&
+            net_read_io(&net, 1, REG_SIOMULTI0) == 0xCAFEu &&
+            net_read_io(&net, 1, REG_SIOMULTI1) == 0xBABEu);
+      check("Overshoot test zero breaches", net.breaches == 0);
+   }
+   net_close_all(&net);
+
+   /* 5. Boundary test: finish_tick == frame_end defers completion to Frame 2 */
+   net_reset_bus(&net, 2, true);
+   net_open_all(&net);
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 100; ev[0].kind = 1; ev[0].val = 0x0000u;
+   ev[1].console = 0; ev[1].tick = 100; ev[1].kind = 0; ev[1].val = 0x4003u;
+   ev[2].console = 1; ev[2].tick = 100; ev[2].kind = 1; ev[2].val = 0x0000u;
+   ev[3].console = 1; ev[3].tick = 100; ev[3].kind = 0; ev[3].val = 0x4082u;
+   net_run_frame(&net, ev, 4, NET_ORDER_LOWEST);
+
+   {
+      /* Start Normal-8 2 MHz (64 cyc, grain 32) at tick frame_end - 96 so
+       * t_start = frame_end - 64 and finish_tick == frame_end */
+      uint64_t f2_end = 2ULL * LINK_GBA_FRAME_SPAN;
+      memset(ev, 0, sizeof(ev));
+      ev[0].console = 0; ev[0].tick = f2_end - 96ULL;
+      ev[0].kind = 2; ev[0].reg_idx = REG_SIODATA8; ev[0].val = 0x12u;
+      ev[1].console = 1; ev[1].tick = f2_end - 96ULL;
+      ev[1].kind = 2; ev[1].reg_idx = REG_SIODATA8; ev[1].val = 0x34u;
+      ev[2].console = 0; ev[2].tick = f2_end - 96ULL;
+      ev[2].kind = 0; ev[2].val = 0x4083u;
+      net_run_frame(&net, ev, 3, NET_ORDER_LOWEST);
+
+      check("finish_tick == frame_end defers completion across boundary",
+            net.cons[0].sio.finish_tick == f2_end &&
+            net.cons[0].sio.transfer_active &&
+            (net_read_io(&net, 0, REG_SIOCNT) & 0x0080u) != 0);
+
+      net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST);
+      check("Deferred transfer completes cleanly in next frame",
+            !net.cons[0].sio.transfer_active &&
+            !net.cons[1].sio.transfer_active &&
+            (net_read_io(&net, 0, REG_SIODATA8) & 0xFFu) == 0x34u &&
+            (net_read_io(&net, 1, REG_SIODATA8) & 0xFFu) == 0x12u);
+      check("finish_tick == frame_end zero breaches", net.breaches == 0);
+   }
+   net_close_all(&net);
+
+   /* 6. Boundary test: finish_tick < frame_end with overshoot past frame_end
+    * completes on the same frame and raises IRQ_SERIAL. */
+   net_reset_bus(&net, 2, true);
+   net_open_all(&net);
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 100; ev[0].kind = 1; ev[0].val = 0x0000u;
+   ev[1].console = 0; ev[1].tick = 100; ev[1].kind = 0; ev[1].val = 0x4003u;
+   ev[2].console = 1; ev[2].tick = 100; ev[2].kind = 1; ev[2].val = 0x0000u;
+   ev[3].console = 1; ev[3].tick = 100; ev[3].kind = 0; ev[3].val = 0x4082u;
+   net_run_frame(&net, ev, 4, NET_ORDER_LOWEST);
+
+   {
+      uint64_t f2_end = 2ULL * LINK_GBA_FRAME_SPAN;
+      uint64_t targets[2];
+      bool irq_on_overshoot;
+
+      net_begin_frame(&net, NET_ORDER_LOWEST);
+      memset(ev, 0, sizeof(ev));
+      ev[0].console = 0; ev[0].tick = f2_end - 120ULL;
+      ev[0].kind = 2; ev[0].reg_idx = REG_SIODATA8; ev[0].val = 0xABu;
+      ev[1].console = 1; ev[1].tick = f2_end - 120ULL;
+      ev[1].kind = 2; ev[1].reg_idx = REG_SIODATA8; ev[1].val = 0xCDu;
+      ev[2].console = 0; ev[2].tick = f2_end - 120ULL;
+      ev[2].kind = 0; ev[2].val = 0x4083u;
+      targets[0] = f2_end - 32ULL;
+      targets[1] = f2_end - 64ULL;
+      net_run_slice(&net, targets, ev, 3, NET_ORDER_LOWEST);
+
+      /* Advance peer to frame_end while seat 0 holds grant <= finish_tick */
+      targets[0] = f2_end - 32ULL;
+      targets[1] = f2_end;
+      net_run_slice(&net, targets, NULL, 0, NET_ORDER_LOWEST);
+
+      check("Pre-overshoot: finish_tick < frame_end and grant <= finish_tick",
+            net.cons[0].sio.transfer_active &&
+            net.cons[0].sio.finish_tick == f2_end - 24ULL &&
+            net.cons[0].sio.bus.grant <= net.cons[0].sio.finish_tick);
+
+      /* Seat 0 overshoots past frame_end in one instruction */
+      net_con_enter(&net, 0);
+      irq_on_overshoot = link_sio_ctx_update(&net.cons[0].sio, 40);
+      net_con_leave(&net, 0);
+
+      check("finish_tick < frame_end overshoot completes same frame with IRQ",
+            irq_on_overshoot &&
+            !net.cons[0].sio.transfer_active &&
+            (net_read_io(&net, 0, REG_SIOCNT) & 0x0080u) == 0 &&
+            (net_read_io(&net, 0, REG_SIODATA8) & 0xFFu) == 0xCDu);
+
+      net_end_frame(&net, NET_ORDER_LOWEST);
+      check("finish_tick < frame_end overshoot zero breaches",
+            net.breaches == 0);
+   }
+   net_close_all(&net);
+
+   /* 6b. Out-of-range frontend topology (self_id >= 4) normalized cleanly */
+   net_reset_bus(&net, 2, true);
+   net_open_all(&net);
+   net.slots[0].self_id = 5;
+   net.slots[0].peers = 6;
+   net.slots[0].pending_wake = RETRO_LINK_WAKE_TOPOLOGY;
+   net_begin_frame(&net, NET_ORDER_LOWEST);
+   check("Out-of-range self_id=5, peers=6 normalized to unlinked",
+         net.cons[0].sio.known_self_id == -1 &&
+         net.cons[0].sio.known_peers == 0u &&
+         net.cons[0].sio.bus.self_id == -1 &&
+         net.cons[0].sio.bus.peers == 0u);
+   net_con_enter(&net, 0);
+   link_sio_ctx_write_rcnt(&net.cons[0].sio, 0x0000u);
+   link_sio_ctx_write_siocnt(&net.cons[0].sio, 0x2083u);
+   net_con_leave(&net, 0);
+   net_end_frame(&net, NET_ORDER_LOWEST);
+   check("Out-of-range topology local start does not breach or OOB",
+         net.breaches == 0);
+   net_close_all(&net);
+
+   /* 7. Singleton wrapper & unlinked/UART/JOY local fallback checks */
+   memset(io_registers, 0, sizeof(io_registers));
+   write_ioreg(REG_RCNT, 0x8000u);
+   link_sio_init();
+   check("Singleton starts unattached", !link_sio_is_attached());
+   check("Singleton next_event is ~0U when unattached/idle",
+         link_sio_next_event() == ~0U);
+   link_sio_write_rcnt(0x0000u);
+   check("Unattached UART fallback completes with 0xFF and IRQ",
+         link_sio_write_siocnt(0x7080u) == CPU_ALERT_HALT);
+   link_sio_update(0);
+   check("Unattached UART timer scheduled", link_sio_next_event() == 512u);
+   check("Unattached UART fires IRQ at completion",
+         link_sio_update(512) &&
+         (read_ioreg(REG_SIOCNT) & 0x0080u) == 0 &&
+         (read_ioreg(REG_SIODATA8) & 0xFFu) == 0xFFu);
+   link_sio_reset();
+   link_sio_forget();
+   link_sio_close();
+}
+
 int main(int argc, char **argv)
 {
    const char *mode = argc > 1 ? argv[1] : "bus";
@@ -1350,6 +3024,14 @@ int main(int argc, char **argv)
       test_write_rcnt_mode_args();
       test_interp_alert_halt_active_reschedules();
    }
+   else if (!strcmp(mode, "sio_multi"))
+      test_sio_multi_2p_and_4p();
+   else if (!strcmp(mode, "sio_normal"))
+      test_sio_normal8_2mhz_and_normal32_chain();
+   else if (!strcmp(mode, "sio_gpio"))
+      test_sio_gpio_lines();
+   else if (!strcmp(mode, "sio_topo"))
+      test_sio_hotplug_renumber_and_release();
    else
       return 2;
 
