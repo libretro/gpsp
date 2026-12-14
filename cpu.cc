@@ -3657,6 +3657,13 @@ thumb_loop:
     alert:
       /* CPU stopped or switch to IRQ handler */
       collapse_flags();
+      if ((cpu_alert & CPU_ALERT_HALT) && reg[CPU_HALT_STATE] == CPU_ACTIVE)
+      {
+         update_ret = update_gba(cycles_remaining);
+         if (completed_frame(update_ret))
+            return update_ret;
+         cycles_remaining = cycles_to_run(update_ret);
+      }
   }
 }
 

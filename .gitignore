@@ -11,3 +11,6 @@ tools/generate_cc_lut
 tests/rtc_test
 tests/rtc_test.exe
 tests/rtc_test.gba
+tests/link_test
+tests/link_test.exe
+tests/link_test_*.gba

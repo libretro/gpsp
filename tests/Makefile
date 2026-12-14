@@ -27,6 +27,7 @@ RTC_CC      ?= gcc
 RTC_CFLAGS  := -O1 -g -DHAVE_STDINT_H -DHAVE_INTTYPES_H -D__LIBRETRO__ \
                -DINLINE=inline -Wall
 RTC_MODES   := cal sys nocal oldstate crafted state
+LINK_MODES  := bus bus_shared serial_fix sio_multi sio_normal sio_gpio sio_topo sio_state core_lifecycle rfu_bus rfu_state
 ifneq ($(SANITIZE),)
 RTC_CFLAGS  += -fsanitize=$(SANITIZE) -fno-sanitize-recover=all
 endif
@@ -37,4 +38,13 @@ rtc_test: rtc_test.c $(SOURCES_C) $(SOURCES_CC) $(SOURCES_ASM)
 rtc: rtc_test
 	@for m in $(RTC_MODES); do echo "== $$m"; ./rtc_test $$m || exit 1; done
 
-.PHONY: rtc
+link_test: link_test.c $(SOURCES_C) $(SOURCES_CC) $(SOURCES_ASM)
+	$(RTC_CC) $(RTC_CFLAGS) $(INCFLAGS) -Wl,--wrap=write_siocnt -Wl,--wrap=update_gba -o $@ $^ -lm
+
+link: link_test
+	@for m in $(LINK_MODES); do echo "== $$m"; ./link_test $$m || exit 1; done
+
+clean_link:
+	rm -f link_test link_test.exe
+
+.PHONY: rtc link clean_link

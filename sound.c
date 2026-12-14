@@ -36,6 +36,8 @@ u32 sound_on;
 static s32 sound_buffer[BUFFER_SIZE];
 static u32 sound_buffer_base;
 
+extern timer_type timer[4];
+
 /* The PSG frame sequencer (length, envelope, sweep) runs at 256 Hz: each
  * output sample moves it 256 / sound_frequency of a tick, in 16.16. It
  * follows the output rate (at 32768 Hz a fixed 256 ran it at half speed). */
@@ -631,8 +633,15 @@ bool sound_check_savestate(const u8 *src)
   };
 
   int i, j;
+  u32 rootlen = bson_read_u32(src);
+  u32 doclen;
   const u8 *snddoc = bson_find_key(src, "sound");
-  if (!snddoc)
+  if (!snddoc || !bson_contains_key(src, "sound", BSON_TYPE_DOC) ||
+      snddoc < src + 4 || (u32)(snddoc - src) > rootlen ||
+      rootlen - (u32)(snddoc - src) < 5u)
+    return false;
+  doclen = bson_read_u32(snddoc);
+  if (doclen < 5u || doclen > rootlen - (u32)(snddoc - src))
     return false;
 
   for (i = 0; i < sizeof(gvars)/sizeof(gvars[0]); i++)
@@ -641,6 +650,37 @@ bool sound_check_savestate(const u8 *src)
   if (!bson_contains_key(snddoc, "wav-samples", BSON_TYPE_BIN))
     return false;
 
+  {
+    const u8 *acc = bson_find_key(snddoc, "audio-acc");
+    if (acc)
+    {
+      u32 bits;
+      float f;
+      if (!bson_contains_key(snddoc, "audio-acc", BSON_TYPE_INT32) ||
+          acc < snddoc + 4 || (u32)(acc - snddoc) > doclen ||
+          doclen - (u32)(acc - snddoc) < 4u)
+        return false;
+      bits = bson_read_u32(acc);
+      memcpy(&f, &bits, sizeof(f));
+      if (!(f >= 0.0f && f < 1.0f))
+        return false;
+    }
+  }
+  {
+    const u8 *rb = bson_find_key(snddoc, "ring-buf");
+    if (rb)
+    {
+      u32 rblen;
+      if (!bson_contains_key(snddoc, "ring-buf", BSON_TYPE_BIN) ||
+          rb < snddoc + 4 || (u32)(rb - snddoc) > doclen ||
+          doclen - (u32)(rb - snddoc) < 5u)
+        return false;
+      rblen = bson_read_u32(rb);
+      if (rblen > doclen - (u32)(rb - snddoc) - 5u ||
+          (rblen & 3u) != 0u || (rblen >> 2) > BUFFER_SIZE)
+        return false;
+    }
+  }
 
   for (i = 0; i < 2; i++)
   {
@@ -678,15 +718,8 @@ bool sound_read_savestate(const u8 *src)
   int i;
   const u8 *snddoc = bson_find_key(src, "sound");
 
-  /* The 256KiB ring buffer holding rendered samples is intentionally not
-   * serialized (it would inflate the savestate well beyond its hard size
-   * cap). Zero it on load so that the gbc_sound and direct_sound mixers,
-   * which use += into this buffer, do not pick up stale data from before
-   * the load. The saved buffer_base / buffer_index pair remains valid
-   * against this zero-filled ring: any range that was 'in flight' at save
-   * time decodes as silence after load instead of random pre-load mix.
-   * This makes audio output deterministic across save/load at the cost of
-   * up to one frame of silence at the load point. */
+  /* Zero before optionally restoring the active ring slice so older
+   * savestates without ring-buf fall back deterministically to silence. */
   memset(sound_buffer, 0, sizeof(sound_buffer));
 
   if (!(
@@ -700,6 +733,31 @@ bool sound_read_savestate(const u8 *src)
     bson_read_int32(snddoc, "gbc-ms-vol", &gbc_sound_master_volume) &&
     bson_read_bytes(snddoc, "wav-samples", wave_samples, sizeof(wave_samples))))
     return false;
+
+  {
+    u32 acc_bits;
+    if (bson_read_int32(snddoc, "audio-acc", &acc_bits))
+      gpsp_audio_set_acc_bits(acc_bits);
+    else
+      gpsp_audio_set_acc_bits(0u);
+  }
+  {
+    const u8 *rb = bson_find_key(snddoc, "ring-buf");
+    if (rb)
+    {
+      u32 count = bson_read_u32(rb) >> 2;
+      const u8 *p = rb + 5;
+      u32 idx;
+      for (idx = 0; idx < count; idx++)
+      {
+        u32 u = bson_read_u32(p);
+        s32 smp;
+        memcpy(&smp, &u, sizeof(smp));
+        sound_buffer[(sound_buffer_base + idx) & BUFFER_SIZE_MASK] = smp;
+        p += 4;
+      }
+    }
+  }
 
   for (i = 0; i < 2; i++)
   {
@@ -757,7 +815,43 @@ bool sound_read_savestate(const u8 *src)
   return true;
 }
 
-unsigned sound_write_savestate(u8 *dst)
+static bool sound_ds_channel_driven(int ch)
+{
+  int t;
+  if (sound_on != 1 || direct_sound_channel[ch].status == DIRECT_SOUND_INACTIVE)
+    return false;
+  for (t = 0; t < 2; t++)
+  {
+    if (timer[t].status != TIMER_INACTIVE &&
+        (timer[t].direct_sound_channels & (1u << ch)))
+      return true;
+  }
+  return false;
+}
+
+static u32 sound_active_tail(void)
+{
+  u32 gbc_tail = (gbc_sound_buffer_index - sound_buffer_base) & BUFFER_SIZE_MASK;
+  u32 tail = gbc_tail;
+  int i;
+  for (i = 0; i < 2; i++)
+  {
+    u32 ahead;
+    if (!sound_ds_channel_driven(i))
+      continue;
+    ahead = (direct_sound_channel[i].buffer_index - gbc_sound_buffer_index) &
+          BUFFER_SIZE_MASK;
+    if (ahead < (BUFFER_SIZE / 4u))
+    {
+      u32 d = gbc_tail + ahead;
+      if (d > tail && d <= BUFFER_SIZE)
+        tail = d;
+    }
+  }
+  return tail;
+}
+
+unsigned sound_write_savestate(u8 *dst, unsigned max_bytes)
 {
   int i;
   u8 *wbptr, *startp = dst;
@@ -771,6 +865,7 @@ unsigned sound_write_savestate(u8 *dst)
   bson_write_int32(dst, "gbc-ms-vol-right", gbc_sound_master_volume_right);
   bson_write_int32(dst, "gbc-ms-vol", gbc_sound_master_volume);
   bson_write_bytes(dst, "wav-samples", wave_samples, sizeof(wave_samples));
+  bson_write_int32(dst, "audio-acc", gpsp_audio_get_acc_bits());
 
   for (i = 0; i < 2; i++)
   {
@@ -826,6 +921,26 @@ unsigned sound_write_savestate(u8 *dst)
     // No longer used fields, keep for backwards compatibility.
     bson_write_int32(dst, "env-step", 0);
     bson_finish_document(dst, wbptr2);
+  }
+
+  {
+    u32 tail = sound_active_tail();
+    unsigned used = (unsigned)(dst - startp);
+    /* BSON ring-buf header (15 bytes) + closing document byte (1 byte). */
+    unsigned avail = (max_bytes > used + 16u) ? (max_bytes - used - 16u) : 0u;
+    if (tail > 0u && tail <= (avail >> 2))
+    {
+      u32 idx;
+      *dst++ = BSON_TYPE_BIN;
+      bson_write_cstring(dst, "ring-buf");
+      bson_write_u32(dst, tail * 4u);
+      *dst++ = 0u;
+      for (idx = 0; idx < tail; idx++)
+      {
+        s32 smp = sound_buffer[(sound_buffer_base + idx) & BUFFER_SIZE_MASK];
+        bson_write_u32(dst, (u32)smp);
+      }
+    }
   }
 
   bson_finish_document(dst, wbptr);
