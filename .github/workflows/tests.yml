@@ -18,6 +18,6 @@ jobs:
       - name: RTC test builds with mingw-w64
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-mingw-w64-x86-64
+          sudo apt-get install -y -qq gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
           rm -f tests/rtc_test
           make -C tests rtc_test RTC_CC=x86_64-w64-mingw32-gcc
