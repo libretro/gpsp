@@ -513,6 +513,8 @@ u32 arm_to_a64_reg[] =
   u32 rs = ((opcode >> 8) & 0x0F);                                            \
   /* Only the bottom byte of rs counts (a shift by 256 is no shift) */        \
   check_load_reg_pc(arm_reg_a1, rs, 8);                                       \
+  /* Rm = PC reads PC + 12 (index 15 is a scratch register, not the PC) */    \
+  check_load_reg_pc(arm_reg_a2, rm, 12);                                      \
   aa64_emit_andi(reg_a1, arm_to_a64_reg[rs], 0, 7);  /* & 0xFF */             \
   rs = arm_reg_a1;                                                            \
   generate_shift_reg_##name##_##flags_op(rm, rs);                             \
