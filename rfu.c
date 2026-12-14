@@ -586,10 +586,10 @@ static s32 rfu_process_command() {
 
   case RFU_CMD_RECV_DATA:
     if (rfu_state == RFU_STATE_HOST) {
-      // Receive data from clients
-      u32 cnt = 0, bufbytes = 0;
-      u8 tmpbuf[16*4] = {0};
-      rfu_buf[cnt++] = 0;   // Header contains byte counts as a bitfield.
+      // Receive data from clients: their packets go back to back, as
+      // little-endian words, straight from the queues into rfu_buf.
+      u32 cnt = 1, bufbytes = 0;
+      rfu_buf[0] = 0;   // Header contains byte counts as a bitfield.
       for (i = 0; i < 4; i++) {
         u32 dlen;
         if (rfu_host.clients[i].devid)
@@ -598,10 +598,14 @@ static s32 rfu_process_command() {
         if (rfu_host.clients[i].devid)
           rfu_host.clients[i].recent = (rfu_host.clients[i].recent << 1) | (dlen != 0);
         if (rfu_host.clients[i].devid && dlen != 0) {
+          const u8 *pdata = rfu_host_pkt(i, 0).data;
           RFU_DEBUG_LOG("Host reads data from client buffer (%d bytes)\n", dlen);
-          // Accumulate into temp buffer
-          memcpy(&tmpbuf[bufbytes], &rfu_host_pkt(i, 0).data[0], dlen);
-          bufbytes += dlen;
+          for (j = 0; j < dlen; j++, bufbytes++) {
+            u32 *word = &rfu_buf[1 + bufbytes / 4];
+            if (!(bufbytes & 3))
+              *word = 0;
+            *word |= (u32)pdata[j] << (8 * (bufbytes & 3));
+          }
           // Update byte count header for this client
           rfu_buf[0] |= dlen << (8 + i * 5);
           // Discard front packet
@@ -609,10 +613,7 @@ static s32 rfu_process_command() {
           rfu_host.clients[i].qcount--;
         }
       }
-      // Copy data into words into the RFU buffer.
-      for (i = 0; i < (bufbytes + 3) / 4; i++)
-        rfu_buf[cnt++] = leupack32(&tmpbuf[i*4]);
-      return cnt;
+      return cnt + (bufbytes + 3) / 4;
     }
     else if (rfu_state == RFU_STATE_CLIENT) {
       u32 cnt = 0;
