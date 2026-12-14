@@ -69,6 +69,7 @@ static union {
       u16 data[MAX_QPACK][8];
       u16 state;
       u8 count;                  // Number of queued packets
+      u8 head;                   // Ring position of the oldest packet
       u8 recvd;                  // Whether we are sending any data
       u8 timeout;                // Number of frames since last heard from.
     } peer[4];                   // One of them not used really
@@ -94,6 +95,15 @@ static union {
     unsigned frcnt;              // Frame counter for events.
   } aw;
 } serstate;
+
+// The Pokemon packet queues are rings (MAX_QPACK is a power of two): a
+// packet is unpacked once where it arrives and sent from there.
+#define MAX_QPACK_MASK        (MAX_QPACK - 1)
+// The packet a peer is sending (its oldest queued one) and its n-th one.
+#define SERPOKE_FRAME(i) \
+  (serstate.poke.peer[i].data[serstate.poke.peer[i].head])
+#define SERPOKE_QFRAME(i, n) \
+  (serstate.poke.peer[i].data[(serstate.poke.peer[i].head + (n)) & MAX_QPACK_MASK])
 
 // Serial-Poke: emulates (via fakes) the pokemon serial protocol.
 //
@@ -200,12 +210,12 @@ void serialpoke_master_send(void) {
       serstate.poke.checksum = 0;
     }
     else {
-      serstate.poke.peer[0].data[0][serstate.poke.offset-1] = mvalue;
+      SERPOKE_FRAME(0)[serstate.poke.offset-1] = mvalue;
       serstate.poke.checksum += mvalue;
 
       for (i = 1; i <= 3; i++) {
         if (serstate.poke.peer[i].recvd) {
-          u16 w = serstate.poke.peer[i].data[0][serstate.poke.offset-1];
+          u16 w = SERPOKE_FRAME(i)[serstate.poke.offset-1];
           serstate.poke.checksum += w;
           write_ioreg(REG_SIOMULTI0 + i, w);
         }
@@ -215,24 +225,21 @@ void serialpoke_master_send(void) {
 
       if (serstate.poke.offset++ >= 8) {
         // Send packet data
-        if (ismemzero(serstate.poke.peer[0].data[0], sizeof(serstate.poke.peer[0].data[0]))) {
+        if (ismemzero(SERPOKE_FRAME(0), sizeof(SERPOKE_FRAME(0)))) {
           SRPT_DEBUG_LOG("Skip empty frame, just sending status instead.\n");
           serialpoke_senddata(STATE_CONNECTED, NULL);
         } else {
           SRPT_DEBUG_LOG("Sending packet as master [%04x, %04x, ...]\n",
-                         serstate.poke.peer[0].data[0][0], serstate.poke.peer[0].data[0][1]);
-          serialpoke_senddata(STATE_CONNECTED, serstate.poke.peer[0].data[0]);
+                         SERPOKE_FRAME(0)[0], SERPOKE_FRAME(0)[1]);
+          serialpoke_senddata(STATE_CONNECTED, SERPOKE_FRAME(0));
         }
 
         serstate.poke.offset = 0;
         // Consume data packet.
         for (i = 1; i <= 3; i++) {
-          if (serstate.poke.peer[i].recvd) {
-            if (--serstate.poke.peer[i].count) {
-              memmove(serstate.poke.peer[i].data[0],
-                      serstate.poke.peer[i].data[1],
-                      serstate.poke.peer[i].count * 8 * sizeof(u16));
-            }
+          if (serstate.poke.peer[i].recvd && serstate.poke.peer[i].count) {
+            serstate.poke.peer[i].head = (serstate.poke.peer[i].head + 1) & MAX_QPACK_MASK;
+            serstate.poke.peer[i].count--;
           }
         }
       }
@@ -346,11 +353,11 @@ bool serialpoke_update(unsigned cycles) {
           serstate.poke.offset++;
         }
         else {
-          serstate.poke.peer[netplay_client_id].data[0][serstate.poke.offset-1] = nw;
+          SERPOKE_FRAME(netplay_client_id)[serstate.poke.offset-1] = nw;
 
           for (i = 0; i <= 3; i++) {
             if (serstate.poke.peer[i].recvd) {
-              u16 w = serstate.poke.peer[i].data[0][serstate.poke.offset-1];
+              u16 w = SERPOKE_FRAME(i)[serstate.poke.offset-1];
               write_ioreg(REG_SIOMULTI0 + i, w);
               serstate.poke.checksum += w;
             }
@@ -360,24 +367,22 @@ bool serialpoke_update(unsigned cycles) {
 
           if (serstate.poke.offset++ >= 8) {
             // Send packet data
-            if (ismemzero(serstate.poke.peer[netplay_client_id].data[0],
-                          sizeof(serstate.poke.peer[netplay_client_id].data[0]))) {
+            if (ismemzero(SERPOKE_FRAME(netplay_client_id),
+                          sizeof(SERPOKE_FRAME(netplay_client_id)))) {
               SRPT_DEBUG_LOG("Skip empty frame, just sending status instead.\n");
               serialpoke_senddata(STATE_CONNECTED, NULL);
             } else {
               SRPT_DEBUG_LOG("Sending packet as slave [%04x, %04x, ...]\n",
-                             serstate.poke.peer[netplay_client_id].data[0][0],
-                             serstate.poke.peer[netplay_client_id].data[0][1]);
-              serialpoke_senddata(STATE_CONNECTED, serstate.poke.peer[netplay_client_id].data[0]);
+                             SERPOKE_FRAME(netplay_client_id)[0],
+                             SERPOKE_FRAME(netplay_client_id)[1]);
+              serialpoke_senddata(STATE_CONNECTED, SERPOKE_FRAME(netplay_client_id));
             }
 
             serstate.poke.offset = 0;
             for (i = 0; i <= 3; i++) {
-              if (serstate.poke.peer[i].recvd) {
-                if (--serstate.poke.peer[i].count)
-                  memmove(serstate.poke.peer[i].data[0],
-                          serstate.poke.peer[i].data[1],
-                          serstate.poke.peer[i].count * 8 * sizeof(u16));
+              if (serstate.poke.peer[i].recvd && serstate.poke.peer[i].count) {
+                serstate.poke.peer[i].head = (serstate.poke.peer[i].head + 1) & MAX_QPACK_MASK;
+                serstate.poke.peer[i].count--;
               }
             }
           }
@@ -405,7 +410,7 @@ void serialpoke_net_receive(const void* buf, size_t len, uint16_t client_id) {
                    client_id, serstate.poke.peer[client_id].state);
 
     if ((flags & 0x80000000) && count < MAX_QPACK) {
-      unpack16(serstate.poke.peer[client_id].data[count], &pkt[2], 8);
+      unpack16(SERPOKE_QFRAME(client_id, count), &pkt[2], 8);
       serstate.poke.peer[client_id].count++;
     }
     else if ((flags & 0x80000000)) {
