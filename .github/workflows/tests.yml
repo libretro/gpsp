@@ -21,3 +21,20 @@ jobs:
           sudo apt-get install -y -qq gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
           rm -f tests/rtc_test
           make -C tests rtc_test RTC_CC=x86_64-w64-mingw32-gcc
+
+  savestate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Savestate test (gcc)
+        run: make -C tests savestate
+      - name: Savestate test (clang, ASan/UBSan)
+        run: |
+          rm -f tests/savestate_test
+          make -C tests savestate TEST_CC=clang SANITIZE=address,undefined
+      - name: Savestate test builds with mingw-w64
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+          rm -f tests/savestate_test
+          make -C tests savestate_test TEST_CC=x86_64-w64-mingw32-gcc

@@ -23,18 +23,25 @@ all:
 CORE_DIR := ..
 include ../Makefile.common
 
-RTC_CC      ?= gcc
-RTC_CFLAGS  := -O1 -g -DHAVE_STDINT_H -DHAVE_INTTYPES_H -D__LIBRETRO__ \
+TEST_CC     ?= gcc
+RTC_CC      ?= $(TEST_CC)
+TEST_CFLAGS := -O1 -g -DHAVE_STDINT_H -DHAVE_INTTYPES_H -D__LIBRETRO__ \
                -DINLINE=inline -Wall
 RTC_MODES   := cal sys nocal oldstate crafted state
 ifneq ($(SANITIZE),)
-RTC_CFLAGS  += -fsanitize=$(SANITIZE) -fno-sanitize-recover=all
+TEST_CFLAGS += -fsanitize=$(SANITIZE) -fno-sanitize-recover=all
 endif
 
 rtc_test: rtc_test.c $(SOURCES_C) $(SOURCES_CC) $(SOURCES_ASM)
-	$(RTC_CC) $(RTC_CFLAGS) $(INCFLAGS) -o $@ $^ -lm
+	$(RTC_CC) $(TEST_CFLAGS) $(INCFLAGS) -o $@ $^ -lm
+
+savestate_test: savestate_test.c $(SOURCES_C) $(SOURCES_CC) $(SOURCES_ASM)
+	$(TEST_CC) $(TEST_CFLAGS) $(INCFLAGS) -o $@ $^ -lm
 
 rtc: rtc_test
 	@for m in $(RTC_MODES); do echo "== $$m"; ./rtc_test $$m || exit 1; done
 
-.PHONY: rtc
+savestate: savestate_test
+	./savestate_test
+
+.PHONY: rtc savestate
