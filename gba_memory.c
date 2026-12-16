@@ -2791,7 +2791,7 @@ bool memory_check_savestate(const u8 *src)
     "src-addr", "dst-addr", "src-dir", "dst-dir",
     "len", "size", "repeat", "start", "dsc", "irq"
   };
-  int i;
+  int i, j;
   const u8 *memdoc = bson_find_key(src, "memory");
   const u8 *bakdoc = bson_find_key(src, "backup");
   const u8 *dmadoc = bson_find_key(src, "dma");
@@ -2824,8 +2824,8 @@ bool memory_check_savestate(const u8 *src)
     if (!dmastr)
       return false;
 
-    for (i = 0; i < sizeof(dmavars32)/sizeof(dmavars32[0]); i++)
-      if (!bson_contains_key(dmastr, dmavars32[i], BSON_TYPE_INT32))
+    for (j = 0; j < sizeof(dmavars32)/sizeof(dmavars32[0]); j++)
+      if (!bson_contains_key(dmastr, dmavars32[j], BSON_TYPE_INT32))
         return false;
   }
   return true;
