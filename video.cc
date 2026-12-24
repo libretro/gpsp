@@ -2374,6 +2374,18 @@ void update_scanline(void)
   else
     render_scanline_window(screen_offset);
 
+  /* Green swap: each pixel pair exchanges its green channel, in place. */
+  if (read_ioreg(REG_GRNSWP) & 1)
+  {
+    u32 x;
+    for (x = 0; x < 240; x += 2)
+    {
+      u16 swap = (screen_offset[x] ^ screen_offset[x + 1]) & GREEN_MASK;
+      screen_offset[x]     ^= swap;
+      screen_offset[x + 1] ^= swap;
+    }
+  }
+
   // Mode 0 does not use any affine params at all.
   if (video_mode) {
     // Account for vertical mosaic effect, by correcting affine references.

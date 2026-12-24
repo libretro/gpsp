@@ -102,9 +102,11 @@
 #endif
 
 #if defined(USE_XBGR1555_FORMAT)
+  #define GREEN_MASK 0x03E0
   #define convert_palette(value)  \
     (value & 0x7FFF)
 #else
+  #define GREEN_MASK 0x07E0
   #define convert_palette(value) \
     (((value & 0x1F) << 11) | ((value & 0x03E0) << 1) | ((value >> 10) & 0x1F))
 #endif
