@@ -56,7 +56,7 @@ bool validate_addr_offset(void *ptr, unsigned size, unsigned max_offset_mb) {
 	       dist2 < max_offset_mb * 1024 * 1024;
 }
 
-bool validate_addr_section_mips(void *ptr, unsigned size, unsigned max_offset_mb) {
+bool validate_addr_section_mips(void *ptr, unsigned size) {
 	uintptr_t ref_addr = (uintptr_t)(map_jit_block);
 	uintptr_t start_addr = (uintptr_t)ptr;
 	uintptr_t end_addr = start_addr + size;
