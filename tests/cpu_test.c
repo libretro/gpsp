@@ -1,0 +1,253 @@
+/* CPU regression test: a mock frontend runs small synthetic programs and
+ * checks the words they leave at the start of EWRAM, once on the
+ * interpreter and once on the dynarec the test was built with.
+ *
+ *   make -C tests cpu
+ *   make -C tests cpu HAVE_DYNAREC=1 CPU_ARCH=arm \
+ *        TEST_CC=arm-linux-gnueabihf-gcc \
+ *        TEST_RUN="qemu-arm-static -L /usr/arm-linux-gnueabihf"
+ *
+ * Each program is ARMv4T machine code placed at 0x080000C0, entered in
+ * ARM state; its source is in the comment above it. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "libretro.h"
+
+typedef unsigned int u32;
+
+#define ROM_PATH "cpu_test.gba"
+
+/* A PUSH whose stack pointer is in an ignored region runs the
+ * instruction after it.
+ *
+ *   mov r0, #0x1F;  msr cpsr_c, r0;  ldr sp, =0x03007F00
+ *   adr r0, t + 1;  bx r0
+ * .thumb
+ * t: mov r4, #0;  mov r5, #0;  mov r6, sp
+ *   ldr r0, =0x09000100;  mov sp, r0;  push {r0, lr}
+ *   add r4, #1;  add r4, #1
+ *   ldr r0, =0x00000100;  mov sp, r0;  push {lr}
+ *   add r5, #1;  add r5, #1
+ *   mov sp, r6;  ldr r1, =0x02000000
+ *   str r4, [r1];  str r5, [r1, #4]
+ * 1: b 1b */
+static const u32 code_store_ignore[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd028, 0xe28f0001, 0xe12fff10, 0x25002400,
+   0x4808466e, 0xb5014685, 0x34013401, 0x46854806, 0x3501b500, 0x46b53501,
+   0x600c4904, 0xe7fe604d, 0x03007f00, 0x09000100, 0x00000100, 0x02000000,
+};
+
+/* The flags survive a direct branch, which is where a block checks its
+ * cycle budget. Word 0 counts wrong flags, word 1 counts passes. The
+ * _irq variants run with the V-blank and H-blank interrupts enabled, so
+ * the budget check also enters and leaves an interrupt.
+ *
+ *   (IRQ and SYS stacks; r5 = 0x02000000, r4 = 0, r7 = 0)
+ *   (_irq: handler at 0x03007FFC, DISPSTAT = 0x18, IE = 3, IME = 1)
+ * loop:
+ *   cmp r6, r6;  b 1f
+ * 1: addne r4, r4, #1;  addcc r4, r4, #1
+ *   mov r0, #0;  subs r0, r0, #1;  b 2f
+ * 2: addpl r4, r4, #1;  addcs r4, r4, #1
+ *   add r7, r7, #1;  str r4, [r5];  str r7, [r5, #4];  b loop
+ * handler:
+ *   ldr r0, =0x04000200;  ldrh r1, [r0, #2];  strh r1, [r0, #2];  bx lr
+ *
+ * The Thumb variants use conditional branches around "add r4, #1". */
+static const u32 code_flags_arm[] = {
+   0xe3a00012, 0xe121f000, 0xe59fd05c, 0xe3a0001f, 0xe121f000, 0xe59fd054,
+   0xe3a08402, 0xe1a05008, 0xe3a04000, 0xe3a07000, 0xe1560006, 0xeaffffff,
+   0x12844001, 0x32844001, 0xe3a00000, 0xe2500001, 0xeaffffff, 0x52844001,
+   0x22844001, 0xe2877001, 0xe5854000, 0xe5857004, 0xeafffff2, 0xe59f0010,
+   0xe1d010b2, 0xe1c010b2, 0xe12fff1e, 0x03007fa0, 0x03007f00, 0x04000200,
+};
+static const u32 code_flags_thumb[] = {
+   0xe3a00012, 0xe121f000, 0xe59fd054, 0xe3a0001f, 0xe121f000, 0xe59fd04c,
+   0xe3a08402, 0xe1a05008, 0xe3a04000, 0xe3a07000, 0xe28f0001, 0xe12fff10,
+   0xe7ff42b6, 0x3401d000, 0x3401d200, 0x38012000, 0xd400e7ff, 0xd3003401,
+   0x37013401, 0x606f602c, 0x0000e7ee, 0xe59f0010, 0xe1d010b2, 0xe1c010b2,
+   0xe12fff1e, 0x03007fa0, 0x03007f00, 0x04000200,
+};
+static const u32 code_flags_arm_irq[] = {
+   0xe3a00012, 0xe121f000, 0xe59fd088, 0xe3a0001f, 0xe121f000, 0xe59fd080,
+   0xe3a08402, 0xe1a05008, 0xe3a04000, 0xe3a07000, 0xe59f0070, 0xe28f1054,
+   0xe5801000, 0xe3a00301, 0xe3a01018, 0xe1c010b4, 0xe59f005c, 0xe3a01003,
+   0xe1c010b0, 0xe3a01001, 0xe1c010b8, 0xe1560006, 0xeaffffff, 0x12844001,
+   0x32844001, 0xe3a00000, 0xe2500001, 0xeaffffff, 0x52844001, 0x22844001,
+   0xe2877001, 0xe5854000, 0xe5857004, 0xeafffff2, 0xe59f0014, 0xe1d010b2,
+   0xe1c010b2, 0xe12fff1e, 0x03007fa0, 0x03007f00, 0x03007ffc, 0x04000200,
+};
+static const u32 code_flags_thumb_irq[] = {
+   0xe3a00012, 0xe121f000, 0xe59fd080, 0xe3a0001f, 0xe121f000, 0xe59fd078,
+   0xe3a08402, 0xe1a05008, 0xe3a04000, 0xe3a07000, 0xe59f0068, 0xe28f104c,
+   0xe5801000, 0xe3a00301, 0xe3a01018, 0xe1c010b4, 0xe59f0054, 0xe3a01003,
+   0xe1c010b0, 0xe3a01001, 0xe1c010b8, 0xe28f0001, 0xe12fff10, 0xe7ff42b6,
+   0x3401d000, 0x3401d200, 0x38012000, 0xd400e7ff, 0xd3003401, 0x37013401,
+   0x606f602c, 0x0000e7ee, 0xe59f0014, 0xe1d010b2, 0xe1c010b2, 0xe12fff1e,
+   0x03007fa0, 0x03007f00, 0x03007ffc, 0x04000200,
+};
+
+struct cpu_case
+{
+   const char *name;
+   const u32 *code;
+   unsigned words;
+   unsigned frames;
+   int counts;        /* 0: expect[] exact; 1: word 0 == 0, word 1 != 0 */
+   u32 expect[2];
+};
+
+#define CASE(n, c, f, k, e0, e1) \
+   { n, c, sizeof(c) / sizeof(c[0]), f, k, { e0, e1 } }
+
+static const struct cpu_case cases[] = {
+   CASE("store to an ignored region", code_store_ignore,  4, 0, 2, 2),
+   CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
+   CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
+   CASE("flags over a branch and an interrupt, ARM",
+         code_flags_arm_irq,   120, 1, 0, 0),
+   CASE("flags over a branch and an interrupt, Thumb",
+         code_flags_thumb_irq, 120, 1, 0, 0)
+};
+
+static int use_drc;
+static int fails;
+
+static void log_cb(enum retro_log_level l, const char *f, ...)
+{
+   (void)l;
+   (void)f;
+}
+
+static bool env(unsigned cmd, void *data)
+{
+   switch (cmd)
+   {
+      case RETRO_ENVIRONMENT_GET_VARIABLE:
+         {
+            struct retro_variable *v = (struct retro_variable*)data;
+            v->value = NULL;
+            if (!strcmp(v->key, "gpsp_bios"))
+               v->value = "builtin";
+            else if (!strcmp(v->key, "gpsp_drc"))
+               v->value = use_drc ? "enabled" : "disabled";
+            return v->value != NULL;
+         }
+      case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
+         ((struct retro_log_callback*)data)->log = log_cb;
+         return true;
+      case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
+      case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
+         *(const char**)data = ".";
+         return true;
+      case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT:
+         return true;
+      default:
+         break;
+   }
+   return false;
+}
+
+static void video_cb(const void *d, unsigned w, unsigned h, size_t p)
+{
+   (void)d; (void)w; (void)h; (void)p;
+}
+static void audio_cb(int16_t l, int16_t r) { (void)l; (void)r; }
+static size_t audio_batch_cb(const int16_t *d, size_t f) { (void)d; return f; }
+static void poll_cb(void) { }
+static int16_t state_cb(unsigned a, unsigned b, unsigned c, unsigned d)
+{
+   (void)a; (void)b; (void)c; (void)d;
+   return 0;
+}
+
+static void write_rom(const struct cpu_case *t)
+{
+   static unsigned char rom[0x10000];
+   unsigned i, c = 0;
+   FILE *f;
+   memset(rom, 0, sizeof(rom));
+   /* b 0x080000C0 */
+   rom[0] = 0x2E; rom[3] = 0xEA;
+   memcpy(rom + 0xA0, "CPUTEST     ZZZZ", 16);
+   rom[0xB2] = 0x96;
+   for (i = 0xA0; i < 0xBD; i++)
+      c -= rom[i];
+   rom[0xBD] = (unsigned char)(c - 0x19);
+   for (i = 0; i < t->words; i++)
+   {
+      rom[0xC0 + i * 4 + 0] = (unsigned char)(t->code[i]);
+      rom[0xC0 + i * 4 + 1] = (unsigned char)(t->code[i] >> 8);
+      rom[0xC0 + i * 4 + 2] = (unsigned char)(t->code[i] >> 16);
+      rom[0xC0 + i * 4 + 3] = (unsigned char)(t->code[i] >> 24);
+   }
+   f = fopen(ROM_PATH, "wb");
+   if (!f || fwrite(rom, 1, sizeof(rom), f) != sizeof(rom))
+      exit(2);
+   fclose(f);
+}
+
+static u32 ram_word(unsigned n)
+{
+   const unsigned char *m =
+      (const unsigned char*)retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+   m += n * 4;
+   return m[0] | (m[1] << 8) | (m[2] << 16) | ((u32)m[3] << 24);
+}
+
+static void run(const struct cpu_case *t)
+{
+   struct retro_game_info gi;
+   unsigned n;
+   u32 w0, w1;
+   int ok;
+
+   write_rom(t);
+   memset(&gi, 0, sizeof(gi));
+   gi.path = ROM_PATH;
+   retro_set_environment(env);
+   retro_set_video_refresh(video_cb);
+   retro_set_audio_sample(audio_cb);
+   retro_set_audio_sample_batch(audio_batch_cb);
+   retro_set_input_poll(poll_cb);
+   retro_set_input_state(state_cb);
+   retro_init();
+   if (!retro_load_game(&gi))
+   {
+      printf("FAIL load\n");
+      exit(2);
+   }
+   for (n = 0; n < t->frames; n++)
+      retro_run();
+   w0 = ram_word(0);
+   w1 = ram_word(1);
+   retro_unload_game();
+   retro_deinit();
+
+   if (t->counts)
+      ok = (w0 == 0 && w1 != 0);
+   else
+      ok = (w0 == t->expect[0] && w1 == t->expect[1]);
+   printf("%s %s (%s): %08x %08x\n", ok ? "ok  " : "FAIL", t->name,
+         use_drc ? "dynarec" : "interpreter", w0, w1);
+   if (!ok)
+      fails++;
+}
+
+int main(void)
+{
+   unsigned i;
+   for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+   {
+      use_drc = 0;
+      run(&cases[i]);
+#ifdef HAVE_DYNAREC
+      use_drc = 1;
+      run(&cases[i]);
+#endif
+   }
+   remove(ROM_PATH);
+   printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+   return fails ? 1 : 0;
+}

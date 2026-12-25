@@ -32,11 +32,31 @@ ifneq ($(SANITIZE),)
 TEST_CFLAGS += -fsanitize=$(SANITIZE) -fno-sanitize-recover=all
 endif
 
+# The CPU test also runs its programs on a dynarec when one is selected:
+# make cpu HAVE_DYNAREC=1 CPU_ARCH=<x86_32|arm|arm64|mips>, with TEST_CC
+# and TEST_RUN naming the cross compiler and the emulator to run it under.
+CPU_CFLAGS  := $(TEST_CFLAGS) -DMMAP_JIT_CACHE
+ifeq ($(HAVE_DYNAREC), 1)
+CPU_CFLAGS  += -DHAVE_DYNAREC
+endif
+ifeq ($(CPU_ARCH), arm)
+CPU_CFLAGS  += -DARM_ARCH
+else ifeq ($(CPU_ARCH), arm64)
+CPU_CFLAGS  += -DARM64_ARCH
+else ifeq ($(CPU_ARCH), mips)
+CPU_CFLAGS  += -DMIPS_ARCH
+else ifeq ($(CPU_ARCH), x86_32)
+CPU_CFLAGS  += -DX86_ARCH
+endif
+
 rtc_test: rtc_test.c $(SOURCES_C) $(SOURCES_CC) $(SOURCES_ASM)
 	$(RTC_CC) $(TEST_CFLAGS) $(INCFLAGS) -o $@ $^ -lm
 
 savestate_test: savestate_test.c $(SOURCES_C) $(SOURCES_CC) $(SOURCES_ASM)
 	$(TEST_CC) $(TEST_CFLAGS) $(INCFLAGS) -o $@ $^ -lm
+
+cpu_test: cpu_test.c $(SOURCES_C) $(SOURCES_CC) $(SOURCES_ASM)
+	$(TEST_CC) $(CPU_CFLAGS) $(INCFLAGS) -o $@ $^ -lm
 
 rtc: rtc_test
 	@for m in $(RTC_MODES); do echo "== $$m"; ./rtc_test $$m || exit 1; done
@@ -44,4 +64,7 @@ rtc: rtc_test
 savestate: savestate_test
 	./savestate_test
 
-.PHONY: rtc savestate
+cpu: cpu_test
+	$(TEST_RUN) ./cpu_test
+
+.PHONY: rtc savestate cpu

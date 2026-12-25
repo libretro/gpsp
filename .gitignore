@@ -13,3 +13,6 @@ tests/rtc_test.exe
 tests/rtc_test.gba
 tests/savestate_test
 tests/savestate_test.exe
+tests/cpu_test
+tests/cpu_test.exe
+tests/cpu_test.gba
