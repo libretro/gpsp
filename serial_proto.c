@@ -78,6 +78,8 @@ static union {
     u8 offset;                   // Current frame offset
     u8 hscnt;                    // Number of handshake tokens sent
     u8 kacnt;                    // Frames since the last keepalive
+    u8 unread;                   /* Packets the game may not have read (slave) */
+    u16 nonzero;                 /* The games drop packets that are all zeros */
     unsigned frcnt;              // Frame counter for events.
   } poke;
 
@@ -128,6 +130,14 @@ static union {
 #define SLAVE_IRQ_CYCLES_H  280064   // Aproximately every frame (16.66ms).
 #define MAX_FRAME_TIMEOUT      240   // After four seconds consider the peer gone.
 #define KEEPALIVE_FRAMES        60   // Tell our state at least once a second.
+
+/* A real master sends one packet per frame. The fake one is a bit faster, so
+ * that a slave can catch up after a network stall. The games can read as few
+ * as one packet per frame though, from a queue of 50, and stop with a link
+ * error once it is full. Let only a few packets run ahead of the frames, unless
+ * so many are queued here that some would end up dropped. */
+#define MAX_UNREAD_PACKETS       8
+#define MAX_LATE_PACKETS   (MAX_QPACK / 2)
 
 // Pokemon protocol constants
 #define MASTER_HANDSHAKE    0x8FFF
@@ -248,6 +258,18 @@ void serialpoke_master_send(void) {
   }
 }
 
+/* Whether the slave game has enough packets to read until the next frame. */
+static bool serialpoke_slave_ahead(void) {
+  u32 i;
+  if (serstate.poke.unread < MAX_UNREAD_PACKETS)
+    return false;
+  for (i = 0; i <= 3; i++)
+    if (i != netplay_client_id)
+      if (serstate.poke.peer[i].count > MAX_LATE_PACKETS)
+        return false;
+  return true;
+}
+
 void serialpoke_frame_update(void) {
   u32 i;
 
@@ -261,6 +283,10 @@ void serialpoke_frame_update(void) {
     serstate.poke.kacnt = 0;
     serialpoke_senddata(serstate.poke.peer[netplay_client_id].state, NULL);
   }
+
+  /* The game reads one packet per frame. */
+  if (serstate.poke.unread)
+    serstate.poke.unread--;
 
   for (i = 0; i <= 3; i++) {
     if (i != netplay_client_id)
@@ -317,6 +343,7 @@ bool serialpoke_update(unsigned cycles) {
         serstate.poke.checksum = 0;
         serstate.poke.offset = 0;
         serstate.poke.hscnt = 0;
+        serstate.poke.unread = 0;
 
         write_ioreg(REG_SIOMULTI0, MASTER_HANDSHAKE);
         for (i = 1; i <= 3; i++)
@@ -329,6 +356,10 @@ bool serialpoke_update(unsigned cycles) {
       }
       else if (serstate.poke.peer[netplay_client_id].state == STATE_CONNECTED) {
         u16 nw = read_ioreg(REG_SIOMLT_SEND);
+
+        /* No transfer: the word that is waiting must not count again below. */
+        if (serstate.poke.offset == 0 && serialpoke_slave_ahead())
+          return false;
 
         if (nw != SLAVE_HANDSHAKE)
           serstate.poke.hscnt = 0;
@@ -351,6 +382,7 @@ bool serialpoke_update(unsigned cycles) {
             SRPT_DEBUG_LOG("Client %d has %d pending packets\n", i, serstate.poke.peer[i].count);
           }
           serstate.poke.checksum = 0;
+          serstate.poke.nonzero = 0;
           serstate.poke.offset++;
         }
         else {
@@ -361,6 +393,7 @@ bool serialpoke_update(unsigned cycles) {
               u16 w = SERPOKE_FRAME(i)[serstate.poke.offset-1];
               write_ioreg(REG_SIOMULTI0 + i, w);
               serstate.poke.checksum += w;
+              serstate.poke.nonzero |= w;
             }
             else
               write_ioreg(REG_SIOMULTI0 + i, 0);
@@ -380,6 +413,8 @@ bool serialpoke_update(unsigned cycles) {
             }
 
             serstate.poke.offset = 0;
+            if (serstate.poke.nonzero && serstate.poke.unread < MAX_UNREAD_PACKETS)
+              serstate.poke.unread++;
             for (i = 0; i <= 3; i++) {
               if (serstate.poke.peer[i].recvd && serstate.poke.peer[i].count) {
                 serstate.poke.peer[i].head = (serstate.poke.peer[i].head + 1) & MAX_QPACK_MASK;
