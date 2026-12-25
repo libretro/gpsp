@@ -62,6 +62,9 @@ u8 *ram_translation_ptr = ram_translation_cache;
 #if defined(ARM_ARCH) || defined(ARM64_ARCH) || defined(X86_ARCH)
 extern u8 *ibtc_table[1024 * 2];
 #define ibtc_clear() memset(ibtc_table, 0, sizeof(ibtc_table))
+#elif defined(MIPS_ARCH)
+extern u32 ibtc_table[1024 * 2];
+#define ibtc_clear() memset(ibtc_table, 0, sizeof(ibtc_table))
 #else
 #define ibtc_clear()
 #endif
@@ -2799,20 +2802,6 @@ u8 function_cc *block_lookup_translate_##type(u32 pc)                         \
 
 block_lookup_translate_builder(arm);
 block_lookup_translate_builder(thumb);
-
-u8 function_cc *block_lookup_address_dual(u32 pc)
-{
-  u32 thumb = pc & 0x01;
-  if(thumb) {
-    pc &= ~1;
-    reg[REG_CPSR] |= 0x20;
-    return block_lookup_address_thumb(pc);
-  } else {
-    pc = (pc + 2) & ~0x03;
-    reg[REG_CPSR] &= ~0x20;
-    return block_lookup_address_arm(pc);
-  }
-}
 
 u8 function_cc *block_lookup_address_arm(u32 pc)
 {

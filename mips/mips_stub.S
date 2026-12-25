@@ -124,6 +124,7 @@ symbol:
 .equ SUPERVISOR_LR,       ((3 * (7 * 4)) + (6 * 4) + REGMODE_BASE)
 .equ FNPTRS_MEMOPS,       (REGMODE_BASE + 196)
 .equ FNPTRS_BASE,         (FNPTRS_MEMOPS + 960*2)
+.equ IBTC_OFF,            (FNPTRS_BASE + 12*4)
 
 #define reg_cycles        $17
 
@@ -294,27 +295,79 @@ return_to_main:
 
 # $4: GBA address to branch to
 
-defsymbl(mips_indirect_branch_arm)
+# A hit in the indirect branch target cache jumps straight to the translated
+# block, with the guest registers still in place. The cache maps a guest PC
+# and mode to a host address: 1024 entries of {key, address} after the
+# function pointers, keyed Thumb = pc | 1, ARM = (pc & ~3) | 2 (zero never
+# matches), cleared by flush_translation_cache_ram/rom.
+# Uses $1, $2, $5 and $6; the key waits in REG_SAVE across the C lookup.
+
+.macro ibtc_entry_addr
+  srl $6, $5, 12
+  xor $6, $6, $5                  # hash the key
+  andi $6, $6, 0x7FE              # 10 bit index, times two
+  sll $6, $6, 2                   # 8 byte entries
+  addu $6, $6, $16
+.endm
+
+.macro ibtc_branch target, targetid
+  ibtc_entry_addr
+  lw $1, IBTC_OFF($6)             # cached key
+  bne $1, $5, 9f                  # miss: look it up
+  lw $2, (IBTC_OFF + 4)($6)       # host address (delay slot)
+  jr $2
+  nop
+9:
+  sw $5, REG_SAVE($16)
   save_registers
-  cfncall block_lookup_address_arm, 1
+  cfncall \target, \targetid
   restore_registers
+  lw $5, REG_SAVE($16)
+  addiu $1, $2, 1
+  sltiu $1, $1, 2                 # failed lookups and bad targets
+  bne $1, $0, 8f                  # are not cached
+  nop
+  ibtc_entry_addr
+  sw $5, IBTC_OFF($6)
+  sw $2, (IBTC_OFF + 4)($6)
+8:
   jr $2                           # $2 = value returned
   nop
+.endm
+
+.macro ibtc_key_arm
+  srl $5, $4, 2
+  sll $5, $5, 2
+  ori $5, $5, 2
+.endm
+
+.macro ibtc_key_thumb
+  ori $5, $4, 1
+.endm
+
+defsymbl(mips_indirect_branch_arm)
+  ibtc_key_arm
+  ibtc_branch block_lookup_address_arm, 1
 
 defsymbl(mips_indirect_branch_thumb)
-  save_registers
-  cfncall block_lookup_address_thumb, 2
-  restore_registers
-  jr $2                           # $2 = value returned
-  nop
+  ibtc_key_thumb
+  ibtc_branch block_lookup_address_thumb, 2
 
 defsymbl(mips_indirect_branch_dual)
-  save_registers
-  cfncall block_lookup_address_dual, 3
-  nop
-  restore_registers
-  jr $2                           # $2 = value returned
-  nop
+  andi $1, $4, 1
+  bne $1, $0, 1f
+  lw $2, REG_CPSR($16)            # (delay slot)
+  addiu $4, $4, 2                 # two LSB are cleared after
+  addiu $1, $0, -33
+  and $2, $2, $1                  # going to ARM mode
+  sw $2, REG_CPSR($16)
+  ibtc_key_arm
+  ibtc_branch block_lookup_address_arm, 1
+1:
+  ori $2, $2, 0x20                # going to Thumb mode
+  sw $2, REG_CPSR($16)
+  ibtc_key_thumb
+  ibtc_branch block_lookup_address_thumb, 2
 
 
 # Enter mutable GBA VRAM through the interpreter. The generated VRAM stub puts
@@ -645,7 +698,7 @@ fnptrs:
   .long update_gba                     # 0
   .long block_lookup_address_arm       # 1
   .long block_lookup_address_thumb     # 2
-  .long block_lookup_address_dual      # 3
+  .long 0                              # 3 (unused)
   .long flush_translation_cache_ram    # 4
   .long set_cpu_mode                   # 5
   .long execute_spsr_restore_body      # 6
@@ -654,6 +707,8 @@ fnptrs:
   .long check_and_raise_interrupts     # 9
   .long execute_arm_vram               # 10
   .long execute_arm_block_user         # 11
+defobj(ibtc_table)
+  .space 0x2000   # 1024 entries of {key, host address}
 
 #if !defined(MMAP_JIT_CACHE)
 
