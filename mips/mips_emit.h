@@ -2384,6 +2384,28 @@ static void emit_pmemst_stub(
   mips_emit_xori(reg_temp, reg_temp, region);
   mips_emit_b(bne, reg_zero, reg_temp, st_phndlr_branch(memop_number));
 
+  if (region == 6 && size == 0) {
+    // A byte lands on both halves of a BG halfword and is ignored in OBJ
+    // memory, which starts at 0x14000 in the bitmap modes and 0x10000
+    // otherwise. reg_temp gets the 16KB block within the 128KB mirror.
+    u8 *bgblock, *objblock;
+    extract_bits(reg_temp, reg_a0, 14, 3);
+    mips_emit_sltiu(reg_rv, reg_temp, 4);
+    mips_emit_b_filler(bne, reg_rv, reg_zero, bgblock);
+    mips_emit_xori(reg_temp, reg_temp, 4);
+    mips_emit_b_filler(bne, reg_temp, reg_zero, objblock);
+    mips_emit_lui(reg_rv, (((u32)io_registers + 0x8000) >> 16));
+    mips_emit_lhu(reg_rv, reg_rv, ((u32)io_registers & 0xffff));  // DISPCNT
+    mips_emit_andi(reg_rv, reg_rv, 7);
+    mips_emit_sltiu(reg_rv, reg_rv, 3);
+    mips_emit_b(beq, reg_rv, reg_zero, 3);    // bitmap mode: go on
+    mips_emit_nop();
+    generate_branch_patch_conditional(objblock, translation_ptr);
+    mips_emit_jr(mips_reg_ra);
+    mips_emit_nop();
+    generate_branch_patch_conditional(bgblock, translation_ptr);
+  }
+
   mips_emit_lui(reg_rv, ((base_addr + 0x8000) >> 16));
 
   if (doubleaccess) {

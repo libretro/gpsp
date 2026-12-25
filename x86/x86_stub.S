@@ -307,6 +307,24 @@ execute_vram_common:
 ext_store_gpio8:              # No GPIO/RTC writes on byte or word access
 ext_store_gpio32:
 ext_store_backup16:           # Backup (flash) accessed via byte writes
+# Byte writes land on both halves of a BG halfword and are ignored in OBJ
+# memory, which starts at 0x14000 in the bitmap modes and 0x10000 otherwise.
+ext_store_vramtbl8:
+  mov %eax, %ecx
+  and $0x1FFFF, %ecx
+  cmp $0x10000, %ecx
+  jb ext_store_vram8
+  cmp $0x14000, %ecx
+  jae ext_store_ignore
+  mov IORAM_OFF(REG_BASE), %ecx       # DISPCNT
+  and $7, %ecx
+  cmp $3, %ecx
+  jae ext_store_vram8
+  ret
+
+.set ext_store_vramtbl16, ext_store_vram16
+.set ext_store_vramtbl32, ext_store_vram32
+
 # Byte writes to OAM are ignored
 .set ext_store_oamtbl8,  ext_store_ignore
 .set ext_store_oamtbl16, ext_store_oam16
@@ -661,7 +679,7 @@ return_to_main:
   ADDR_TYPE ext_store_iwram##asize        /* 0x03 IWRAM                    */;\
   ADDR_TYPE ext_store_io##asize           /* 0x04 I/O registers            */;\
   ADDR_TYPE ext_store_palette##asize      /* 0x05 Palette RAM              */;\
-  ADDR_TYPE ext_store_vram##asize         /* 0x06 VRAM                     */;\
+  ADDR_TYPE ext_store_vramtbl##asize      /* 0x06 VRAM                     */;\
   ADDR_TYPE ext_store_oamtbl##asize       /* 0x07 OAM RAM                  */;\
   ADDR_TYPE ext_store_gpio##asize         /* 0x08 gamepak (RTC or ignore)  */;\
   ADDR_TYPE ext_store_ignore              /* 0x09 gamepak, ignore          */;\

@@ -1879,8 +1879,13 @@ void function_cc write_gpio(u32 address, u32 value) {
       break;                                                                  \
                                                                               \
     case 0x06:                                                                \
-      /* VRAM */                                                              \
+      /* VRAM. A byte lands on both halves of a BG halfword and is ignored  \
+         in OBJ memory, which starts at 0x14000 in the bitmap modes and at  \
+         0x10000 otherwise. */                                               \
       address &= 0x1FFFF;                                                     \
+      if(type == 8 && address >=                                              \
+         (((read_ioreg(REG_DISPCNT) & 0x07) >= 3) ? 0x14000u : 0x10000u))     \
+        break;                                                                \
       if(address >= 0x18000)                                                  \
         address -= 0x8000;                                                    \
                                                                               \

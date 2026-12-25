@@ -228,6 +228,33 @@ static const u32 code_eeprom_store[] = {
    0xeafffffe, 0x03007f00,
 };
 
+/* A byte store lands on both halves of a BG halfword and is ignored in
+ * OBJ memory, which starts at 0x14000 in the bitmap modes and at 0x10000
+ * otherwise. Word 0 is the word at 0x06010000, word 1 mixes the words at
+ * 0x06014000 and 0x06013FFC.
+ *
+ *   ldr r1, =0x11223344;  mov r2, #0x77;  mov r4, #0x04000000
+ *   ldr r3, =0x06010000
+ *   mov r0, #0;  strh r0, [r4]            (mode 0)
+ *   str r1, [r3];  strb r2, [r3]
+ *   mov r0, #3;  strh r0, [r4]            (mode 3)
+ *   strb r2, [r3, #3];  ldr r0, [r3];  str r0, [r8]
+ *   ldr r3, =0x06014000;  str r1, [r3];  strb r2, [r3]
+ *   sub r3, r3, #4;  str r1, [r3]
+ *   mov r0, #0;  strh r0, [r4]            (mode 0)
+ *   strb r2, [r3];  add r3, r3, #4
+ *   ldr r0, [r3];  ldr r5, [r3, #-4];  eor r0, r0, r5, ror #8
+ *   str r0, [r8, #4]
+ * 1: b 1b */
+static const u32 code_obj_byte_store[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd06c, 0xe3a08402, 0xe59f1068, 0xe3a02077,
+   0xe3a04301, 0xe59f3060, 0xe3a00000, 0xe1c400b0, 0xe5831000, 0xe5c32000,
+   0xe3a00003, 0xe1c400b0, 0xe5c32003, 0xe5930000, 0xe5880000, 0xe59f303c,
+   0xe5831000, 0xe5c32000, 0xe2433004, 0xe5831000, 0xe3a00000, 0xe1c400b0,
+   0xe5c32000, 0xe2833004, 0xe5930000, 0xe5135004, 0xe0200465, 0xe5880004,
+   0xeafffffe, 0x03007f00, 0x11223344, 0x06010000, 0x06014000,
+};
+
 struct cpu_case
 {
    const char *name;
@@ -262,6 +289,8 @@ static const struct cpu_case cases[] = {
          0x11223344, 0x11223344),
    CASE("EEPROM region stores",       code_eeprom_store,  4, 0,
          0x00010000, 0x00010000),
+   CASE("byte stores to OBJ memory",  code_obj_byte_store, 4, 0,
+         0x77773344, 0x11223344 ^ 0x44112233),
    CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
    CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
    CASE("flags over a branch and an interrupt, ARM",

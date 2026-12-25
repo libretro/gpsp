@@ -702,6 +702,24 @@ ext_store_ioreg_u##store_type:                                               ;\
 ext_store_ignore:
   ret                                     // return
 
+// Byte writes land on both halves of a BG halfword and are ignored in OBJ
+// memory, which starts at 0x14000 in the bitmap modes and 0x10000 otherwise.
+ext_store_vram_tbl_u8:
+  and w3, w0, #0x1ffff
+  cmp w3, #0x10, lsl #12
+  b.lo ext_store_vram_u8
+  cmp w3, #0x14, lsl #12
+  b.hs ext_store_ignore
+  ldrh w3, [reg_base, #IOREG_OFF]         // DISPCNT
+  and w3, w3, #7
+  cmp w3, #3
+  b.hs ext_store_vram_u8
+  ret
+
+.set ext_store_vram_tbl_u16, ext_store_vram_u16
+.set ext_store_vram_tbl_u32, ext_store_vram_u32
+.set ext_store_vram_tbl_u32_safe, ext_store_vram_u32_safe
+
 // Byte writes to OAM are ignored
 .set ext_store_oam_tbl_u8,  ext_store_ignore
 .set ext_store_oam_tbl_u16, ext_store_oam_ram_u16
@@ -715,7 +733,7 @@ ext_store_ignore:
   .quad ext_store_iwram_u##store_type     /* 0x03: iwram                   */;\
   .quad ext_store_ioreg_u##store_type     /* 0x04: I/O regs                */;\
   .quad ext_store_palette_u##store_type   /* 0x05: palette RAM             */;\
-  .quad ext_store_vram_u##store_type      /* 0x06: vram                    */;\
+  .quad ext_store_vram_tbl_u##store_type  /* 0x06: vram                    */;\
   .quad ext_store_oam_tbl_u##store_type   /* 0x07: oam ram                 */;\
   .quad ext_store_u##store_type           /* 0x08: gamepak: ignore         */;\
   .quad ext_store_u##store_type           /* 0x09: gamepak: ignore         */;\
