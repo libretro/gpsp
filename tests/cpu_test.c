@@ -408,6 +408,22 @@ static const u32 code_irq_store[] = {
    0x34013401, 0x34013401, 0x420c0201, 0x4640d0fd, 0xe7fe6045,
 };
 
+/* Leaving GPIO mode through RCNT with SIOCNT already set up for
+ * multiplayer enters multiplayer mode: SIOCNT shows all units ready.
+ *
+ *   mov r8, #0x02000000;  ldr r9, =0x04000120
+ *   mov r0, #0x8000;  strh r0, [r9, #0x14]            (RCNT)
+ *   mov r0, #0x2000;  strh r0, [r9, #8]               (SIOCNT)
+ *   ldrh r1, [r9, #8];  str r1, [r8]
+ *   mov r0, #0;  strh r0, [r9, #0x14]
+ *   ldrh r1, [r9, #8];  str r1, [r8, #4]
+ * 1: b 1b */
+static const u32 code_rcnt_multi[] = {
+   0xe3a08402, 0xe59f9028, 0xe3a00902, 0xe1c901b4, 0xe3a00a02, 0xe1c900b8,
+   0xe1d910b8, 0xe5881000, 0xe3a00000, 0xe1c901b4, 0xe1d910b8, 0xe5881004,
+   0xeafffffe, 0x04000120,
+};
+
 struct cpu_case
 {
    const char *name;
@@ -455,6 +471,8 @@ static const struct cpu_case cases[] = {
    CASE("palette block stores under a fade", code_fade_block, 8, 2,
          0xf3ef, 0x7fcf),
    CASE("store that enables an interrupt", code_irq_store, 6, 0, 0, 0),
+   CASE("multiplayer mode through RCNT", code_rcnt_multi, 4, 0,
+         0x2000, 0x2008),
    CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
    CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
    CASE("flags over a branch and an interrupt, ARM",

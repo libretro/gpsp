@@ -74,9 +74,10 @@ uint16_t serial_mul_siocnt() {
 }
 
 cpu_alert_type write_rcnt(u16 value) {
+  u16 siocnt = read_ioreg(REG_SIOCNT);
   u16 oldval = read_ioreg(REG_RCNT);
-  u32 pvmode = get_serial_mode(oldval, read_ioreg(REG_RCNT));
-  u32 nwmode = get_serial_mode(value, read_ioreg(REG_RCNT));
+  u32 pvmode = get_serial_mode(siocnt, oldval);
+  u32 nwmode = get_serial_mode(siocnt, value);
 
   write_ioreg(REG_RCNT, value);
 
