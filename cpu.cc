@@ -580,7 +580,8 @@ static const u8 gba_header_logo[156] = {
   if(new_pc_region != pc_region)                                              \
   {                                                                           \
     pc_region = new_pc_region;                                                \
-    pc_address_block = memory_map_read[new_pc_region];                        \
+    /* (0x10000000 and up mirror what is below, as the map ends there) */     \
+    pc_address_block = memory_map_read[new_pc_region & 0x1FFF];               \
     touch_gamepak_page(pc_region);                                            \
                                                                               \
     if(!pc_address_block)                                                     \
@@ -892,9 +893,11 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
     /* The interpreter has already advanced PC for this instruction.          \
      * read_open* expects the current instruction PC, like dynarec stubs. */  \
     u32 _saved_pc = reg[REG_PC];                                              \
+    type _value;                                                              \
     reg[REG_PC] -= (reg[REG_CPSR] & 0x20) ? 2 : 4;                            \
-    dest = (type)(readfn)(_address);                                          \
+    _value = (type)(readfn)(_address);                                        \
     reg[REG_PC] = _saved_pc;                                                  \
+    dest = _value;  /* (it can be the PC) */                                  \
   }                                                                           \
   else                                                                        \
   {                                                                           \
@@ -939,9 +942,11 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
   {                                                                           \
     /* read_open* expects the current instruction PC, see fast_read_memory */ \
     u32 _saved_pc = reg[REG_PC];                                              \
+    u32 _value;                                                               \
     reg[REG_PC] -= (reg[REG_CPSR] & 0x20) ? 2 : 4;                            \
-    dest = read_memory32(_address);                                           \
+    _value = read_memory32(_address);                                         \
     reg[REG_PC] = _saved_pc;                                                  \
+    dest = _value;                                                            \
   }                                                                           \
 }                                                                             \
 
@@ -1570,7 +1575,7 @@ static u32 execute_arm_internal(u32 cycles, bool vram_only)
   u32 condition;
   u32 n_flag, z_flag, c_flag, v_flag;
   u32 pc_region = (reg[REG_PC] >> 15);
-  u8 *pc_address_block = memory_map_read[pc_region];
+  u8 *pc_address_block = memory_map_read[pc_region & 0x1FFF];
   u32 new_pc_region;
   s32 cycles_remaining;
   u32 update_ret;

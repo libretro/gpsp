@@ -424,6 +424,33 @@ static const u32 code_rcnt_multi[] = {
    0xeafffffe, 0x04000120,
 };
 
+/* A load into the PC jumps also when the memory map is not enough for it,
+ * here as the address is not aligned (the word is rotated).
+ *
+ *   mov r8, #0x02000000;  mov r1, #0
+ *   add r0, pc, #18 (tbl + 2);  ldr pc, [r0];  b 1f
+ * ok: mov r1, #1
+ * 1: str r1, [r8]
+ * 2: b 2b
+ * tbl: .word ok rotated by 16 */
+static const u32 code_load_pc[] = {
+   0xe3a08402, 0xe3a01000, 0xe28f0012, 0xe590f000, 0xea000000, 0xe3a01001,
+   0xe5881000, 0xeafffffe, 0x00d40800,
+};
+
+/* A jump past 0x0FFFFFFF stays in the memory map (interpreter only: the
+ * dynarecs have no block for such an address).
+ *
+ *   mov r8, #0x02000000
+ *   adr r0, hi;  orr r0, r0, #0x18000000;  bx r0
+ *   .word 0, 0
+ * hi: mov r1, #1;  str r1, [r8]
+ * 1: b 1b */
+static const u32 code_high_pc[] = {
+   0xe3a08402, 0xe28f000c, 0xe3800306, 0xe12fff10, 0x00000000, 0x00000000,
+   0xe3a01001, 0xe5881000, 0xeafffffe,
+};
+
 struct cpu_case
 {
    const char *name;
@@ -432,7 +459,8 @@ struct cpu_case
    unsigned frames;
    unsigned rom_size;
    int counts;        /* 0: expect[] exact; 1: word 0 == 0, word 1 != 0;
-                         2: expect[] are RGB565 pixels of the last frame */
+                         2: expect[] are RGB565 pixels of the last frame;
+                         3: like 0, without the dynarec */
    u32 expect[2];
 };
 
@@ -473,6 +501,8 @@ static const struct cpu_case cases[] = {
    CASE("store that enables an interrupt", code_irq_store, 6, 0, 0, 0),
    CASE("multiplayer mode through RCNT", code_rcnt_multi, 4, 0,
          0x2000, 0x2008),
+   CASE("unaligned load into the PC", code_load_pc,   4, 0, 1, 0),
+   CASE("jump past the memory map",   code_high_pc,   4, 3, 1, 0),
    CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
    CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
    CASE("flags over a branch and an interrupt, ARM",
@@ -644,6 +674,8 @@ int main(void)
       use_drc = 0;
       run(&cases[i]);
 #ifdef HAVE_DYNAREC
+      if (cases[i].counts == 3)
+         continue;
       use_drc = 1;
       run(&cases[i]);
 #endif
