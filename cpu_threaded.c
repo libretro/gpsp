@@ -349,6 +349,7 @@ void translate_icache_sync() {
       arm_conditional_block_header();                                         \
     }                                                                         \
   }                                                                           \
+  condition &= 0x0F;                                                          \
   emit_trace_arm_instruction(pc);                                             \
                                                                               \
   switch((opcode >> 20) & 0xFF)                                               \

@@ -13,6 +13,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include "libretro.h"
+#ifndef _WIN32
+#include <signal.h>
+#include <unistd.h>
+#endif
 
 typedef unsigned int u32;
 
@@ -134,6 +138,19 @@ static const u32 code_swap_open[] = {
    0x04000800,
 };
 
+/* An unconditional branch that follows another one, and is reached by a
+ * branch, still spends its cycles: a "b ." there lets the frame end.
+ *
+ *   ldr r8, =0x02000000;  mov r1, #0x2A;  str r1, [r8]
+ *   cmp r1, #0x2A;  beq done
+ *   b other
+ * done: b done
+ * other: b other */
+static const u32 code_branch_pair[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd01c, 0xe3a08402, 0xe3a0102a, 0xe5881000,
+   0xe351002a, 0x0a000000, 0xea000000, 0xeafffffe, 0xeafffffe, 0x03007f00,
+};
+
 struct cpu_case
 {
    const char *name;
@@ -152,6 +169,7 @@ static const struct cpu_case cases[] = {
    CASE("indirect branches",          code_indirect,      4, 0, 112, 80),
    CASE("swap on the open bus",       code_swap_open,     4, 0,
          0xe1432091, 0xfe),
+   CASE("branch after a branch",      code_branch_pair,   4, 0, 0x2A, 0),
    CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
    CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
    CASE("flags over a branch and an interrupt, ARM",
@@ -211,6 +229,18 @@ static int16_t state_cb(unsigned a, unsigned b, unsigned c, unsigned d)
    return 0;
 }
 
+#ifndef _WIN32
+/* A core that never returns from retro_run() fails the case. */
+static void stuck(int sig)
+{
+   static const char msg[] = "FAIL the core did not return\n";
+   (void)sig;
+   if (write(1, msg, sizeof(msg) - 1) < 0)
+      _exit(2);
+   _exit(1);
+}
+#endif
+
 static void write_rom(const struct cpu_case *t)
 {
    static unsigned char rom[0x10000];
@@ -267,8 +297,15 @@ static void run(const struct cpu_case *t)
       printf("FAIL load\n");
       exit(2);
    }
+#ifndef _WIN32
+   signal(SIGALRM, stuck);
+   alarm(120);
+#endif
    for (n = 0; n < t->frames; n++)
       retro_run();
+#ifndef _WIN32
+   alarm(0);
+#endif
    w0 = ram_word(0);
    w1 = ram_word(1);
    retro_unload_game();
@@ -280,6 +317,7 @@ static void run(const struct cpu_case *t)
       ok = (w0 == t->expect[0] && w1 == t->expect[1]);
    printf("%s %s (%s): %08x %08x\n", ok ? "ok  " : "FAIL", t->name,
          use_drc ? "dynarec" : "interpreter", w0, w1);
+   fflush(stdout);
    if (!ok)
       fails++;
 }
