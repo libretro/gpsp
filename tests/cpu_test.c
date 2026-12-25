@@ -88,6 +88,39 @@ static const u32 code_flags_thumb_irq[] = {
    0x03007fa0, 0x03007f00, 0x03007ffc, 0x04000200,
 };
 
+/* Indirect branches reach the current code of their target. Word 0 sums
+ * the results of 8 calls to a Thumb function in IWRAM, then 8 more after
+ * its first instruction is rewritten; word 1 sums 16 calls that alternate
+ * between two ARM functions through a table.
+ *
+ *   ldr r4, =0x03000100;  (copy "mov r0, #5; bx lr" from fn to [r4])
+ *   mov r5, #0;  mov r6, #8
+ * 1: add r0, r4, #1;  mov lr, pc;  bx r0
+ *   add r5, r5, r0;  subs r6, r6, #1;  bne 1b
+ *   ldr r1, =0x2009;  strh r1, [r4]       (now "mov r0, #9")
+ *   mov r6, #8
+ * 2: (same loop);  str r5, [r8]
+ *   mov r5, #0;  mov r6, #16
+ * 3: and r0, r6, #1;  adr r1, tbl;  ldr r0, [r1, r0, lsl #2]
+ *   mov lr, pc;  mov pc, r0
+ *   add r5, r5, r0;  subs r6, r6, #1;  bne 3b
+ *   str r5, [r8, #4]
+ * 4: b 4b
+ * fa: mov r0, #3;  bx lr
+ * fb: mov r0, #7;  bx lr
+ * tbl: .word fa, fb */
+static const u32 code_indirect[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd0ac, 0xe3a08402, 0xe59f40a8, 0xe28f009c,
+   0xe1d010b0, 0xe1c410b0, 0xe1d010b2, 0xe1c410b2, 0xe3a05000, 0xe3a06008,
+   0xe2840001, 0xe1a0e00f, 0xe12fff10, 0xe0855000, 0xe2566001, 0x1afffff9,
+   0xe59f1074, 0xe1c410b0, 0xe3a06008, 0xe2840001, 0xe1a0e00f, 0xe12fff10,
+   0xe0855000, 0xe2566001, 0x1afffff9, 0xe5885000, 0xe3a05000, 0xe3a06010,
+   0xe2060001, 0xe28f102c, 0xe7910100, 0xe1a0e00f, 0xe1a0f000, 0xe0855000,
+   0xe2566001, 0x1afffff7, 0xe5885004, 0xeafffffe, 0xe3a00003, 0xe12fff1e,
+   0xe3a00007, 0xe12fff1e, 0x08000160, 0x08000168, 0x47702005, 0x03007f00,
+   0x03000100, 0x00002009,
+};
+
 struct cpu_case
 {
    const char *name;
@@ -103,6 +136,7 @@ struct cpu_case
 
 static const struct cpu_case cases[] = {
    CASE("store to an ignored region", code_store_ignore,  4, 0, 2, 2),
+   CASE("indirect branches",          code_indirect,      4, 0, 112, 80),
    CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
    CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
    CASE("flags over a branch and an interrupt, ARM",

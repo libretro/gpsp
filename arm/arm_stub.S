@@ -78,6 +78,7 @@ _##symbol:
 #define RDMAP_OFF         0xD00
 #define IOREG_OFF        0x8D00
 #define PAL_CONV_OFF     0x9100
+#define IBTC_OFF         0x9500
 
 
 #if __ARM_ARCH >= 6
@@ -249,6 +250,47 @@ cheat_hook_builder(arm)
 cheat_hook_builder(thumb)
 
 
+@ Indirect branch target cache. Maps a guest PC and mode to the host address
+@ of its translated block, so indirect branches (returns, jump tables) reach
+@ it without calling the C block lookup. Keys: Thumb = pc | 1,
+@ ARM = (pc & ~3) | 2; zero never matches. The table is part of the reg_base
+@ block and is cleared by flush_translation_cache_ram/rom.
+@ Uses r1, r2 and lr, which are free at an indirect branch; the key stays in
+@ r2 across call_c_function.
+
+#define ibtc_entry_addr(dst)                                                 ;\
+  eor lr, r2, r2, lsr #12                 /* hash the key                  */;\
+  add dst, reg_base, #IBTC_OFF                                               ;\
+  mov lr, lr, lsl #21                                                        ;\
+  mov lr, lr, lsr #22                     /* 10 bit index                  */;\
+  add dst, dst, lr, lsl #3                /* 8 byte entries                */;\
+
+#define ibtc_lookup()                                                        ;\
+  ibtc_entry_addr(r1)                                                        ;\
+  ldr lr, [r1]                            /* cached key                    */;\
+  cmp lr, r2                                                                 ;\
+  bne 98f                                 /* miss, go slow path            */;\
+  ldr r0, [r1, #4]                        /* host block address            */;\
+  restore_flags()                                                            ;\
+  bx r0                                                                      ;\
+98:
+
+#define ibtc_fill()                                                          ;\
+  cmp r0, #0                              /* failed lookups and bad        */;\
+  cmnne r0, #1                            /* targets are not cached        */;\
+  beq 99f                                                                    ;\
+  ibtc_entry_addr(r1)                                                        ;\
+  str r2, [r1]                                                               ;\
+  str r0, [r1, #4]                                                           ;\
+99:
+
+#define ibtc_key_arm()                                                       ;\
+  bic r2, r0, #3                                                             ;\
+  orr r2, r2, #2                                                             ;\
+
+#define ibtc_key_thumb()                                                     ;\
+  orr r2, r0, #1                                                             ;\
+
 @ These are b stubs for performing indirect branches. They are not
 @ linked to and don't return, instead they link elsewhere.
 
@@ -257,13 +299,19 @@ cheat_hook_builder(thumb)
 
 defsymbl(arm_indirect_branch_arm)
   save_flags()
+  ibtc_key_arm()
+  ibtc_lookup()
   call_c_function(block_lookup_address_arm)
+  ibtc_fill()
   restore_flags()
   bx r0
 
 defsymbl(arm_indirect_branch_thumb)
   save_flags()
+  ibtc_key_thumb()
+  ibtc_lookup()
   call_c_function(block_lookup_address_thumb)
+  ibtc_fill()
   restore_flags()
   bx r0
 
@@ -272,7 +320,10 @@ defsymbl(arm_indirect_branch_dual_arm)
   tst r0, #0x01                           @ check lower bit
   bne 1f                                  @ if set going to Thumb mode
   add r0, #2                              @ two LSB are cleared after
+  ibtc_key_arm()
+  ibtc_lookup()
   call_c_function(block_lookup_address_arm)
+  ibtc_fill()
   restore_flags()
   bx r0                                   @ keep executing arm code
 1:
@@ -281,7 +332,10 @@ defsymbl(arm_indirect_branch_dual_arm)
   load_registers_thumb()                  @ load in Thumb registers
   orr r1, r1, #0x20                       @ set Thumb mode
   str r1, [reg_base, #REG_CPSR]           @ store flags
+  ibtc_key_thumb()
+  ibtc_lookup()
   call_c_function(block_lookup_address_thumb)
+  ibtc_fill()
   restore_flags()
   bx r0       
 .size arm_indirect_branch_dual_arm, .-arm_indirect_branch_dual_arm
@@ -290,7 +344,10 @@ defsymbl(arm_indirect_branch_dual_thumb)
   save_flags()
   tst r0, #0x01                           @ check lower bit
   beq 1f                                  @ if set going to ARM mode
+  ibtc_key_thumb()
+  ibtc_lookup()
   call_c_function(block_lookup_address_thumb)
+  ibtc_fill()
   restore_flags()
   bx r0                                   @ keep executing thumb code
 1:
@@ -300,7 +357,10 @@ defsymbl(arm_indirect_branch_dual_thumb)
   bic r1, r1, #0x20                       @ clear Thumb mode
   str r1, [reg_base, #REG_CPSR]           @ store flags
   add r0, #2                              @ two LSB are cleared after
+  ibtc_key_arm()
+  ibtc_lookup()
   call_c_function(block_lookup_address_arm)
+  ibtc_fill()
   restore_flags()
   bx r0
 .size arm_indirect_branch_dual_thumb, .-arm_indirect_branch_dual_thumb
@@ -991,6 +1051,8 @@ defsymbl(io_registers)
   .space 0x400
 defsymbl(palette_ram_converted)
   .space 0x400
+defsymbl(ibtc_table)
+  .space 0x2000   @ 1024 entries of {key, host address}
 
 @ Vita and 3DS (and of course mmap) map their own cache sections through some
 @ platform-speficic mechanisms.

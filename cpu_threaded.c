@@ -57,6 +57,15 @@ u8 *ram_translation_ptr = ram_translation_cache;
 
 #define RAM_CACHE_START_OFFSET 16
 
+#if defined(ARM_ARCH)
+/* Indirect branch target cache of the ARM stubs (see arm_stub.S): no entry
+   may outlive the translated code it points to. */
+extern u32 ibtc_table[1024 * 2];
+#define ibtc_clear() memset(ibtc_table, 0, sizeof(ibtc_table))
+#else
+#define ibtc_clear()
+#endif
+
 u32 iwram_code_min = ~0U;
 u32 iwram_code_max =  0U;
 u32 ewram_code_min = ~0U;
@@ -3502,6 +3511,7 @@ void init_bios_hooks(void)
 
 void flush_translation_cache_ram(void)
 {
+  ibtc_clear();
   /* Flushes RAM caches avoiding doing too much work (ie. wiping unused memory) */
   flush_ram_count++;
   /*printf("ram flush %d (pc %x), %x to %x, %x to %x\n",
@@ -3544,6 +3554,7 @@ void flush_translation_cache_ram(void)
 void flush_translation_cache_rom(void)
 {
   /* We flush the generated code except for everything below the watermark. */
+  ibtc_clear();
   last_rom_translation_ptr = &rom_translation_cache[rom_cache_watermark];
   rom_translation_ptr      = &rom_translation_cache[rom_cache_watermark];
 
@@ -3553,6 +3564,7 @@ void flush_translation_cache_rom(void)
 void init_dynarec_caches(void)
 {
   /* Initialize caches so that we can start initalizing the emitter. */
+  ibtc_clear();
   rom_translation_ptr = last_rom_translation_ptr = &rom_translation_cache[0];
   memset(rom_branch_hash, 0, sizeof(rom_branch_hash));
 
