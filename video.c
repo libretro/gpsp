@@ -72,8 +72,14 @@ typedef enum
   ((mode) == INDEX32 || (mode) == STACK32 || (mode) == RESOLVE)
 
 /* RESOLVE has the priority in bits 16-18 (4 where there is no object yet), and
- * objects that are for the object window have a flag. */
+ * objects that are for the object window have a flag.
+ *
+ * For mosaic, bits 12-13 have the priority of the last object that wrote the
+ * pixel, also if that was transparent and there is no other, and bit 15 tells
+ * whether it has mosaic. */
 #define RESOLVE_PRIO       0x00070000
+#define RESOLVE_LAST       0x00003000
+#define RESOLVE_MOSAIC     0x00008000
 #define RESOLVE_EMPTY      0x00040000
 #define RESOLVE_WINDOW     0x80000000
 
@@ -141,6 +147,7 @@ typedef struct {
 typedef struct {
   s32 obj_x, obj_y;
   s32 obj_w, obj_h;
+  s32 row;             /* The line of the object to draw, before any flip */
   u32 attr1, attr2;
   u32 px_comb;
   bool is_double;
@@ -170,7 +177,7 @@ typedef struct {
 typedef struct {
   u32 px_comb;         /* Bits for the index of all of them */
   u32 semitran;        /* and for semi-transparent ones */
-  u32 mosaic_mask;     /* The mosaic bit of attribute 0, if there is mosaic */
+  u32 mosv;            /* Lines since the last vertical mosaic step */
 } t_objstate;
 
 /* The area of an object, clipped to the lines of the screen */
@@ -226,11 +233,15 @@ static u8 obj_priority_list[5][160][128];
 static u8 obj_priority_count[5][160];
 static u8 obj_alpha_count[160];
 
-/* Lines where an object overlaps a previous one with a worse priority. The
- * objects of such a line are resolved into obj_line when it is drawn. */
+/* The objects of some lines are resolved into obj_line when the line is drawn:
+ * those where an object overlaps a previous one with a worse priority, and
+ * those with objects that have mosaic, if the mosaic register is set. */
 static u8 obj_resolve[160];
+static u8 obj_mosaic[160];
 static u32 obj_line[RESOLVE_MARGIN + 240 + RESOLVE_MARGIN];
 static bool obj_line_ready;
+/* The part of obj_line where each priority can be, in screen coordinates */
+static s32 obj_line_left[4], obj_line_right[4];
 
 /* Active layers, back to front. Bit 2 is set for objects. */
 static u32 layer_order[8];
@@ -301,6 +312,35 @@ SPECIALIZE void write_bg_pixel(
   }
 }
 
+/* Writes the same background pixel from x to end, for mosaic. What it looks
+ * like is worked out once. */
+SPECIALIZE void write_bg_run(
+  const pixmode mode, const int isbase,
+  void *dst, u32 x, u32 end, u32 pval, u32 attr, const t_palette *pal,
+  u32 backdrop)
+{
+  const u32 pix = (mode == FULLCOLOR) ? pal->color[pval] : (attr | pval);
+
+  if (!pval) {
+    if (isbase)
+      for (; x < end; x++) {
+        if (PIX_IS32(mode))
+          PIX32(dst, x) = backdrop;
+        else
+          PIX16(dst, x) = backdrop;
+      }
+    return;
+  }
+  for (; x < end; x++) {
+    if (mode == STACK32)
+      PIX32(dst, x) = STACK_PIXEL(pix, isbase ? backdrop : PIX32(dst, x));
+    else if (PIX_IS32(mode))
+      PIX32(dst, x) = pix;
+    else
+      PIX16(dst, x) = pix;
+  }
+}
+
 /* Same for an object. An object that covers another one replaces it.
  *
  * To resolve them, objects are written from the first to the last one. The one
@@ -317,8 +357,12 @@ SPECIALIZE void write_obj_pixel(const pixmode mode,
         if (!(attr & RESOLVE_WINDOW))
           PIX32(dst, x) = attr | pval;
       }
-      else if (current != RESOLVE_EMPTY)
-        PIX32(dst, x) = (current & 0xFFFF) | prio;
+      else if (current < RESOLVE_EMPTY)
+        PIX32(dst, x) = (current & 0xFFF) |
+          (attr & (RESOLVE_PRIO | RESOLVE_LAST | RESOLVE_MOSAIC));
+      else
+        PIX32(dst, x) = RESOLVE_EMPTY |
+          (attr & (RESOLVE_LAST | RESOLVE_MOSAIC));
     }
   }
   else if (pval) {
@@ -636,9 +680,9 @@ SPECIALIZE void render_text_mosaic(
       pval = tile_pixel(is8bpp, tile_ptr, pos.hoffset, (tile & 0x400) != 0);
     }
 
-    for (; start < stop; start++)
-      write_bg_pixel(mode, isbase, is8bpp, scanline, start, pval,
-                     px_comb | tilepal, subpal, backdrop);
+    write_bg_run(mode, isbase, scanline, start, stop, pval,
+                 px_comb | tilepal, subpal, backdrop);
+    start = stop;
 
     /* Continue from the next map block after the last tile */
     x += mosh;
@@ -655,14 +699,9 @@ SPECIALIZE void render_text_mosaic(
 /* Affine background rendering logic, from x to end.
  * wrap extends the background infinitely, otherwise transparent/backdrop fill
  * rotate indicates if there's any rotation (optimized version for no-rotation)
- * mosaic applies to horizontal mosaic (vertical is adjusted via affine ref)
- *
- * The mosaic counter avoids a division per pixel: mosh does not change within
- * the line but is not a constant, so compilers do not turn "x % mosh" into
- * something cheaper. */
+ * (vertical mosaic is adjusted via affine ref) */
 SPECIALIZE void render_affine_line(
-  const pixmode mode, const int isbase,
-  const int wrap, const int rotate, const int mosaic,
+  const pixmode mode, const int isbase, const int wrap, const int rotate,
   u32 layer, u32 x, u32 end, const u8 *map_base, u32 map_size,
   const u8 *tile_base, void *scanline, const t_palette *pal)
 {
@@ -679,9 +718,6 @@ SPECIALIZE void render_affine_line(
    * is the log2 of the tiles per row (from 16 to 128) */
   const u32 map_dim = 128 << map_size;
   const u32 map_pitch = map_size + 4;
-
-  const u32 mosh = (mosaic ? read_ioreg(REG_MOSAIC) & 0xF : 0) + 1;
-  u32 pval = 0, mctr = 0;
 
   if (!wrap) {
     /* Skip the pixels outside of the background, until we reach its edge */
@@ -712,6 +748,7 @@ SPECIALIZE void render_affine_line(
   for (; x < end; x++) {
     u32 pix_x = source_x >> 8;
     u32 pix_y = source_y >> 8;
+    u32 pval;
 
     if (wrap) {
       pix_x &= map_dim - 1;
@@ -720,18 +757,13 @@ SPECIALIZE void render_affine_line(
     else if (pix_x >= map_dim || (rotate && pix_y >= map_dim))
       break;
 
-    if (!mosaic || !mctr) {
-      /* Find the 8x8 tile in the map, then the 8 bit color within the tile */
-      if (rotate) {
-        u32 tile = map_base[(pix_x / 8) + ((pix_y / 8) << map_pitch)];
-        pval = tile_base[(tile << 6) | ((pix_y % 8) << 3) | (pix_x % 8)];
-      }
-      else
-        pval = tile_base[map_base[pix_x / 8] * 64 + (pix_x % 8)];
-      mctr = mosh;
+    /* Find the 8x8 tile in the map, then the 8 bit color within the tile */
+    if (rotate) {
+      u32 tile = map_base[(pix_x / 8) + ((pix_y / 8) << map_pitch)];
+      pval = tile_base[(tile << 6) | ((pix_y % 8) << 3) | (pix_x % 8)];
     }
-    if (mosaic)
-      mctr--;
+    else
+      pval = tile_base[map_base[pix_x / 8] * 64 + (pix_x % 8)];
 
     write_bg_pixel(mode, isbase, 1, scanline, x, pval, px_comb, pal, backdrop);
 
@@ -746,6 +778,50 @@ SPECIALIZE void render_affine_line(
     fill_backdrop(mode, x, end, scanline);
 }
 
+/* The same with horizontal mosaic. The first pixel of each step is seen in all
+ * of it, also when that is outside of the background. */
+SPECIALIZE void render_affine_mosaic(
+  const pixmode mode, const int isbase,
+  u32 layer, u32 start, u32 end, const u8 *map_base, u32 map_size,
+  const u8 *tile_base, void *scanline, const t_palette *pal)
+{
+  const u32 px_comb = (mode == FULLCOLOR) ? 0 : color_flags(layer);
+  const u32 backdrop = isbase ? BACKDROP(mode) : 0;
+  const bool wrap = (read_ioreg(REG_BGxCNT(layer)) & 0x2000) != 0;
+  const u32 map_dim = 128 << map_size;
+  const u32 map_pitch = map_size + 4;
+  const u32 mosh = (read_ioreg(REG_MOSAIC) & 0xF) + 1;
+  const s32 dx = (s16)read_ioreg(REG_BGxPA(layer));
+  const s32 dy = (s16)read_ioreg(REG_BGxPC(layer));
+  u32 x = start - start % mosh;     /* Steps count from the screen's border */
+  u32 source_x = affine_reference_x[layer - 2] + (x * dx);
+  u32 source_y = affine_reference_y[layer - 2] + (x * dy);
+
+  while (x < end) {
+    const u32 stop = MIN(x + mosh, end);
+    u32 pix_x = source_x >> 8;
+    u32 pix_y = source_y >> 8;
+    u32 pval = 0;
+
+    if (wrap) {
+      pix_x &= map_dim - 1;
+      pix_y &= map_dim - 1;
+    }
+    if (pix_x < map_dim && pix_y < map_dim) {
+      const u32 tile = map_base[(pix_x / 8) + ((pix_y / 8) << map_pitch)];
+      pval = tile_base[(tile << 6) | ((pix_y % 8) << 3) | (pix_x % 8)];
+    }
+
+    write_bg_run(mode, isbase, scanline, start, stop, pval,
+                 px_comb, pal, backdrop);
+    start = stop;
+
+    x += mosh;
+    source_x += dx * mosh;
+    source_y += dy * mosh;
+  }
+}
+
 /* Renders affine backgrounds. These differ substantially from non-affine
  * ones. Tile maps are byte arrays (instead of 16 bit), limiting the map to
  * 256 different tiles (with no flip bits and just one single 256 color pal). */
@@ -753,12 +829,12 @@ static void render_affine(const affine_render_function *renderers,
   u32 layer, u32 start, u32 end, void *scanline, const t_palette *pal)
 {
   u32 bg_control = read_ioreg(REG_BGxCNT(layer));
-  bool has_mosaic = (bg_control & 0x40) && (read_ioreg(REG_MOSAIC) & 0xFF);
+  bool has_mosaic = (bg_control & 0x40) && (read_ioreg(REG_MOSAIC) & 0xF);
   bool has_rotation = read_ioreg(REG_BGxPC(layer)) != 0;
 
-  u32 fidx = ((bg_control >> 11) & 0x4) |      /* Wraps around */
-             (has_rotation ? 0x2 : 0) |
-             (has_mosaic   ? 0x1 : 0);
+  u32 fidx = has_mosaic ? 4 :
+             ((bg_control >> 12) & 0x2) |      /* Wraps around */
+             (has_rotation ? 0x1 : 0);
 
   renderers[fidx](layer, start, end,
     &vram[((bg_control >> 8) & 0x1F) * 2048], (bg_control >> 14) & 0x03,
@@ -766,13 +842,22 @@ static void render_affine(const affine_render_function *renderers,
 }
 
 /* The renderers of tiled layers, for each mode as base layer and on top */
-#define affine_renderer(mode, base, wrap, rotate, mosaic)                     \
-static void affine_##mode##_##base##wrap##rotate##mosaic(                     \
+#define affine_renderer(mode, base, wrap, rotate)                             \
+static void affine_##mode##_##base##wrap##rotate(                             \
   u32 layer, u32 x, u32 end, const u8 *map_base, u32 map_size,                \
   const u8 *tile_base, void *scanline, const t_palette *pal)                  \
 {                                                                             \
-  render_affine_line(mode, base, wrap, rotate, mosaic, layer, x, end,         \
+  render_affine_line(mode, base, wrap, rotate, layer, x, end,                 \
                      map_base, map_size, tile_base, scanline, pal);           \
+}
+
+#define affine_mosaic_renderer(mode, base)                                    \
+static void affine_mosaic_##mode##_##base(                                    \
+  u32 layer, u32 x, u32 end, const u8 *map_base, u32 map_size,                \
+  const u8 *tile_base, void *scanline, const t_palette *pal)                  \
+{                                                                             \
+  render_affine_mosaic(mode, base, layer, x, end,                             \
+                       map_base, map_size, tile_base, scanline, pal);         \
 }
 
 #define text_renderer(name, mode, base, bpp8)                                 \
@@ -783,19 +868,15 @@ static void name##_##mode##_##base##bpp8(                                     \
 }
 
 #define tile_layer_renderers(mode, base)                                      \
-affine_renderer(mode, base, 0, 0, 0)                                          \
-affine_renderer(mode, base, 0, 0, 1)                                          \
-affine_renderer(mode, base, 0, 1, 0)                                          \
-affine_renderer(mode, base, 0, 1, 1)                                          \
-affine_renderer(mode, base, 1, 0, 0)                                          \
-affine_renderer(mode, base, 1, 0, 1)                                          \
-affine_renderer(mode, base, 1, 1, 0)                                          \
-affine_renderer(mode, base, 1, 1, 1)                                          \
-static const affine_render_function affine_##mode##_##base[8] = {             \
-  affine_##mode##_##base##000, affine_##mode##_##base##001,                   \
-  affine_##mode##_##base##010, affine_##mode##_##base##011,                   \
-  affine_##mode##_##base##100, affine_##mode##_##base##101,                   \
-  affine_##mode##_##base##110, affine_##mode##_##base##111                    \
+affine_renderer(mode, base, 0, 0)                                             \
+affine_renderer(mode, base, 0, 1)                                             \
+affine_renderer(mode, base, 1, 0)                                             \
+affine_renderer(mode, base, 1, 1)                                             \
+affine_mosaic_renderer(mode, base)                                            \
+static const affine_render_function affine_##mode##_##base[5] = {             \
+  affine_##mode##_##base##00, affine_##mode##_##base##01,                     \
+  affine_##mode##_##base##10, affine_##mode##_##base##11,                     \
+  affine_mosaic_##mode##_##base                                               \
 };                                                                            \
 text_renderer(text_fast,   mode, base, 0)                                     \
 text_renderer(text_fast,   mode, base, 1)                                     \
@@ -835,8 +916,7 @@ static const affine_render_function *const affine_renderers[4][2] = {
  * There's optimized versions for bitmaps without scaling / rotation. Only mode
  * 4 has a palette, so there are no indices for the others. */
 SPECIALIZE void render_bitmap(
-  const pixmode mode, const int video_mode,
-  const bm_rendmode rendmode, const int mosaic,
+  const pixmode mode, const int video_mode, const bm_rendmode rendmode,
   u32 start, u32 end, void *scanline, const t_palette *pal)
 {
   /* Bitmap size (not screen!) */
@@ -853,8 +933,7 @@ SPECIALIZE void render_bitmap(
     (video_mode >= 4) && (read_ioreg(REG_DISPCNT) & 0x10);
   const u8 *bitmap = &vram[second_frame ? 0xA000 : 0x0000];
   const u32 px_attr = (mode == FULLCOLOR) ? 0 : color_flags(2);
-  const u32 mosh = (mosaic ? read_ioreg(REG_MOSAIC) & 0xF : 0) + 1;
-  u32 val = 0, mctr = 0, cnt;
+  u32 cnt;
 
   /* The bitmap is out of the screen for this line. */
   if (rendmode != ROTATED && (source_y >> 8) >= height)
@@ -905,20 +984,12 @@ SPECIALIZE void render_bitmap(
         break;
     }
 
-    if (!mosaic || !mctr) {
-      if (video_mode == 4)
-        val = bitmap[pixel];
-      else
-        val = eswap16(((const u16*)bitmap)[pixel]);
-      mctr = mosh;
-    }
-    if (mosaic)
-      mctr--;
-
     if (video_mode == 4)
-      write_bg_pixel(mode, 0, 1, scanline, 0, val, px_attr, pal, 0);
-    else
+      write_bg_pixel(mode, 0, 1, scanline, 0, bitmap[pixel], px_attr, pal, 0);
+    else {
+      const u32 val = eswap16(((const u16*)bitmap)[pixel]);
       PIX16(scanline, 0) = convert_palette(val);
+    }
     scanline = PIX_AT(mode, scanline, 1);
 
     if (rendmode == BLIT)
@@ -930,28 +1001,68 @@ SPECIALIZE void render_bitmap(
   }
 }
 
-#define bitmap_renderer(mode, video_mode, rendmode, mosaic)                   \
-static void bitmap_##mode##_##video_mode##_##rendmode##mosaic(                \
+/* The same with horizontal mosaic, for any transformation. The first pixel of
+ * each step is seen in all of it, also when that is outside of the bitmap. */
+SPECIALIZE void render_bitmap_mosaic(
+  const pixmode mode, const int video_mode,
+  u32 start, u32 end, void *scanline, const t_palette *pal)
+{
+  const u32 width  = (video_mode == 5) ? 160 : 240;
+  const u32 height = (video_mode == 5) ? 128 : 160;
+  const bool second_frame =
+    (video_mode >= 4) && (read_ioreg(REG_DISPCNT) & 0x10);
+  const u8 *bitmap = &vram[second_frame ? 0xA000 : 0x0000];
+  const u32 px_attr = (mode == FULLCOLOR) ? 0 : color_flags(2);
+  const u32 mosh = (read_ioreg(REG_MOSAIC) & 0xF) + 1;
+  const s32 dx = (s16)read_ioreg(REG_BG2PA);
+  const s32 dy = (s16)read_ioreg(REG_BG2PC);
+  u32 x = start - start % mosh;     /* Steps count from the screen's border */
+  u32 source_x = affine_reference_x[0] + (x * dx);
+  u32 source_y = affine_reference_y[0] + (x * dy);
+
+  while (x < end) {
+    const u32 stop = MIN(x + mosh, end);
+
+    if ((source_x >> 8) < width && (source_y >> 8) < height) {
+      const u32 pixel = (source_y >> 8) * width + (source_x >> 8);
+      if (video_mode == 4)
+        write_bg_run(mode, 0, scanline, start, stop, bitmap[pixel],
+                     px_attr, pal, 0);
+      else {
+        const u32 val = eswap16(((const u16*)bitmap)[pixel]);
+        for (; start < stop; start++)
+          PIX16(scanline, start) = convert_palette(val);
+      }
+    }
+
+    start = stop;
+    x += mosh;
+    source_x += dx * mosh;
+    source_y += dy * mosh;
+  }
+}
+
+#define bitmap_renderer(mode, video_mode, rendmode)                           \
+static void bitmap_##mode##_##video_mode##_##rendmode(                        \
   u32 start, u32 end, void *scanline, const t_palette *pal)                   \
 {                                                                             \
-  render_bitmap(mode, video_mode, rendmode, mosaic,                           \
-                start, end, scanline, pal);                                   \
+  render_bitmap(mode, video_mode, rendmode, start, end, scanline, pal);       \
 }
 
 #define bitmap_layer_renderers(mode, video_mode)                              \
-bitmap_renderer(mode, video_mode, BLIT,    0)                                 \
-bitmap_renderer(mode, video_mode, SCALED,  0)                                 \
-bitmap_renderer(mode, video_mode, ROTATED, 0)                                 \
-bitmap_renderer(mode, video_mode, BLIT,    1)                                 \
-bitmap_renderer(mode, video_mode, SCALED,  1)                                 \
-bitmap_renderer(mode, video_mode, ROTATED, 1)                                 \
-static const bitmap_render_function bitmap_##mode##_##video_mode[2][3] = {    \
-  { bitmap_##mode##_##video_mode##_BLIT0,                                     \
-    bitmap_##mode##_##video_mode##_SCALED0,                                   \
-    bitmap_##mode##_##video_mode##_ROTATED0 },                                \
-  { bitmap_##mode##_##video_mode##_BLIT1,                                     \
-    bitmap_##mode##_##video_mode##_SCALED1,                                   \
-    bitmap_##mode##_##video_mode##_ROTATED1 }                                 \
+bitmap_renderer(mode, video_mode, BLIT)                                       \
+bitmap_renderer(mode, video_mode, SCALED)                                     \
+bitmap_renderer(mode, video_mode, ROTATED)                                    \
+static void bitmap_##mode##_##video_mode##_mosaic(                            \
+  u32 start, u32 end, void *scanline, const t_palette *pal)                   \
+{                                                                             \
+  render_bitmap_mosaic(mode, video_mode, start, end, scanline, pal);          \
+}                                                                             \
+static const bitmap_render_function bitmap_##mode##_##video_mode[4] = {       \
+  bitmap_##mode##_##video_mode##_BLIT,                                        \
+  bitmap_##mode##_##video_mode##_SCALED,                                      \
+  bitmap_##mode##_##video_mode##_ROTATED,                                     \
+  bitmap_##mode##_##video_mode##_mosaic                                       \
 };
 
 bitmap_layer_renderers(FULLCOLOR, 3)
@@ -1067,43 +1178,13 @@ SPECIALIZE void render_object(
                          tile_offset, attr, pal);
 }
 
-/* A slower version of the version above, that renders objects pixel by pixel.
- * This allows proper mosaic effects whenever necessary. */
-SPECIALIZE void render_object_mosaic(
-  const pixmode mode, const int is8bpp, const int hflip,
-  s32 delta_x, u32 cnt, void *dst, u32 base_tile_offset, u32 mosh,
-  u32 attr, const t_palette *pal)
-{
-  const s32 tile_size_off = hflip ? -TILE_SIZE(is8bpp) : TILE_SIZE(is8bpp);
-  u32 offx = 0, i;
-
-  if (mode != RESOLVE && delta_x < 0)
-    offx = -delta_x;      /* Left part is outside of the screen/window. */
-  else
-    dst = PIX_AT(mode, dst, delta_x);
-
-  while (cnt) {
-    const u32 tile_offset = base_tile_offset + (offx / 8) * tile_size_off;
-    const u32 run = MIN(mosh, cnt);
-    const u32 pval = tile_pixel(is8bpp,
-      &vram[0x10000 + (tile_offset & 0x7FFF)], offx, hflip);
-
-    if (pval || mode == RESOLVE)
-      for (i = 0; i < run; i++)
-        write_obj_pixel(mode, dst, i, pval, attr, pal);
-    dst = PIX_AT(mode, dst, run);
-    offx += run;
-    cnt -= run;
-  }
-}
-
 /* Renders an affine sprite row to screen.
  * They support 4bpp and 8bpp modes. 1D and 2D tile mapping modes.
  * Their render area is limited to their size (and optionally double size) */
 SPECIALIZE void render_affine_object(
-  const pixmode mode, const int is8bpp, const int mosaic, const int rotate,
+  const pixmode mode, const int is8bpp, const int rotate,
   const t_sprite *obji, const t_affp *affp, u32 start, u32 end, void *scanline,
-  u32 mosv, u32 mosh, u32 base_tile, u32 attr, const t_palette *pal)
+  u32 base_tile, u32 attr, const t_palette *pal)
 {
   const s32 dx = (s16)eswap16(affp->dx);
   const s32 dy = (s16)eswap16(affp->dy);
@@ -1121,13 +1202,8 @@ SPECIALIZE void render_affine_object(
   const u32 tile_pitch =
     obj1dmap ? (obj_dimw / 8) * TILE_SIZE(is8bpp) : 1024;
 
-  s32 vcount = read_ioreg(REG_VCOUNT);
-  u32 source_x, source_y, x, pval = 0, mctr = 0;
-  s32 y_delta;
-
-  if (mosaic)
-    vcount -= vcount % mosv;
-  y_delta = vcount - (obji->obj_y + obj_height / 2);
+  const s32 y_delta = obji->row - obj_height / 2;
+  u32 source_x, source_y, x;
 
   if (obji->obj_x < (s32)start)
     middle_x -= (start - obji->obj_x);
@@ -1155,31 +1231,26 @@ SPECIALIZE void render_affine_object(
   for (; x < end; x++) {
     u32 pixel_x = source_x >> 8;
     u32 pixel_y = source_y >> 8;
+    u32 row_offset, tile_offset, pval;
 
     /* Check if we run out of the sprite, then we can safely abort. */
     if (pixel_x >= obj_dimw || (rotate && pixel_y >= obj_dimh))
       return;
 
-    /* For mosaic, we "remember" the last looked up pixel. */
-    if (!mosaic || !mctr) {
-      const u32 row_offset =
-        base_tile +                               /* Character base */
-        (pixel_y / 8) * tile_pitch +              /* Skip vertical blocks */
-        (pixel_y % 8) * TILE_WIDTH(is8bpp);       /* Skip rows in the tile */
-      const u32 tile_offset = row_offset +
-        (pixel_x / 8) * TILE_SIZE(is8bpp);        /* Skip horizontal blocks */
+    row_offset =
+      base_tile +                               /* Character base */
+      (pixel_y / 8) * tile_pitch +              /* Skip vertical blocks */
+      (pixel_y % 8) * TILE_WIDTH(is8bpp);       /* Skip rows in the tile */
+    tile_offset = row_offset +
+      (pixel_x / 8) * TILE_SIZE(is8bpp);        /* Skip horizontal blocks */
 
-      if (is8bpp)
-        pval = vram[0x10000 + ((tile_offset + pixel_x % 8) & 0x7FFF)];
-      else {
-        /* Read two pixels at 4bpp */
-        pval = vram[0x10000 + ((tile_offset + (pixel_x % 8) / 2) & 0x7FFF)];
-        pval = (pixel_x & 1) ? pval >> 4 : pval & 0xF;
-      }
-      mctr = mosh;
+    if (is8bpp)
+      pval = vram[0x10000 + ((tile_offset + pixel_x % 8) & 0x7FFF)];
+    else {
+      /* Read two pixels at 4bpp */
+      pval = vram[0x10000 + ((tile_offset + (pixel_x % 8) / 2) & 0x7FFF)];
+      pval = (pixel_x & 1) ? pval >> 4 : pval & 0xF;
     }
-    if (mosaic)
-      mctr--;
 
     write_obj_pixel(mode, scanline, x, pval, attr, pal);
 
@@ -1195,16 +1266,13 @@ SPECIALIZE void render_affine_object(
  * Will calculate whether sprite has certain effects (flip, rotation ...) to
  * use an optimized renderer function. */
 SPECIALIZE void render_sprite(
-  const pixmode mode, const int is8bpp, const int mosaic,
+  const pixmode mode, const int is8bpp,
   const t_sprite *obji, bool is_affine,
   u32 start, u32 end, void *scanline, const t_palette *pal)
 {
   const bool obj1dmap = (read_ioreg(REG_DISPCNT) & 0x40) != 0;
   const u32 msk = is8bpp && !obj1dmap ? 0x3FE : 0x3FF;
   const u32 base_tile = (obji->attr2 & msk) * 32;
-
-  const u32 mosv = (mosaic ? (read_ioreg(REG_MOSAIC) >> 12) & 0xF : 0) + 1;
-  const u32 mosh = (mosaic ? (read_ioreg(REG_MOSAIC) >>  8) & 0xF : 0) + 1;
 
   /* Objects use the higher palette part (in 4bpp mode a sub-palette of it) */
   const u32 palnum = 0x100 | (is8bpp ? 0 : (obji->attr2 >> 8) & 0xF0);
@@ -1216,14 +1284,14 @@ SPECIALIZE void render_sprite(
     const t_affp *affp = &((const t_affp*)oam_ram)[(obji->attr1 >> 9) & 0x1F];
 
     if (mode == RESOLVE)
-      render_affine_object(mode, is8bpp, mosaic, 1, obji, affp,
-        start, end, scanline, mosv, mosh, base_tile, attr, pal);
+      render_affine_object(mode, is8bpp, 1, obji, affp,
+        start, end, scanline, base_tile, attr, pal);
     else if (affp->dy == 0)     /* No rotation happening (just scale) */
-      render_affine_object(mode, is8bpp, mosaic, 0, obji, affp,
-        start, end, scanline, mosv, mosh, base_tile, attr, pal);
+      render_affine_object(mode, is8bpp, 0, obji, affp,
+        start, end, scanline, base_tile, attr, pal);
     else                   /* Full rotation and scaling */
-      render_affine_object(mode, is8bpp, mosaic, 1, obji, affp,
-        start, end, scanline, mosv, mosh, base_tile, attr, pal);
+      render_affine_object(mode, is8bpp, 1, obji, affp,
+        start, end, scanline, base_tile, attr, pal);
   } else {
     /* Non-affine objects can be flipped on both edges. */
     const bool hflip = (obji->attr1 & 0x1000) != 0;
@@ -1232,14 +1300,12 @@ SPECIALIZE void render_sprite(
       obj1dmap ? (obji->obj_w / 8) * TILE_SIZE(is8bpp) : 1024;
 
     /* Calulate the vertical offset (row) to be displayed. */
-    u32 voffset = read_ioreg(REG_VCOUNT) - obji->obj_y;
+    u32 voffset = obji->row;
     u32 tile_offset, max_draw;
     s32 delta_x;
 
     if (vflip)
       voffset = obji->obj_h - 1 - voffset;
-    if (mosaic)
-      voffset -= voffset % mosv;
 
     /* Calculate the offset of the tile. */
     tile_offset =
@@ -1250,10 +1316,7 @@ SPECIALIZE void render_sprite(
       tile_offset += (obji->obj_w / 8 - 1) * TILE_SIZE(is8bpp);
 
     if (mode == RESOLVE) {
-      if (mosaic)
-        render_object_mosaic(mode, is8bpp, hflip, obji->obj_x, obji->obj_w,
-                             scanline, tile_offset, mosh, attr, pal);
-      else if (is8bpp)
+      if (is8bpp)
         render_object(mode, 1, hflip, obji->obj_x, obji->obj_w,
                       scanline, tile_offset, attr, pal);
       else
@@ -1270,21 +1333,12 @@ SPECIALIZE void render_sprite(
       max_draw = MIN(end - start, (u32)(obji->obj_w + delta_x));
 
     scanline = PIX_AT(mode, scanline, start);
-    if (mosaic && mosh > 1) {
-      if (hflip)
-        render_object_mosaic(mode, is8bpp, 1, delta_x, max_draw, scanline,
-                             tile_offset, mosh, attr, pal);
-      else
-        render_object_mosaic(mode, is8bpp, 0, delta_x, max_draw, scanline,
-                             tile_offset, mosh, attr, pal);
-    } else {
-      if (hflip)
-        render_object(mode, is8bpp, 1, delta_x, max_draw, scanline,
-                      tile_offset, attr, pal);
-      else
-        render_object(mode, is8bpp, 0, delta_x, max_draw, scanline,
-                      tile_offset, attr, pal);
-    }
+    if (hflip)
+      render_object(mode, is8bpp, 1, delta_x, max_draw, scanline,
+                    tile_offset, attr, pal);
+    else
+      render_object(mode, is8bpp, 0, delta_x, max_draw, scanline,
+                    tile_offset, attr, pal);
   }
 }
 
@@ -1296,8 +1350,9 @@ SPECIALIZE void read_obj_state(const pixmode mode, t_objstate *state)
    * is blending they are a 1st target too, so that one bit tells it for all. */
   state->semitran =
     ((read_ioreg(REG_BLDCNT) >> 6) & 0x03) == COL_EFFECT_BLEND ? 0xA00 : 0x800;
-  /* Some games enable mosaic but set it to size 0 (1), so ignore. */
-  state->mosaic_mask = (read_ioreg(REG_MOSAIC) & 0xFF00) ? 0x1000 : 0;
+  if (mode == RESOLVE)
+    state->mosv =
+      read_ioreg(REG_VCOUNT) % ((read_ioreg(REG_MOSAIC) >> 12) + 1);
 }
 
 /* Renders an object, which order_obj has put in the list for this line.
@@ -1333,6 +1388,7 @@ SPECIALIZE void render_obj(
   if (obji.obj_y > 160)
     obji.obj_y -= 256;
   obji.obj_h = obj_dim[1];
+  obji.row = read_ioreg(REG_VCOUNT) - obji.obj_y;
   obji.attr1 = attr1;
   obji.attr2 = eswap16(oamentry->attr2);
   obji.px_comb = state->px_comb;
@@ -1341,9 +1397,19 @@ SPECIALIZE void render_obj(
     obji.px_comb |= state->semitran;
 
   if (mode == RESOLVE) {
-    obji.px_comb |= ((obji.attr2 >> 10) & 0x03) << 16;
+    const u32 prio = (obji.attr2 >> 10) & 0x03;
+    const s32 left = obji.obj_x - RESOLVE_MARGIN;
+    obj_line_left[prio]  = MIN(obj_line_left[prio], left);
+    obj_line_right[prio] = MAX(obj_line_right[prio], left + obj_maxw);
+    obji.px_comb |= (prio << 16) | (prio << 12);
     if (obj_mode == OBJ_MOD_WINDOW)
       obji.px_comb |= RESOLVE_WINDOW;
+    else if (attr0 & 0x1000) {
+      /* The lines of a step are the first one, or the object's first one if
+       * that is within the step. */
+      obji.px_comb |= RESOLVE_MOSAIC;
+      obji.row = MAX(obji.row - (s32)state->mosv, 0);
+    }
   }
 
   if (mode == PIXCOPY)
@@ -1352,20 +1418,12 @@ SPECIALIZE void render_obj(
       &PIX16(scanline, GBA_SCREEN_PITCH), read_ioreg(REG_WINOUT) >> 8);
 
   if (mode == RESOLVE)
-    render_sprite(mode, (attr0 & 0x2000) != 0,
-                  (attr0 & state->mosaic_mask) != 0, &obji, is_affine,
+    render_sprite(mode, (attr0 & 0x2000) != 0, &obji, is_affine,
                   start, end, scanline, pal);
-  else if (attr0 & state->mosaic_mask) {
-    if (attr0 & 0x2000)
-      render_sprite(mode, 1, 1, &obji, is_affine, start, end, scanline, pal);
-    else
-      render_sprite(mode, 0, 1, &obji, is_affine, start, end, scanline, pal);
-  } else {
-    if (attr0 & 0x2000)
-      render_sprite(mode, 1, 0, &obji, is_affine, start, end, scanline, pal);
-    else
-      render_sprite(mode, 0, 0, &obji, is_affine, start, end, scanline, pal);
-  }
+  else if (attr0 & 0x2000)
+    render_sprite(mode, 1, &obji, is_affine, start, end, scanline, pal);
+  else
+    render_sprite(mode, 0, &obji, is_affine, start, end, scanline, pal);
 }
 
 /* Renders the objects of a line that have a given priority (back to front). */
@@ -1383,6 +1441,39 @@ SPECIALIZE void render_objs(
     render_obj(mode, objlist[objn], &state, start, end, scanline, pal);
 }
 
+/* Applies horizontal mosaic to the resolved line: a pixel stays until the next
+ * step, unless it or the one that is there does not have mosaic, or that one
+ * has a better priority. */
+static void mosaic_objs(u32 mosh)
+{
+  u32 held, i, x, end, next;
+  s32 left = 240, right = 0;
+
+  /* There are no objects out of this part, so nothing changes there */
+  for (i = 0; i < 4; i++) {
+    left  = MIN(left,  obj_line_left[i]);
+    right = MAX(right, obj_line_right[i]);
+  }
+  x    = MAX(left, 0);
+  end  = MIN(right, 240);
+  next = x - x % mosh;     /* Steps count from the screen's border */
+
+  while (x < end) {
+    u32 stop;
+    next += mosh;
+    stop = MIN(next, end);
+    held = obj_line[RESOLVE_MARGIN + x];
+    while (++x < stop) {
+      const u32 pix = obj_line[RESOLVE_MARGIN + x];
+      if (!(pix & held & RESOLVE_MOSAIC) ||
+          (pix & RESOLVE_LAST) < (held & RESOLVE_LAST))
+        held = pix;
+      else
+        obj_line[RESOLVE_MARGIN + x] = held;
+    }
+  }
+}
+
 /* Works out which object is seen in each pixel of the line, and with which
  * priority, from the objects of all priorities and those of the window. */
 static void resolve_objs(void)
@@ -1396,6 +1487,10 @@ static void resolve_objs(void)
     obj_line[i] = RESOLVE_EMPTY;
   for (i = 0; i < 5; i++)
     next[i] = 0;
+  for (i = 0; i < 4; i++) {
+    obj_line_left[i]  = 240;
+    obj_line_right[i] = 0;
+  }
 
   read_obj_state(RESOLVE, &state);
   for (;;) {
@@ -1414,6 +1509,13 @@ static void resolve_objs(void)
     render_obj(RESOLVE, obj_num, &state, RESOLVE_MARGIN, RESOLVE_MARGIN + 240,
                obj_line, FULL_PALETTE);
   }
+  if (obj_mosaic[vcount] && (read_ioreg(REG_MOSAIC) & 0x0F00)) {
+    const u32 mosh = ((read_ioreg(REG_MOSAIC) >> 8) & 0xF) + 1;
+    mosaic_objs(mosh);
+    /* A pixel can stay past the end of its object */
+    for (i = 0; i < 4; i++)
+      obj_line_right[i] += mosh - 1;
+  }
   obj_line_ready = true;
 }
 
@@ -1421,6 +1523,8 @@ static void resolve_objs(void)
 SPECIALIZE void render_resolved_objs(const pixmode mode,
   u32 priority, u32 x, u32 end, void *scanline, const t_palette *pal)
 {
+  x   = MAX((s32)x, obj_line_left[priority]);
+  end = MAX(MIN((s32)end, obj_line_right[priority]), 0);
   for (; x < end; x++) {
     const u32 pix = obj_line[RESOLVE_MARGIN + x];
     if ((pix >> 16) == priority)
@@ -1464,10 +1568,13 @@ static const tile_render_function objs_renderers[2][4] = {
 static void render_objs_layer(
   pixmode mode, u32 priority, u32 start, u32 end, void *scanline)
 {
-  const u32 resolve = obj_resolve[read_ioreg(REG_VCOUNT)];
+  const u32 vcount = read_ioreg(REG_VCOUNT);
+  /* Some games enable mosaic but set it to size 0 (1), so ignore. */
+  const bool resolve = obj_resolve[vcount] ||
+    (obj_mosaic[vcount] && (read_ioreg(REG_MOSAIC) & 0xFF00));
   if (resolve && !obj_line_ready)
     resolve_objs();
-  objs_renderers[resolve][mode](
+  objs_renderers[resolve ? 1 : 0][mode](
     priority, start, end, scanline, FULL_PALETTE);
 }
 
@@ -1489,6 +1596,7 @@ static void order_obj(u32 video_mode)
 
   box_count[0] = box_count[1] = box_count[2] = 0;
   memset(obj_resolve, 0, sizeof(obj_resolve));
+  memset(obj_mosaic, 0, sizeof(obj_mosaic));
   memset(obj_priority_count, 0, sizeof(obj_priority_count));
   memset(obj_alpha_count, 0, sizeof(obj_alpha_count));
   memset(rend_cycles, 0, sizeof(rend_cycles));
@@ -1570,6 +1678,8 @@ static void order_obj(u32 video_mode)
         rend_cycles[row] = row_cycles + cycles;
         obj_priority_list[priority][row][cnt] = obj_num;
         obj_priority_count[priority][row] = cnt + 1;
+        if ((attr0 & 0x1000) && obj_mode != OBJ_MOD_WINDOW)
+          obj_mosaic[row] = 1;
         /* Mark the row as having semi-transparent objects */
         if (obj_mode == OBJ_MOD_SEMITRAN)
           obj_alpha_count[row] = 1;
@@ -1601,7 +1711,8 @@ static void order_layers(u32 layer_flags, u32 vcnt)
         layer_order[count++] = lnum;
 
     if ((layer_flags & 0x10) &&
-        (obj_priority_count[priority][vcnt] || obj_resolve[vcnt]))
+        (obj_priority_count[priority][vcnt] || obj_resolve[vcnt] ||
+         obj_mosaic[vcnt]))
       layer_order[count++] = priority | 0x04;
   }
   layer_count = count;
@@ -1815,15 +1926,14 @@ SPECIALIZE void render_bitmap_layers(
     else if (enable_flags & 0x04) {
       const bool blends = has_trans_obj || (bldcnt & 0x04);
       const bool mosaic = (read_ioreg(REG_BG2CNT) & 0x40) &&
-                          (read_ioreg(REG_MOSAIC) & 0xFF);
+                          (read_ioreg(REG_MOSAIC) & 0xF);
       const bm_rendmode rendmode =
         read_ioreg(REG_BG2PC)          ? ROTATED :
         read_ioreg(REG_BG2PA) == 0x100 ? BLIT : SCALED;
       const bitmap_render_function *rd =
-        (bgmode == STACK32 && !blends) ? bitmap_INDEX32_4[0] : renderers;
+        (bgmode == STACK32 && !blends) ? bitmap_INDEX32_4 : renderers;
 
-      rd[(mosaic ? 3 : 0) + rendmode](
-        start, end, scanline, FULL_PALETTE);
+      rd[mosaic ? 3 : rendmode](start, end, scanline, FULL_PALETTE);
     }
   }
 }
@@ -1839,8 +1949,8 @@ static void bitmap_layers_##name(                                             \
 {                                                                             \
   const u32 video_mode = read_ioreg(REG_DISPCNT) & 0x07;                      \
   const bitmap_render_function *renderers =                                   \
-    (bgmode != FULLCOLOR || video_mode == 4) ? bitmap_##bgmode##_4[0] :       \
-    (video_mode == 3) ? bitmap_FULLCOLOR_3[0] : bitmap_FULLCOLOR_5[0];        \
+    (bgmode != FULLCOLOR || video_mode == 4) ? bitmap_##bgmode##_4 :          \
+    (video_mode == 3) ? bitmap_FULLCOLOR_3 : bitmap_FULLCOLOR_5;              \
   render_bitmap_layers(bgmode, objmode, renderers,                            \
                        start, end, scanline, enable_flags);                   \
 }

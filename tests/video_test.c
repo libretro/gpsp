@@ -1,5 +1,5 @@
-/* Test of the renderer (video.c) on its own: random scenes with text
- * backgrounds and objects are compared with a model that works out each pixel
+/* Test of the renderer (video.c) on its own: random scenes with backgrounds of
+ * all modes and objects are compared with a model that works out each pixel
  * by itself, from the rules of the hardware.
  *
  * The scenes also have settings that make the renderer work in another way but
@@ -12,7 +12,7 @@
 #include <string.h>
 #include "common.h"
 
-#define SCENES 1500
+#define SCENES 400      /* Of each kind */
 
 /* What video.c takes from the rest of the core */
 u8 vram[1024 * 96];
@@ -81,6 +81,74 @@ static u32 bg_pixel(u32 bg, u32 x, u32 y)
    return (color && !is8bpp) ? color + (tile >> 12) * 16 : color;
 }
 
+/* The position in an affine background or bitmap that a pixel shows */
+static void affine_pixel(u32 bg, u32 x, u32 y, s32 *px, s32 *py)
+{
+   u32 cnt    = read_ioreg(REG_BGxCNT(bg));
+   u32 mosaic = (cnt & 0x40) ? read_ioreg(REG_MOSAIC) : 0;
+   u32 at     = REG_BG2X_L + (bg - 2) * 8;
+   s32 refx   = (s32)(read_ioreg32(at) << 4) >> 4;
+   s32 refy   = (s32)(read_ioreg32(at + 2) << 4) >> 4;
+
+   x -= x % ((mosaic & 0xF) + 1);
+   y -= y % (((mosaic >> 4) & 0xF) + 1);
+   *px = (refx + (s16)read_ioreg(REG_BGxPA(bg)) * (s32)x +
+                 (s16)read_ioreg(REG_BGxPB(bg)) * (s32)y) >> 8;
+   *py = (refy + (s16)read_ioreg(REG_BGxPC(bg)) * (s32)x +
+                 (s16)read_ioreg(REG_BGxPD(bg)) * (s32)y) >> 8;
+}
+
+/* The palette index of an affine background, 0 if transparent */
+static u32 affine_bg_pixel(u32 bg, u32 x, u32 y)
+{
+   u32 cnt  = read_ioreg(REG_BGxCNT(bg));
+   s32 size = 128 << (cnt >> 14);
+   u32 tile;
+   s32 px, py;
+
+   affine_pixel(bg, x, y, &px, &py);
+   if (cnt & 0x2000)
+   {
+      px &= size - 1;
+      py &= size - 1;
+   }
+   if (px < 0 || py < 0 || px >= size || py >= size)
+      return 0;
+   tile = vram[((cnt >> 8) & 0x1F) * 0x800 + (py / 8) * (size / 8) + px / 8];
+   return vram[((cnt >> 2) & 3) * 0x4000 + tile * 64 + (py % 8) * 8 + px % 8];
+}
+
+/* The color of a bitmap, -1 if transparent */
+static s32 bitmap_pixel(u32 mode, u32 x, u32 y)
+{
+   s32 w = (mode == 5) ? 160 : 240, h = (mode == 5) ? 128 : 160;
+   u32 base = (mode != 3 && (read_ioreg(REG_DISPCNT) & 0x10)) ? 0xA000 : 0;
+   s32 px, py;
+   u32 val;
+
+   affine_pixel(2, x, y, &px, &py);
+   if (px < 0 || py < 0 || px >= w || py >= h)
+      return -1;
+   if (mode == 4)
+   {
+      val = vram[base + py * w + px];
+      return val ? palette_ram_converted[val] : -1;
+   }
+   val = vram16(base + (py * w + px) * 2);
+   return (u16)convert_palette(val);
+}
+
+/* The color of a background, -1 if transparent */
+static s32 layer_color(u32 bg, u32 x, u32 y)
+{
+   u32 mode = read_ioreg(REG_DISPCNT) & 7;
+   u32 color;
+   if (mode >= 3)
+      return bitmap_pixel(mode, x, y);
+   color = (mode && bg >= 2) ? affine_bg_pixel(bg, x, y) : bg_pixel(bg, x, y);
+   return color ? palette_ram_converted[color] : -1;
+}
+
 /* What an object has at a pixel: -1 if it does not get there, 0 if it is
  * transparent there */
 static int obj_pixel(const u16 *attr, s32 x, s32 y)
@@ -97,6 +165,17 @@ static int obj_pixel(const u16 *attr, s32 x, s32 y)
    s32 top    = (a0 & 0xFF) > 160 ? (s32)(a0 & 0xFF) - 256 : (s32)(a0 & 0xFF);
    int is8bpp = (a0 & 0x2000) != 0;
    u32 at, color;
+
+   /* Vertical mosaic shows the first line of the step, or of the object */
+   if ((a0 & 0x1000) && ((a0 >> 10) & 3) != 2 && y >= top)
+   {
+      s32 bottom = top + h * ((a0 & 0x300) == 0x300 ? 2 : 1);
+      if (y >= bottom)
+         return -1;
+      y -= y % ((read_ioreg(REG_MOSAIC) >> 12) + 1);
+      if (y < top)
+         y = top;
+   }
 
    x -= left;
    y -= top;
@@ -136,10 +215,18 @@ static int obj_pixel(const u16 *attr, s32 x, s32 y)
    return 256 + color + (is8bpp ? 0 : (a2 >> 12) * 16);
 }
 
-/* The color of a pixel, with all layers */
-static u16 model_pixel(u32 x, u32 y)
+/* The object that is seen in a pixel, by its color or 0, and what is there of
+ * the last one that counted: its priority and whether it has mosaic. */
+struct obj_seen
 {
-   u32 obj_color = 0, obj_prio = 4, prio, i;
+   u32 color, prio, mosaic;
+};
+
+static struct obj_seen seen_obj(u32 x, u32 y)
+{
+   struct obj_seen seen = { 0, 0, 0 };
+   u32 bitmap = (read_ioreg(REG_DISPCNT) & 7) >= 3;
+   u32 i;
 
    /* The first object with the best priority is seen. If it is a transparent
     * pixel what has the best priority, then it is seen with that priority the
@@ -147,48 +234,61 @@ static u16 model_pixel(u32 x, u32 y)
    for (i = 0; i < 128; i++)
    {
       const u16 *attr = &oam_ram[i * 4];
-      u32 a0 = eswap16(attr[0]);
+      u32 a0 = eswap16(attr[0]), a2 = eswap16(attr[2]);
+      u32 prio = (a2 >> 10) & 3, window = ((a0 >> 10) & 3) == 2;
       int color;
-      if ((a0 & 0x300) == 0x200)
+      if ((a0 & 0x300) == 0x200 || (bitmap && !(a2 & 0x200)))
          continue;
       color = obj_pixel(attr, x, y);
-      prio  = (eswap16(attr[2]) >> 10) & 3;
-      if (color < 0 || (obj_color && prio >= obj_prio))
+      if (color < 0 || (color > 0 && window) ||
+            (seen.color && prio >= seen.prio))
          continue;
       if (color > 0)
-      {
-         if (((a0 >> 10) & 3) == 2)       /* It is for the window */
-            continue;
-         obj_color = color;
-      }
-      obj_prio = prio;
+         seen.color = color;
+      seen.prio   = prio;
+      seen.mosaic = !window && (a0 & 0x1000);
    }
-
-   for (prio = 0; prio < 4; prio++)
-   {
-      if (obj_color && obj_prio == prio)
-         return palette_ram_converted[obj_color];
-      for (i = 0; i < 4; i++)
-      {
-         u32 color;
-         if (!(read_ioreg(REG_DISPCNT) & (0x100 << i)) ||
-               (read_ioreg(REG_BGxCNT(i)) & 3) != prio)
-            continue;
-         color = bg_pixel(i, x, y);
-         if (color)
-            return palette_ram_converted[color];
-      }
-   }
-   return palette_ram_converted[0];
+   return seen;
 }
 
-static void random_scene(u32 objs)
+/* The colors of a line, with all layers */
+static void model_line(u32 y, u16 *line)
+{
+   static const u8 layers[] = { 0xF, 0x7, 0xC, 0x4, 0x4, 0x4 };
+   u32 dispcnt = read_ioreg(REG_DISPCNT);
+   u32 bgs     = (dispcnt >> 8) & layers[dispcnt & 7];
+   u32 mosh    = ((read_ioreg(REG_MOSAIC) >> 8) & 0xF) + 1;
+   struct obj_seen held = { 0, 0, 0 };
+   u32 x, prio, i;
+
+   for (x = 0; x < GBA_SCREEN_WIDTH; x++)
+   {
+      struct obj_seen obj = seen_obj(x, y);
+      s32 color = -1;
+
+      /* Mosaic applies to the line of objects, not to each of them */
+      if (x % mosh == 0 || !obj.mosaic || !held.mosaic || obj.prio < held.prio)
+         held = obj;
+
+      for (prio = 0; prio < 4 && color < 0; prio++)
+      {
+         if (held.color && held.prio == prio)
+            color = palette_ram_converted[held.color];
+         for (i = 0; i < 4 && color < 0; i++)
+            if ((bgs & (1 << i)) && (read_ioreg(REG_BGxCNT(i)) & 3) == prio)
+               color = layer_color(i, x, y);
+      }
+      line[x] = (color < 0) ? palette_ram_converted[0] : color;
+   }
+}
+
+static void random_scene(u32 mode, u32 objs)
 {
    u32 i, off;
 
    /* Every index has a color of its own */
    for (i = 0; i < 512; i++)
-      palette_ram_converted[i] = (u16)(i * 73 + 5);
+      palette_ram_converted[i] = (u16)(i * 61 + 5);
    for (i = 0; i < 16; i++)
       ((u8*)&reg[PAL_UPDATED])[i] = 1;
 
@@ -200,19 +300,40 @@ static void random_scene(u32 objs)
    for (i = 0; i < 4; i++)
    {
       /* The map is anywhere in the first 64KB, with any tile numbers */
-      write_ioreg(REG_BGxCNT(i), (rnd(0x10000) & 0xC0CF) | (rnd(29) << 8));
+      u32 cnt = (rnd(0x10000) & 0xC0CF) | (rnd(29) << 8);
+      if (i >= 2 && mode)
+         cnt = (rnd(0x10000) & 0xE0CF) | (rnd(24) << 8);
+      write_ioreg(REG_BGxCNT(i), cnt);
       write_ioreg(REG_BGxHOFS(i), rnd(512));
       write_ioreg(REG_BGxVOFS(i), rnd(512));
    }
-   write_ioreg(REG_MOSAIC, rnd(256));
+   for (i = 2; i < 4; i++)
+   {
+      /* It starts near the border of the screen, mostly */
+      u32 at = REG_BG2X_L + (i - 2) * 8;
+      u32 x  = (rnd(256) - 64) * 256 + rnd(256);
+      u32 y  = (rnd(256) - 64) * 256 + rnd(256);
+      u32 rotate = rnd(2);
+      write_ioreg(at,     x & 0xFFFF);
+      write_ioreg(at + 1, (x >> 16) & 0xFFF);
+      write_ioreg(at + 2, y & 0xFFFF);
+      write_ioreg(at + 3, (y >> 16) & 0xFFF);
+      write_ioreg(REG_BGxPA(i), rnd(3) ? (rnd(1024) - 512) & 0xFFFF : 0x100);
+      write_ioreg(REG_BGxPB(i), rotate ? (rnd(512) - 256) & 0xFFFF : 0);
+      write_ioreg(REG_BGxPC(i), rotate ? (rnd(512) - 256) & 0xFFFF : 0);
+      write_ioreg(REG_BGxPD(i), rnd(3) ? (rnd(1024) - 512) & 0xFFFF : 0x100);
+   }
+   write_ioreg(REG_MOSAIC, rnd(0x10000) & (rnd(4) ? 0xFFFF : 0xF0F0));
 
    off = rnd(5);     /* A layer that is off, for the effects */
-   write_ioreg(REG_DISPCNT, (0x0F40 & ~(0x100 << off)) | (objs ? 0x1000 : 0));
+   write_ioreg(REG_DISPCNT, (0x0F40 & ~(0x100 << off)) | (objs ? 0x1000 : 0) |
+         mode | (mode >= 4 ? rnd(2) << 4 : 0));
 
    for (i = 0; i < 128; i++)
    {
-      u32 mode = rnd(4) ? 0 : 1 + rnd(2);
-      u32 a0 = rnd(256) | (mode << 10) | (rnd(2) << 13) | (rnd(3) << 14);
+      u32 kind = rnd(4) ? 0 : 1 + rnd(2);
+      u32 a0 = rnd(256) | (kind << 10) | ((rnd(3) == 0) << 12) |
+         (rnd(2) << 13) | (rnd(3) << 14);
       if (!rnd(4))
          a0 |= 0x100 | (rnd(2) << 9);
       if (i >= objs)
@@ -251,7 +372,9 @@ static void random_scene(u32 objs)
 
 static int check_scene(const char *what, u32 scene)
 {
+   static u16 line[GBA_SCREEN_WIDTH];
    u32 x, y;
+   video_reload_counters();
    for (y = 0; y < GBA_SCREEN_HEIGHT; y++)
    {
       write_ioreg(REG_VCOUNT, y);
@@ -261,9 +384,10 @@ static int check_scene(const char *what, u32 scene)
    for (y = scene % 13; y < GBA_SCREEN_HEIGHT; y += 13)
    {
       write_ioreg(REG_VCOUNT, y);
+      model_line(y, line);
       for (x = 0; x < GBA_SCREEN_WIDTH; x++)
       {
-         u16 want = model_pixel(x, y);
+         u16 want = line[x];
          u16 got  = screen[y * GBA_SCREEN_PITCH + x];
          if (got != want)
          {
@@ -278,10 +402,16 @@ static int check_scene(const char *what, u32 scene)
 
 int main(void)
 {
-   static const struct { const char *name; u32 objs; } tests[] = {
-      { "backgrounds",      0 },
-      { "a few objects",   12 },
-      { "many objects",   128 }
+   static const struct { const char *name; u32 mode, objs; } tests[] = {
+      { "text backgrounds",             0,   0 },
+      { "text and affine backgrounds",  1,   0 },
+      { "affine backgrounds",           2,   0 },
+      { "bitmap, 240x160 colors",       3,   0 },
+      { "bitmap, 240x160 palette",      4,   0 },
+      { "bitmap, 160x128 colors",       5,   0 },
+      { "a few objects",                0,  12 },
+      { "many objects",                 0, 128 },
+      { "objects over a bitmap",        4,  64 }
    };
    int failed = 0;
    u32 i, scene;
@@ -290,9 +420,9 @@ int main(void)
    for (i = 0; i < sizeof(tests) / sizeof(tests[0]); i++)
    {
       int fails = 0;
-      for (scene = 0; scene < SCENES / 3; scene++)
+      for (scene = 0; scene < SCENES; scene++)
       {
-         random_scene(tests[i].objs);
+         random_scene(tests[i].mode, tests[i].objs);
          if (check_scene(tests[i].name, scene) && ++fails == 3)
             break;
       }
