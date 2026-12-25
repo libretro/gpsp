@@ -3647,8 +3647,18 @@ thumb_loop:
     continue;
 
     alert:
-      /* CPU stopped or switch to IRQ handler */
+      /* A store enabled a pending interrupt, or stopped the CPU (or asked
+       * for its next event to be recomputed) */
       collapse_flags();
+      if (cpu_alert & CPU_ALERT_IRQ)
+         check_and_raise_interrupts();
+      if (cpu_alert & CPU_ALERT_HALT)
+      {
+         update_ret = update_gba(cycles_remaining);
+         if (completed_frame(update_ret))
+            return update_ret;
+         cycles_remaining = cycles_to_run(update_ret);
+      }
   }
 }
 

@@ -379,6 +379,35 @@ static const u32 code_fade_block[] = {
    0xe35000a1, 0x1afffffc, 0xe8850600, 0xeafffff6, 0x03007f00, 0x11111111,
 };
 
+/* A store that enables a pending interrupt is followed by the interrupt,
+ * not by the instructions after it: the H-blank interrupt is pending when
+ * IME is set, and the handler records how far r4 got (ARM, then Thumb).
+ *
+ *   (IRQ and SYS stacks, handler at 0x03007FFC)
+ *   mov r8, #0x02000000;  ldr r9, =0x04000200;  mov r10, #0x04000000
+ *   mov r0, #0x10;  strh r0, [r10, #4];  mov r0, #2;  strh r0, [r9]
+ * 1: ldrh r0, [r9, #2];  tst r0, #2;  beq 1b
+ *   mov r4, #0;  mov r0, #1;  str r0, [r9, #8]
+ *   add r4, r4, #1  (four times)
+ * 2: tst r4, #0x100;  beq 2b;  str r5, [r8];  adr r0, t + 1;  bx r0
+ * handler: mov r5, r4;  orr r4, r4, #0x100;  ldr r0, =0x04000200
+ *   mov r1, #0;  strh r1, [r0, #8];  mov r1, #2;  strh r1, [r0, #2]
+ *   bx lr
+ * .thumb
+ * t: (the same, storing r5 to 0x02000004)
+ * 3: b 3b */
+static const u32 code_irq_store[] = {
+   0xe3a00012, 0xe121f000, 0xe59fd06c, 0xe3a0001f, 0xe121f000, 0xe59fd064,
+   0xe3a08402, 0xe59f9060, 0xe3a0a301, 0xe28f0060, 0xe59f1058, 0xe5810000,
+   0xe3a00010, 0xe1ca00b4, 0xe3a00002, 0xe1c900b0, 0xe1d900b2, 0xe3100002,
+   0x0afffffc, 0xe3a04000, 0xe3a00001, 0xe5890008, 0xe2844001, 0xe2844001,
+   0xe2844001, 0xe2844001, 0xe3140c01, 0x0afffffd, 0xe5885000, 0xe28f0035,
+   0xe12fff10, 0x03007fa0, 0x03007f00, 0x04000200, 0x03007ffc, 0xe1a05004,
+   0xe3844c01, 0xe59f0010, 0xe3a01000, 0xe1c010b8, 0xe3a01002, 0xe1c010b2,
+   0xe12fff1e, 0x04000200, 0x8858464b, 0x42082102, 0x2400d0fb, 0x81182001,
+   0x34013401, 0x34013401, 0x420c0201, 0x4640d0fd, 0xe7fe6045,
+};
+
 struct cpu_case
 {
    const char *name;
@@ -425,6 +454,7 @@ static const struct cpu_case cases[] = {
    CASE("block store over code",      code_block_smc,     4, 0, 1, 2),
    CASE("palette block stores under a fade", code_fade_block, 8, 2,
          0xf3ef, 0x7fcf),
+   CASE("store that enables an interrupt", code_irq_store, 6, 0, 0, 0),
    CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
    CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
    CASE("flags over a branch and an interrupt, ARM",
