@@ -19,20 +19,24 @@
 #include <unistd.h>
 #endif
 
-typedef unsigned int u32;
+#include "common.h"
 
 #define ROM_PATH    "link_test%u.gba"   /* one for each unit */
 #define ROM_SIZE    0x10000
 #define MAX_UNITS   5
 #define RUN_FRAMES  60
+#define MULTIBOOT_FRAMES 450
 #define FRAME_SPAN  280896
 #define MAX_QUEUED  1024
 
-enum { UNPLUGGED, CABLE, WIRELESS, NETPLAY };
+/* The MULTIBOOT modes are in the order of the SWI's own mode number */
+enum { UNPLUGGED, CABLE, WIRELESS, NETPLAY, MULTIBOOT_256K, MULTIBOOT,
+       MULTIBOOT_2M };
 
 static const char *const mode_names[] =
 {
-   "unplugged", "cable", "wireless", "netplay wireless"
+   "unplugged", "cable", "wireless", "netplay wireless",
+   "multiboot 256 KHz", "multiboot", "multiboot 2 MHz"
 };
 
 /* Every unit runs this. In round n unit u sends 0x100 + n * 16 + u, so each
@@ -129,6 +133,77 @@ static const u32 code_unplugged[] = {
    0x04000100, 0x00002003, 0x00002083,
 };
 
+/* MultiBoot in the built-in BIOS. The first unit sends code_program with SWI
+ * 25h, in multiplayer mode after the handshake that a game does itself. Before
+ * that it makes six calls that the SWI has to refuse. At 0x02000000 it keeps
+ * the number of those that went wrong, plus 0x100 if a register was lost, and
+ * 0x4200 plus what the SWI returned. With no other unit the SWI has to give up.
+ * With two others it stops once in the header, for longer than the BIOS
+ * waits, and starts again.
+ *
+ * In multiplayer mode the others are consoles with Start and Select held, which
+ * the BIOS makes wait for the program. In normal mode, which it does not
+ * receive in, the second unit runs a receiver from this program.
+ *
+ * The second to the fifth word are the units, the unit, the mode and the
+ * length. */
+#define PROGRAM_LENGTH 0x800
+#define PROGRAM_OFFSET 0x1000
+static const u32 code_multiboot[] = {
+   0xea000003, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0xe3a0001f,
+   0xe121f000, 0xe59fd294, 0xe59f8294, 0xe59f9294, 0xe3a00000, 0xe1c803b4,
+   0xe51f0030, 0xe3500000, 0x1a0000a6, 0xe59f6280, 0xe3a05000, 0xe3a00000,
+   0xe5890014, 0xe5890018, 0xe589001c, 0xe3a00003, 0xe3a01b01, 0xeb000080,
+   0xe3a00001, 0xe3a01000, 0xeb00007d, 0xe3a00001, 0xe3e01003, 0xeb00007a,
+   0xe3a00001, 0xe3a010cc, 0xeb000077, 0xe3a00001, 0xe3a01b01, 0xe2811002,
+   0xeb000073, 0xe3a00001, 0xe59f1228, 0xeb000070, 0xe51f1098, 0xe5896020,
+   0xe0811006, 0xe5891024, 0xe3a00081, 0xe5c9001c, 0xe3e00000, 0xe5c90019,
+   0xe5c9001a, 0xe5c9001b, 0xe51f00c4, 0xe3500001, 0x0a000004, 0xe3a000c1,
+   0xe5c90019, 0xe3a000d2, 0xe5c90014, 0xea00004f, 0xe59f01dc, 0xe1c802b8,
+   0xe51f00f4, 0xe3a07001, 0xe1a07017, 0xe2477002, 0xe3500001, 0x03a07002,
+   0xe5c9701e, 0x0a000045, 0xe3a0c000, 0xe3a00c62, 0xeb00005b, 0xe3a04001,
+   0xe3a01001, 0xe1a01411, 0xe3811c72, 0xe2882020, 0xe0822084, 0xe1d220b0,
+   0xe1510002, 0x1afffff4, 0xe2844001, 0xe51f1148, 0xe1540001, 0x3afffff3,
+   0xe3870c61, 0xeb00004c, 0xe59f4170, 0xe3a0a060, 0xe0d400b2, 0xeb000048,
+   0xe51f016c, 0xe3500003, 0x035a0030, 0x035c0000, 0x1a00000b, 0xe3a0c001,
+   0xe3a0108c, 0xe3a02301, 0xe1d200b6, 0xe35000a0, 0x2afffffc, 0xe1d200b6,
+   0xe35000a0, 0x3afffffc, 0xe2511001, 0x1afffff7, 0xeaffffd9, 0xe25aa001,
+   0x1affffea, 0xe3a00c62, 0xeb000033, 0xe3870c62, 0xeb000031, 0xe3a00c63,
+   0xe3800081, 0xeb00002e, 0xe3a04001, 0xe3a0b011, 0xe2882020, 0xe0822084,
+   0xe1d220b0, 0xe51f11e8, 0xe1540001, 0x23a020ff, 0x23a01073, 0x31a01422,
+   0xe3510073, 0x1afffff0, 0xe2891018, 0xe7c12004, 0xe08bb002, 0xe2844001,
+   0xe3540004, 0x3affffef, 0xe20bb0ff, 0xe5c9b014, 0xe38b0b19, 0xeb000018,
+   0xe1a00009, 0xe51f1228, 0xe3a02402, 0xe5825000, 0xe5825004, 0xe59f4090,
+   0xe1a0b004, 0xef250000, 0xe154000b, 0x12855c01, 0xe3a02402, 0xe2800c42,
+   0xe5825000, 0xe5820004, 0xeafffffe, 0xe1a02006, 0xe5892020, 0xe0822001,
+   0xe5892024, 0xe1a01000, 0xe1a00009, 0xef250000, 0xe3500001, 0x12855001,
+   0xe12fff1e, 0xe1c802ba, 0xe1d812b8, 0xe3811080, 0xe1c812b8, 0xe1d812b8,
+   0xe3110080, 0x1afffffc, 0xe3a01c01, 0xe2511001, 0x1afffffd, 0xe12fff1e,
+   0x03007f00, 0x04000100, 0x02030000, 0x080010c0, 0x0003ff44, 0x00002003,
+   0x08001000, 0x12345678, 0xe28f001c, 0xe3a01c02, 0xe3a02403, 0xe4903004,
+   0xe4823004, 0xe2511004, 0x1afffffb, 0xe3a00403, 0xe12fff10, 0xe59f70f4,
+   0xe3a00871, 0xeb000031, 0xe2806034, 0xe1a05006, 0xe1a04007, 0xe3a00000,
+   0xeb00002c, 0xe4840004, 0xe2555001, 0x1afffffa, 0xe59f00cc, 0xe59f10cc,
+   0xe59f20cc, 0xe59f30cc, 0xe59f90cc, 0xe59fa0cc, 0xe59fc0cc, 0xe0050a90,
+   0xe2850001, 0xe4975004, 0xe0255000, 0xe0255001, 0xe0255002, 0xe2411004,
+   0xe4895004, 0xeb000012, 0xe2566001, 0x1afffff4, 0xe59f50a0, 0xeb00000e,
+   0xe1a06803, 0xe3a00875, 0xeb000012, 0xe3500066, 0x1afffffb, 0xe1a00006,
+   0xeb00000e, 0xe3a02402, 0xe1500826, 0x059f0078, 0x13a000ba, 0xe5820000,
+   0xe3a00003, 0xe5820004, 0xeafffffe, 0xe0233005, 0xe3a05020, 0xe1b030a3,
+   0x2023300c, 0xe2555001, 0x1afffffb, 0xe12fff1e, 0xe5880020, 0xe3a01a01,
+   0xe1c812b8, 0xe3811080, 0xe1c812b8, 0xe1d812b8, 0xe3110080, 0x1afffffc,
+   0xe5980020, 0xe12fff1e, 0x02020000, 0xffffc181, 0xfdffff40, 0x43202f2f,
+   0x0000c387, 0x020000c0, 0x6f646573, 0x0000c37b, 0xffff71d2, 0x00004201,
+};
+
+/* What is sent, from 0x020000C0 on. It keeps 0x4200 plus the byte that says
+ * which client it is, the byte that says how it was started and its stack
+ * pointer. A pattern follows it up to PROGRAM_LENGTH. */
+static const u32 code_program[] = {
+   0xea000000, 0x00000000, 0xe3a00402, 0xe5d010c4, 0xe5d020c5, 0xe3822c42,
+   0xe5802000, 0xe5801004, 0xe1a0100d, 0xe5801008, 0xeafffffe,
+};
+
 /* The bus of one console. Each pair of consoles has two pipes, which carry
  * promises and messages in the order they are made. */
 
@@ -195,7 +270,7 @@ static retro_link_port_t *bus_attach(unsigned port, const char *protocol,
       uint64_t rate)
 {
    RULE(port == 0 && rate == 16777216 &&
-         !strcmp(protocol, mode == CABLE ? "gba-sio" : "gba-rfu"));
+         !strcmp(protocol, mode == WIRELESS ? "gba-rfu" : "gba-sio"));
    attached = 1;
    return (retro_link_port_t*)&attached;
 }
@@ -319,7 +394,7 @@ static bool env(unsigned cmd, void *data)
    {
       case RETRO_ENVIRONMENT_GET_LINK_INTERFACE:
          link = (struct retro_link_interface*)data;
-         if (mode != CABLE && mode != WIRELESS)
+         if (mode != CABLE && mode != WIRELESS && mode < MULTIBOOT_256K)
             return false;
          link->attach   = bus_attach;
          link->detach   = bus_detach;
@@ -343,7 +418,8 @@ static bool env(unsigned cmd, void *data)
             v->value = "game";
          else if (!strcmp(v->key, "gpsp_serial"))
             v->value = (mode == UNPLUGGED) ? "cable" :
-                       (mode == CABLE) ? "auto" : "rfu";
+                       (mode == CABLE || mode >= MULTIBOOT_256K) ? "auto" :
+                       "rfu";
          return v->value != NULL;
       case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
       case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
@@ -366,15 +442,30 @@ static size_t audio_batch_cb(const int16_t *d, size_t f) { (void)d; return f; }
 static void poll_cb(void) { }
 static int16_t state_cb(unsigned a, unsigned b, unsigned c, unsigned d)
 {
-   (void)a; (void)b; (void)c; (void)d;
-   return 0;
+   (void)a; (void)b; (void)c;
+   if (mode != MULTIBOOT || !self)
+      return 0;
+   if (d == RETRO_DEVICE_ID_JOYPAD_MASK)
+      return (1 << RETRO_DEVICE_ID_JOYPAD_START) |
+             (1 << RETRO_DEVICE_ID_JOYPAD_SELECT);
+   return d == RETRO_DEVICE_ID_JOYPAD_START ||
+          d == RETRO_DEVICE_ID_JOYPAD_SELECT;
 }
 
 static char rom_path[32];
 
+static unsigned char rom[ROM_SIZE];
+
+static void put_word(unsigned at, u32 w)
+{
+   rom[at + 0] = (unsigned char)(w);
+   rom[at + 1] = (unsigned char)(w >> 8);
+   rom[at + 2] = (unsigned char)(w >> 16);
+   rom[at + 3] = (unsigned char)(w >> 24);
+}
+
 static void write_rom(void)
 {
-   static unsigned char rom[ROM_SIZE];
    const u32 *code = code_unplugged;
    unsigned i, words = sizeof(code_unplugged) / 4, c = 0;
    FILE *f;
@@ -383,6 +474,11 @@ static void write_rom(void)
    {
       code  = code_link;
       words = sizeof(code_link) / 4;
+   }
+   else if (mode >= MULTIBOOT_256K)
+   {
+      code  = code_multiboot;
+      words = sizeof(code_multiboot) / 4;
    }
    else if (mode != UNPLUGGED)
    {
@@ -408,10 +504,19 @@ static void write_rom(void)
       if (code == code_wireless && i && w == 1 &&
             code[i - 1] == WIRELESS_ROLE_END)
          w = (self != 0);
-      rom[0xC0 + i * 4 + 0] = (unsigned char)(w);
-      rom[0xC0 + i * 4 + 1] = (unsigned char)(w >> 8);
-      rom[0xC0 + i * 4 + 2] = (unsigned char)(w >> 16);
-      rom[0xC0 + i * 4 + 3] = (unsigned char)(w >> 24);
+      put_word(0xC0 + i * 4, w);
+   }
+   if (code == code_multiboot)
+   {
+      put_word(0xC4, units);
+      put_word(0xC8, self);
+      put_word(0xCC, mode - MULTIBOOT_256K);
+      put_word(0xD0, PROGRAM_LENGTH);
+      memcpy(rom + PROGRAM_OFFSET, rom, 0xC0);
+      for (i = 0; i < PROGRAM_LENGTH / 4; i++)
+         put_word(PROGRAM_OFFSET + 0xC0 + i * 4,
+               i < sizeof(code_program) / 4 ? code_program[i] :
+               (i + 1) * 0x9E3779B1u);
    }
    sprintf(rom_path, ROM_PATH, self);
    f = fopen(rom_path, "wb");
@@ -428,6 +533,21 @@ static u32 ram_word(unsigned n)
    return m[0] | (m[1] << 8) | (m[2] << 16) | ((u32)m[3] << 24);
 }
 
+static int multiboot_ok(void)
+{
+   const unsigned char *ram =
+      (const unsigned char*)retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+   if (!self)
+      return ram_word(0) == 0 && ram_word(1) == (units == 1 ? 0x4201 : 0x4200);
+   if (memcmp(ram + 0xC8, rom + PROGRAM_OFFSET + 0xC8, PROGRAM_LENGTH - 8))
+      return 0;
+   if (mode != MULTIBOOT)
+      return ram_word(0) == 0x4201;
+   return ram_word(0) == 0x4200 + self && ram_word(1) == 3 &&
+          ram_word(2) == 0x03007F00 &&
+          !memcmp(ram + 0x0C, rom + PROGRAM_OFFSET + 0x0C, 0xB4);
+}
+
 /* One console. A state is loaded back after a reset every few frames, which
  * must not be noticed on the cable. */
 static int console(void)
@@ -436,7 +556,8 @@ static int console(void)
    struct retro_game_info gi;
    size_t sz = retro_serialize_size();
    unsigned i;
-   int ok, on_bus = (mode == CABLE || mode == WIRELESS);
+   int ok, on_bus = (mode != UNPLUGGED && mode != NETPLAY);
+   unsigned frames = (mode < MULTIBOOT_256K) ? RUN_FRAMES : MULTIBOOT_FRAMES;
 
    write_rom();
    memset(&gi, 0, sizeof(gi));
@@ -451,10 +572,18 @@ static int console(void)
    if (sz > sizeof(state[0]) || !retro_load_game(&gi))
       return 2;
    RULE(attached == on_bus);
+   if (mode == MULTIBOOT)
+   {
+      /* From the reset vector, which "gpsp_boot_mode" does only for a header
+       * that has the logo. The first unit has to get to its cartridge. */
+      reg[REG_PC]   = 0;
+      reg[REG_CPSR] = 0xD3;
+      reg[CPU_MODE] = MODE_SUPERVISOR;
+   }
    if (mode == NETPLAY)
       netpacket.start((uint16_t)self, net_send, net_poll);
 
-   for (i = 0; i < RUN_FRAMES; i++)
+   for (i = 0; i < frames; i++)
    {
       in_run = 1;
       if (mode == NETPLAY)
@@ -478,7 +607,8 @@ static int console(void)
    if (mode != UNPLUGGED)
    {
       struct packet p;
-      ok = (ram_word(0) == 0 && ram_word(1) > (mode == NETPLAY ? 8 : 200));
+      ok = (mode >= MULTIBOOT_256K) ? multiboot_ok() :
+           (ram_word(0) == 0 && ram_word(1) > (mode == NETPLAY ? 8 : 200));
       memset(&p, 0, sizeof(p));
       p.tick = (uint64_t)-1;           /* the others may finish */
       for (i = 0; i < units; i++)
@@ -607,11 +737,11 @@ int main(int argc, char **argv)
 #endif
    {
       use_drc = drc;
-      for (mode = UNPLUGGED; mode <= NETPLAY; mode++)
+      for (mode = UNPLUGGED; mode <= MULTIBOOT_2M; mode++)
       {
          /* The cable joins four at most, an adapter hosts four others */
-         static const unsigned first[] = { 1, 2, 2, 3 };
-         static const unsigned last[]  = { 1, 4, 5, 3 };
+         static const unsigned first[] = { 1, 2, 2, 3, 2, 1, 2 };
+         static const unsigned last[]  = { 1, 4, 5, 3, 2, 4, 2 };
          for (units = first[mode]; units <= last[mode]; units++)
             fails += run(argv[0]);
       }
