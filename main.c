@@ -313,6 +313,8 @@ void reset_gba(void)
   init_main();
   init_cpu();
   reset_sound();
+  if (serial_mode == SERIAL_MODE_LINK_CABLE)
+    link_sio_reset();
 }
 
 #ifdef TRACE_REGISTERS

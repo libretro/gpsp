@@ -79,6 +79,9 @@ cpu_alert_type write_rcnt(u16 value) {
   u32 pvmode = get_serial_mode(siocnt, oldval);
   u32 nwmode = get_serial_mode(siocnt, value);
 
+  if (serial_mode == SERIAL_MODE_LINK_CABLE)
+    return link_sio_write_rcnt(value);
+
   write_ioreg(REG_RCNT, value);
 
   switch (nwmode) {
@@ -110,6 +113,9 @@ cpu_alert_type write_siocnt(u16 value) {
   u16 newval = (value & 0x7F8B) | (oldval & 0x0004);
   u32 pvmode = get_serial_mode(oldval, read_ioreg(REG_RCNT));
   u32 nwmode = get_serial_mode(newval, read_ioreg(REG_RCNT));
+
+  if (serial_mode == SERIAL_MODE_LINK_CABLE)
+    return link_sio_write_siocnt(value);
 
   switch (nwmode) {
   case SERIAL_MODE_NORMAL:
@@ -192,6 +198,8 @@ cpu_alert_type write_siocnt(u16 value) {
 
 // How many cycles until the next serial event happens. Return MAX otherwise.
 u32 serial_next_event() {
+  if (serial_mode == SERIAL_MODE_LINK_CABLE)
+    return link_sio_next_event();
   if (serial_irq_cycles)
     return serial_irq_cycles;
   return ~0U;
@@ -201,6 +209,8 @@ u32 serial_next_event() {
 bool update_serial(unsigned cycles) {
   // Might wanna check if the connected device has some update (IRQ).
   switch (serial_mode) {
+  case SERIAL_MODE_LINK_CABLE:
+    return link_sio_update(cycles);
   case SERIAL_MODE_RFU:
     if (rfu_update(cycles))
       return true;

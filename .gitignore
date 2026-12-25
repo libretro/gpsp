@@ -14,6 +14,9 @@ tests/rtc_test.gba
 tests/savestate_test
 tests/savestate_test.exe
 tests/savestate_test.gba
+tests/link_test
+tests/link_test.exe
+tests/link_test.gba
 tests/cpu_test
 tests/cpu_test.exe
 tests/cpu_test.gba

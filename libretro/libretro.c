@@ -532,6 +532,7 @@ static bool netpacket_connected(uint16_t client_id) {
      MAX_SERMULT_NETPLAYERS,   // SERIAL_MODE_SERIAL_AW1
      MAX_SERMULT_NETPLAYERS,   // SERIAL_MODE_SERIAL_AW2
      0,                        // SERIAL_MODE_AUTO
+     1,                        // SERIAL_MODE_LINK_CABLE
   };
   const u32 max_clients = maxpl[serial_mode] - 1U;
 
@@ -1038,6 +1039,8 @@ static void check_variables(bool started_from_load)
            serial_setting = SERIAL_MODE_SERIAL_AW2;
         else if (!strcmp(var.value, "gbp"))
            serial_setting = SERIAL_MODE_GBP;
+        else if (!strcmp(var.value, "cable"))
+           serial_setting = SERIAL_MODE_LINK_CABLE;
         else
            serial_setting = SERIAL_MODE_AUTO;
      }
@@ -1325,6 +1328,16 @@ bool retro_load_game(const struct retro_game_info* info)
    else
       rumble_cb = NULL;
 
+   /* The frontend has a link bus when it runs several consoles together, and
+    * then the cable is what they are joined with. Without one the cable is
+    * just not plugged in. */
+   if (serial_setting == SERIAL_MODE_LINK_CABLE ||
+       (serial_setting == SERIAL_MODE_AUTO && serial_mode != SERIAL_MODE_GBP))
+   {
+      if (link_sio_open(environ_cb))
+         serial_mode = SERIAL_MODE_LINK_CABLE;
+   }
+
    reset_gba();
 
    set_memory_descriptors();
@@ -1340,6 +1353,8 @@ bool retro_load_game_special(unsigned game_type,
 
 void retro_unload_game(void)
 {
+   link_sio_close();
+
    if (libretro_ff_enabled)
       set_fastforward_override(false);
 
@@ -1459,6 +1474,9 @@ void retro_run(void)
       update_audio_latency = false;
    }
 
+   if (serial_mode == SERIAL_MODE_LINK_CABLE)
+      link_sio_frame_start();
+
    /* This runs just a frame */
    #ifdef HAVE_DYNAREC
    if (dynarec_enable)
@@ -1487,6 +1505,9 @@ void retro_run(void)
      break;
    case SERIAL_MODE_SERIAL_POKE:
      serialpoke_frame_update();
+     break;
+   case SERIAL_MODE_LINK_CABLE:
+     link_sio_frame_end();
      break;
    };
 

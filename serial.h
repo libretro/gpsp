@@ -24,6 +24,7 @@
 #define SERIAL_MODE_SERIAL_AW1    4  // Connected to serial cable (AdvWars emulation mode)
 #define SERIAL_MODE_SERIAL_AW2    5  // Connected to serial cable (AdvWars emulation mode)
 #define SERIAL_MODE_AUTO          6  // Choose best fit automatically
+#define SERIAL_MODE_LINK_CABLE    7  // Link cable over the frontend's link bus
 
 extern int serial_mode;
 extern u32 serial_irq_cycles;
@@ -65,6 +66,20 @@ void serialaw_frame_update(void);
 void serialaw_master_send(void);
 bool serialaw_update(unsigned cycles);
 void serialaw_net_receive(const void* buf, size_t len, uint16_t client_id);
+
+// Link cable over the frontend's link bus
+bool link_sio_open(bool (*env)(unsigned cmd, void *data));
+void link_sio_close(void);
+void link_sio_reset(void);
+void link_sio_frame_start(void);
+void link_sio_frame_end(void);
+cpu_alert_type link_sio_write_siocnt(u16 value);
+cpu_alert_type link_sio_write_rcnt(u16 value);
+u32 link_sio_next_event(void);
+bool link_sio_update(unsigned cycles);
+bool link_sio_check_savestate(const u8 *src);
+bool link_sio_read_savestate(const u8 *src);
+unsigned link_sio_write_savestate(u8 *dst);
 
 // GBP interface
 u32 gbp_transfer(u32 value);

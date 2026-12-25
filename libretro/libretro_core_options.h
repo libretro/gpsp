@@ -126,10 +126,11 @@ struct retro_core_option_definition option_defs_us[] = {
    {
       "gpsp_serial",
       "Link Cable Connectivity",
-      "Configures the serial (Link Cable) connection. Automatic will pick up a reasonable support for most known games.",
+      "Configures the serial (Link Cable) connection. Automatic will pick up a reasonable support for most known games, and the link cable when the frontend runs several consoles together.",
       {
          { "auto",     "Automatic" },
          { "disabled", "Disabled" },
+         { "cable",    "Link Cable" },
          { "rfu",      "GBA Wireless Adapter" },
          { "mul_poke", "Link Cable - Pokemon Gen3 mode" },
          { "mul_aw1",  "Link Cable - Advance Wars 1 mode" },
