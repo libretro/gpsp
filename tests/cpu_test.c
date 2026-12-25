@@ -177,18 +177,44 @@ static const u32 code_cart_bus[] = {
    0xe1d300b1, 0xe5880000, 0xe5941000, 0xe5881004, 0xeafffffe, 0x03007f00,
 };
 
+/* Past the end of the ROM the cartridge bus holds the address: an aligned
+ * and an unaligned load of the same word see the same halfwords.
+ *
+ *   ldr r8, =0x02000000;  mov r3, #0x09000000
+ *   ldr r0, [r3];  str r0, [r8]
+ *   ldr r1, [r3, #1];  str r1, [r8, #4]
+ * 1: b 1b */
+static const u32 code_past_rom[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd018, 0xe3a08402, 0xe3a03409, 0xe5930000,
+   0xe5880000, 0xe5931001, 0xe5881004, 0xeafffffe, 0x03007f00,
+};
+
+/* A 1 MiB ROM appears four times; the bus holds the address after that.
+ *
+ *   ldr r8, =0x02000000
+ *   ldr r3, =0x08300000;  ldr r0, [r3];  str r0, [r8]
+ *   ldr r3, =0x08400000;  ldr r1, [r3];  str r1, [r8, #4]
+ * 1: b 1b */
+static const u32 code_small_rom[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd01c, 0xe3a08402, 0xe3a03683, 0xe5930000,
+   0xe5880000, 0xe3a03521, 0xe5931000, 0xe5881004, 0xeafffffe, 0x03007f00,
+};
+
 struct cpu_case
 {
    const char *name;
    const u32 *code;
    unsigned words;
    unsigned frames;
+   unsigned rom_size;
    int counts;        /* 0: expect[] exact; 1: word 0 == 0, word 1 != 0 */
    u32 expect[2];
 };
 
 #define CASE(n, c, f, k, e0, e1) \
-   { n, c, sizeof(c) / sizeof(c[0]), f, k, { e0, e1 } }
+   { n, c, sizeof(c) / sizeof(c[0]), f, 0x10000, k, { e0, e1 } }
+#define CASE_1M(n, c, f, k, e0, e1) \
+   { n, c, sizeof(c) / sizeof(c[0]), f, 0x100000, k, { e0, e1 } }
 
 static const struct cpu_case cases[] = {
    CASE("store to an ignored region", code_store_ignore,  4, 0, 2, 2),
@@ -200,6 +226,10 @@ static const struct cpu_case cases[] = {
          0xe5941000, 0xeafffffe),
    CASE("backup and EEPROM region loads", code_cart_bus,  4, 0,
          0xff0000ff, 0x00010000),
+   CASE("loads past the end of the ROM", code_past_rom,   4, 0,
+         0x00010000, 0x00000100),
+   CASE_1M("loads from a 1 MiB ROM",  code_small_rom,     4, 0,
+         0xea00002e, 0x00010000),
    CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
    CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
    CASE("flags over a branch and an interrupt, ARM",
@@ -273,7 +303,7 @@ static void stuck(int sig)
 
 static void write_rom(const struct cpu_case *t)
 {
-   static unsigned char rom[0x10000];
+   static unsigned char rom[0x100000];
    unsigned i, c = 0;
    FILE *f;
    memset(rom, 0, sizeof(rom));
@@ -292,7 +322,7 @@ static void write_rom(const struct cpu_case *t)
       rom[0xC0 + i * 4 + 3] = (unsigned char)(t->code[i] >> 24);
    }
    f = fopen(ROM_PATH, "wb");
-   if (!f || fwrite(rom, 1, sizeof(rom), f) != sizeof(rom))
+   if (!f || fwrite(rom, 1, t->rom_size, f) != t->rom_size)
       exit(2);
    fclose(f);
 }

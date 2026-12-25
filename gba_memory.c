@@ -371,7 +371,6 @@ u32 gamepak_buffer_count;   /* Value between 1 and 32 */
 u32 gamepak_size;           /* Size of the ROM in bytes */
 u32 gamepak_file_blocks;    /* Physical payload size in 32KB blocks */
 bool gamepak_mirror_1m;     /* 1MiB Classic NES/Famicom Mini mirror mode */
-static u8 *gamepak_mini_rom;
 bool gamepak_mini_materialized;
 bool gamepak_header_nonstandard;
 // We allocate in 1MB chunks.
@@ -2558,15 +2557,40 @@ cpu_alert_type dma_transfer(unsigned dma_chan, int *usedcycles)
 
 // Be sure to do this after loading ROMs.
 
-#define map_rom_entry(type, idx, ptr, mirror_blocks) {                        \
-  unsigned mcount;                                                            \
-  for(mcount = 0; mcount < 1024; mcount += (mirror_blocks)) {                 \
-    memory_map_##type[(0x8000000 / (32 * 1024)) + (idx) + mcount] = (ptr);    \
-    memory_map_##type[(0xA000000 / (32 * 1024)) + (idx) + mcount] = (ptr);    \
-  }                                                                           \
-  for(mcount = 0; mcount <  512; mcount += (mirror_blocks)) {                 \
-    memory_map_##type[(0xC000000 / (32 * 1024)) + (idx) + mcount] = (ptr);    \
-  }                                                                           \
+/* Maps a ROM page at its place in each of the three views of the
+   cartridge (wait states 0, 1 and 2). */
+#define map_rom_entry(type, idx, ptr) {                                       \
+  memory_map_##type[(0x8000000 / (32 * 1024)) + (idx)] = (ptr);               \
+  memory_map_##type[(0xA000000 / (32 * 1024)) + (idx)] = (ptr);               \
+  memory_map_##type[(0xC000000 / (32 * 1024)) + (idx)] = (ptr);               \
+}
+
+/* Past the end of the ROM the cartridge bus holds the low address lines, so
+   every halfword reads as its own address halved. That repeats every
+   128 KiB: four read-only pages serve the whole range, lent to the read map
+   in place of ROM pages. Region 0x0D stays unmapped there, since an EEPROM
+   may answer in it. */
+static u8 gamepak_open_bus[4 * 32 * 1024];
+
+static void map_rom_open_bus(u32 rom_blocks)
+{
+  u32 i;
+  if (!gamepak_open_bus[2])
+  {
+    for (i = 0; i < sizeof(gamepak_open_bus); i += 2)
+    {
+      gamepak_open_bus[i]     = (u8)(i >> 1);
+      gamepak_open_bus[i + 1] = (u8)(i >> 9);
+    }
+  }
+  for (i = rom_blocks; i < 1024; i++)
+  {
+    u8 *page = &gamepak_open_bus[(i & 3) * 32 * 1024];
+    memory_map_read[(0x8000000 / (32 * 1024)) + i] = page;
+    memory_map_read[(0xA000000 / (32 * 1024)) + i] = page;
+    if (i < 512)
+      memory_map_read[(0xC000000 / (32 * 1024)) + i] = page;
+  }
 }
 
 #define map_region(type, start, end, mirror_blocks, region)                   \
@@ -2617,7 +2641,7 @@ static u32 evict_gamepak_page(void)
   // We unmap the ROM page if it was mapped, ensure we do not access it
   // without triggering a "page fault"
   if (phyrom >= 0) {
-    map_rom_entry(read, phyrom, NULL, gamepak_size >> 15);
+    map_rom_entry(read, phyrom, NULL);
   }
 
   return ret;
@@ -2629,10 +2653,9 @@ u8 *load_gamepak_page(u32 physical_index)
   if (rom_blocks == 0)
     return &gamepak_buffers[0][0];
 
-  // Mirror accesses that land outside the physical ROM size.
-  // Classic NES/Famicom Mini titles rely on this behavior extensively.
+  // Nothing to load past the end of the ROM: the bus holds the address.
   if (physical_index >= rom_blocks)
-    physical_index %= rom_blocks;
+    return &gamepak_open_bus[(physical_index & 3) * 32 * 1024];
 
   u32 entry = evict_gamepak_page();
   u32 block_idx = entry / 32;
@@ -2654,7 +2677,7 @@ u8 *load_gamepak_page(u32 physical_index)
   }
 
   // Map it to the read handlers now
-  map_rom_entry(read, physical_index, swap_location, rom_blocks);
+  map_rom_entry(read, physical_index, swap_location);
 
   // When mapping page 0, we might need to reflect the GPIO regs.
   if (physical_index == 0)
@@ -2773,11 +2796,6 @@ void memory_term(void)
     free(gamepak_buffers[--gamepak_buffer_count]);
   }
 
-  if (gamepak_mini_rom)
-  {
-    free(gamepak_mini_rom);
-    gamepak_mini_rom = NULL;
-  }
   gamepak_mini_materialized = false;
 }
 
@@ -3026,11 +3044,6 @@ static s32 load_gamepak_raw(const char *name)
                                        RETRO_VFS_FILE_ACCESS_HINT_NONE);
   if(gamepak_file_large)
   {
-    if (gamepak_mini_rom)
-    {
-      free(gamepak_mini_rom);
-      gamepak_mini_rom = NULL;
-    }
     gamepak_mini_materialized = false;
 
     /* filestream_get_size() returns int64_t and can yield a negative
@@ -3052,51 +3065,39 @@ static s32 load_gamepak_raw(const char *name)
     gamepak_mirror_1m = (raw_size == 0x00100000);
     gamepak_size = gamepak_mirror_1m ? 0x00400000 : raw_size;
 
-    // mGBA/VBA-M style path for 1MiB mirrored mini ROMs:
-    // materialize a dedicated 4MiB ROM image and map it directly.
-    if (gamepak_mirror_1m)
+    // 1MiB mirrored mini ROMs: the image is read once and its pages are
+    // lent to the read map four times over.
+    if (gamepak_mirror_1m && gamepak_buffer_count > 0 &&
+        gamepak_buffer_blocksize >= raw_size)
     {
       u32 map_blocks = gamepak_size >> 15;
       u32 phyn;
-      gamepak_mini_rom = (u8*)malloc(gamepak_size);
-      if (gamepak_mini_rom)
+      u8 *rom = gamepak_buffers[0];
+      u32 read_len = (u32)filestream_read(gamepak_file_large, rom, raw_size);
+      if (read_len < raw_size)
+        memset(rom + read_len, 0xFF, raw_size - read_len);
+
+      map_null(read, 0x8000000, 0xD000000);
+      map_rom_open_bus(map_blocks);
+      for (phyn = 0; phyn < map_blocks; phyn++)
       {
-        u32 read_len = (u32)filestream_read(gamepak_file_large, gamepak_mini_rom, raw_size);
-        if (read_len < raw_size)
-          memset(gamepak_mini_rom + read_len, 0xFF, raw_size - read_len);
-        memcpy(gamepak_mini_rom + 0x100000, gamepak_mini_rom, 0x100000);
-        memcpy(gamepak_mini_rom + 0x200000, gamepak_mini_rom, 0x100000);
-        memcpy(gamepak_mini_rom + 0x300000, gamepak_mini_rom, 0x100000);
-
-        // Keep buffer[0] in sync with ROM start for header-based logic.
-        if (gamepak_buffer_count > 0)
-          memcpy(gamepak_buffers[0], gamepak_mini_rom, gamepak_buffer_blocksize);
-
-        map_null(read, 0x8000000, 0xD000000);
-        for (phyn = 0; phyn < map_blocks; phyn++)
-        {
-          u8 *blkptr = &gamepak_mini_rom[32 * 1024 * phyn];
-          map_rom_entry(read, phyn, blkptr, map_blocks);
-        }
-        update_gpio_romregs();
-
-        gamepak_mirror_1m = false;
-        gamepak_mini_materialized = true;
-        return 0;
+        u8 *blkptr = &rom[32 * 1024 * (phyn % gamepak_file_blocks)];
+        map_rom_entry(read, phyn, blkptr);
       }
+      update_gpio_romregs();
 
-      /* Materialization failed (malloc returned NULL).  Fall back to the
-       * chunked path, but undo the gamepak_size = 4MiB lie: the chunked
-       * loader keys mapping off gamepak_file_blocks (= 32 for a 1 MiB
-       * file) and rom_blocks (= gamepak_size >> 15).  Leaving
-       * gamepak_size at 4 MiB tells map_rom_entry to map 128 pages even
-       * though we only have 32, producing wrong addresses for the
-       * mirrored upper 3 MiB.  Reset to the on-disk size and disable the
-       * mirror flag; the game will see only the first 1 MiB, but at
-       * least the mapping is consistent and the core does not crash. */
+      gamepak_mirror_1m = false;
+      gamepak_mini_materialized = true;
+      return 0;
+    }
+
+    if (gamepak_mirror_1m)
+    {
+      /* No buffer to hold the image: the chunked loader keys its mapping
+       * off the on-disk size, so drop the 4MiB view and the mirror flag.
+       * The game sees only the first 1MiB, but the mapping is consistent. */
       gamepak_size = raw_size;
       gamepak_mirror_1m = false;
-      filestream_seek(gamepak_file_large, 0, SEEK_SET);
     }
 
     // Load stuff in 1MB chunks
@@ -3118,6 +3119,7 @@ static s32 load_gamepak_raw(const char *name)
 
     // Unmap the ROM space since we will re-map it now
     map_null(read, 0x8000000, 0xD000000);
+    map_rom_open_bus(rom_blocks);
 
     // Proceed to read the whole ROM or as much as possible.
     for (i = 0; i < ldblks; i++)
@@ -3135,7 +3137,7 @@ static s32 load_gamepak_raw(const char *name)
         u32 entry = evict_gamepak_page();
         gamepak_blk_queue[entry].phy_rom = phyn;
         // Map it to the read handlers now
-        map_rom_entry(read, phyn, blkptr, rom_blocks);
+        map_rom_entry(read, phyn, blkptr);
       }
     } 
 
