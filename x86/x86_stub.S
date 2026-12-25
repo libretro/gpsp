@@ -118,6 +118,7 @@ _##symbol:
 .equ IORAM_OFF,          0xA8D00
 .equ SPSR_OFF,           0xA9100
 .equ RDMAP_OFF,          0xA9200
+.equ IBTC_OFF,           (RDMAP_OFF + 8*1024*ADDR_SIZE_BYTES)
 
 #define REG_CYCLES          %ebp
 
@@ -184,26 +185,75 @@ defsymbl(x86_update_gba)
   jne lookup_pc
   ret                                 # otherwise, go back to caller (resume)
 
-# Perform this on an indirect branch that will definitely go to
-# ARM code, IE anything that changes the PC in ARM mode except
-# for BX and data processing to PC with the S bit set.
+# Indirect branches. A hit in the indirect branch target cache jumps straight
+# to the translated block. The cache maps a guest PC and mode to a host
+# address: 1024 entries of {key, address} in the reg_base block, keyed
+# Thumb = pc | 1, ARM = (pc & ~3) | 2 (zero never matches), cleared by
+# flush_translation_cache_ram/rom. On a miss the C lookup fills the entry.
+# Uses ecx and edx; the key waits in REG_SAVE across the C call.
+
+.macro ibtc_index
+  mov %ecx, %edx
+  shr $12, %edx
+  xor %ecx, %edx                      # hash the key
+  and $0x7FE, %edx                    # 10 bit index, times two
+.endm
+
+.macro ibtc_branch lookup
+  ibtc_index
+  cmp %ecx, IBTC_OFF(REG_BASE, FULLREG(dx), ADDR_SIZE_BYTES)
+  jne 9f
+  add $ADDR_SIZE_BYTES, STACK_REG     # remove current return addr
+  jmp *(IBTC_OFF + ADDR_SIZE_BYTES)(REG_BASE, FULLREG(dx), ADDR_SIZE_BYTES)
+9:
+  mov %ecx, REG_SAVE(REG_BASE)
+  mov %eax, CARG1_REG
+#ifdef _WIN64
+  sub $32, %rsp
+  call \lookup
+  add $32, %rsp
+#else
+  call \lookup
+#endif
+  add $ADDR_SIZE_BYTES, STACK_REG     # remove current return addr
+  mov REG_SAVE(REG_BASE), %ecx
+  lea 1(FULLREG(ax)), FULLREG(dx)
+  cmp $1, FULLREG(dx)                 # failed lookups and bad targets
+  jbe 8f                              # are not cached
+  ibtc_index
+  mov %ecx, IBTC_OFF(REG_BASE, FULLREG(dx), ADDR_SIZE_BYTES)
+  mov FULLREG(ax), (IBTC_OFF + ADDR_SIZE_BYTES)(REG_BASE, FULLREG(dx), ADDR_SIZE_BYTES)
+8:
+  jmp *FULLREG(ax)
+.endm
+
+.macro ibtc_key_arm
+  mov %eax, %ecx
+  and $~3, %ecx
+  or $2, %ecx
+.endm
+
+.macro ibtc_key_thumb
+  mov %eax, %ecx
+  or $1, %ecx
+.endm
+
+# Indirect branch that will definitely go to ARM code, IE anything that
+# changes the PC in ARM mode except for BX and data processing to PC with
+# the S bit set.
 
 # arg0 (always in eax): GBA address to branch to
 defsymbl(x86_indirect_branch_arm)
-  mov %eax, CARG1_REG
-  CALL_FUNC(block_lookup_address_arm)
-  add $ADDR_SIZE_BYTES, STACK_REG    # remove current return addr
-  jmp *FULLREG(ax)
+  ibtc_key_arm
+  ibtc_branch fnm(block_lookup_address_arm)
 
 # For indirect branches that'll definitely go to Thumb. In
 # Thumb mode any indirect branches except for BX.
 
 # arg0 (always in eax): GBA address to branch to
 defsymbl(x86_indirect_branch_thumb)
-  mov %eax, CARG1_REG
-  CALL_FUNC(block_lookup_address_thumb)
-  add $ADDR_SIZE_BYTES, STACK_REG    # remove current return addr
-  jmp *FULLREG(ax)
+  ibtc_key_thumb
+  ibtc_branch fnm(block_lookup_address_thumb)
 
 # For indirect branches that can go to either Thumb or ARM,
 # mainly BX (also data processing to PC with S bit set, be
@@ -211,10 +261,16 @@ defsymbl(x86_indirect_branch_thumb)
 
 # arg0 (always in eax): GBA address to branch to
 defsymbl(x86_indirect_branch_dual)
-  mov %eax, CARG1_REG
-  CALL_FUNC(block_lookup_address_dual)
-  add $ADDR_SIZE_BYTES, STACK_REG    # remove current return addr
-  jmp *FULLREG(ax)
+  test $1, %eax
+  jnz 1f
+  add $2, %eax                        # two LSB are cleared after
+  andl $~0x20, REG_CPSR(REG_BASE)     # going to ARM mode
+  ibtc_key_arm
+  ibtc_branch fnm(block_lookup_address_arm)
+1:
+  orl $0x20, REG_CPSR(REG_BASE)       # going to Thumb mode
+  ibtc_key_thumb
+  ibtc_branch fnm(block_lookup_address_thumb)
 
 
 # Enter mutable GBA VRAM through the interpreter. The generated VRAM stub puts
@@ -672,6 +728,8 @@ defsymbl(reg_mode)
   .space 28   # padding
 defsymbl(memory_map_read)
   .space 8*1024*ADDR_SIZE_BYTES
+defsymbl(ibtc_table)
+  .space 1024*2*ADDR_SIZE_BYTES   # {key, host address}
 
 #ifndef MMAP_JIT_CACHE
   #error "x86 dynarec builds *require* MMAP_JIT_CACHE"
