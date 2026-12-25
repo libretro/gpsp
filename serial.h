@@ -26,6 +26,12 @@
 #define SERIAL_MODE_AUTO          6  // Choose best fit automatically
 
 extern int serial_mode;
+extern u32 serial_irq_cycles;
+
+/* Nonzero when update_serial() has work: an IRQ is scheduled, or the mode
+ * is one that ticks a device. */
+#define update_serial_needed() \
+  (serial_irq_cycles | (u32)(serial_mode > SERIAL_MODE_GBP))
 
 // Register writes
 cpu_alert_type write_siocnt(u16 value);
