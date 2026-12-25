@@ -41,6 +41,7 @@ _##symbol:
 #define REG_V_FLAG        (23 * 4)
 #define REG_SLEEP_CYCLES  (24 * 4)
 #define OAM_UPDATED       (25 * 4)
+#define REG_SAVE          (26 * 4)
 #define PAL_UPDATED       (48 * 4)
 
 #define CPU_ALERT_HALT    (1 << 0)
@@ -488,6 +489,209 @@ defsymbl(arm_execute_block_user)
   restore_flags()
   bx lr
 .size arm_execute_block_user, .-arm_execute_block_user
+
+
+@ Block transfers of two or more words (LDM/STM/PUSH/POP).
+
+@ Input:
+@ r0: address of the first word (aligned)
+@ lr: the PC word, a branch over the transfer, the meta word (register
+@     list, word count in the top byte) and the transfer itself
+
+@ When every word is in one stretch of directly accessible memory, returns
+@ to the transfer (lr + 12) with the host address in r0. Otherwise the C
+@ handlers move the words and the return is to the branch (lr + 4).
+
+#define block_meta()                                                         ;\
+  save_flags()                                                               ;\
+  ldr r2, [lr, #8]                        /* r2 = meta                     */;\
+  mov r1, r0, lsr #24                     /* r1 = region                   */;\
+  mov r2, r2, lsr #24                     /* r2 = word count               */;\
+
+/* r1 = offset in the mirror, r2 = offset past the block */
+#define block_range(bits, limit, slow)                                       ;\
+  mov r1, r0, lsl #(32 - bits)                                               ;\
+  mov r1, r1, lsr #(32 - bits)                                               ;\
+  add r2, r1, r2, lsl #2                                                     ;\
+  cmp r2, #(limit)                                                           ;\
+  bhi slow                                                                   ;\
+
+#define block_return(base_off)                                               ;\
+  add r0, reg_base, #(base_off)                                              ;\
+  add r0, r0, r1                                                             ;\
+  restore_flags()                                                            ;\
+  add pc, lr, #12                                                            ;\
+
+#define load_registers_cond()                                                ;\
+  ldmne reg_base, {reg_x0, reg_x1, reg_x2, reg_x3, reg_x4, reg_x5}           ;\
+  bne 81f                                                                    ;\
+  load_registers_arm()                                                       ;\
+  81:
+
+@ Loads: IWRAM, a page of the read map for EWRAM, VRAM and the cartridge,
+@ the palette and OAM
+
+defsymbl(arm_block_load)
+  block_meta()
+  cmp r1, #0x03
+  bne 1f
+  block_range(15, 0x8000, 2f)
+  block_return(IWRAM_OFF+0x8000)
+1:
+  cmp r1, #0x02
+  cmpne r1, #0x06
+  beq 3f
+  cmp r1, #0x08
+  blo 6f
+  cmp r1, #0x0C
+  bhi 2f
+3:
+  mov r1, r0, lsr #15
+  add r1, reg_base, r1, lsl #2
+  ldr r1, [r1, #RDMAP_OFF]                @ r1 = page
+  cmp r1, #0
+  beq 2f
+  mov r2, r2, lsl #19
+  adds r2, r2, r0, lsl #17                @ carries past the end of the page
+  bhi 2f
+  mov r0, r0, lsl #17
+  add r0, r1, r0, lsr #17
+  restore_flags()
+  add pc, lr, #12
+6:
+  cmp r1, #0x05
+  beq 4f
+  cmp r1, #0x07
+  bne 2f
+  block_range(10, 0x400, 2f)
+  block_return(OAM_RAM_OFF)
+4:
+  block_range(10, 0x400, 2f)
+  block_return(PAL_RAM_OFF)
+2:
+  ldr r1, [lr]                            @ r1 = PC
+  str r1, [reg_base, #REG_PC]
+  ldr r1, [reg_base, #REG_CPSR]
+  tst r1, #0x20
+  store_registers_cond()
+  ldr r1, [lr, #8]
+  call_c_function(arm_block_load_slow)    @ r0 = the new PC, if loaded
+  ldr r1, [reg_base, #REG_CPSR]
+  tst r1, #0x20
+  load_registers_cond()
+  restore_flags()
+  add pc, lr, #4
+.size arm_block_load, .-arm_block_load
+
+@ Stores: IWRAM, EWRAM, VRAM below its mirrored part, and OAM. The palette
+@ is stored from here, since its colors are converted on the way.
+@ arm_block_store checks the last word for code, as a single store does;
+@ arm_block_store_safe checks none (a PUSH with the LR).
+
+#define palette_convert(color, dest, tmp)                                    ;\
+  and dest, color, #0x3E0                                                    ;\
+  lsl dest, dest, #1                                                         ;\
+  orr dest, color, lsl #11                                                   ;\
+  and tmp, color, #0x7C00                                                    ;\
+  orr dest, tmp, lsr #10                                                     ;\
+
+block_store_palette:
+  ldr r1, [reg_base, #REG_CPSR]
+  tst r1, #0x20
+  store_registers_cond()                  @ r3-r8 are free until reloaded
+  ldr r5, [lr, #8]
+  mov r5, r5, lsl #17
+  mov r5, r5, lsr #17                     @ r5 = register list
+  mov r4, r0, lsl #22
+  mov r4, r4, lsr #22                     @ r4 = offset in the palette
+  mov r6, reg_base                        @ r6 = the registers
+  add r7, reg_base, #PAL_RAM_OFF
+  add r8, reg_base, #PAL_CONV_OFF
+1:
+  movs r5, r5, lsr #1                     @ no flags are set from here ...
+  bcc 2f
+  ldr r1, [r6]
+  str r1, [r7, r4]
+  palette_convert(r1, r2, r3)
+  strh r2, [r8, r4]
+  mov r1, r1, lsr #16
+  palette_convert(r1, r2, r3)
+  add r3, r8, #2
+  strh r2, [r3, r4]
+  add r3, reg_base, r4, lsr #6            @ flag these 32 colors as updated
+  mov r2, #1
+  strb r2, [r3, #PAL_UPDATED]
+  add r4, r4, #4
+  bic r4, r4, #0x400
+2:
+  add r6, r6, #4
+  bne 1b                                  @ ... to here
+  ldr r1, [reg_base, #REG_CPSR]
+  tst r1, #0x20
+  load_registers_cond()
+  restore_flags()
+  add pc, lr, #4
+
+#define block_tag_check(tag_off, slow)                                       ;\
+  add r2, r2, reg_base                                                       ;\
+  add r2, r2, #(tag_off)                                                     ;\
+  ldr r2, [r2, #-4]                       /* tag of the last word          */;\
+  cmp r2, #0                                                                 ;\
+  bne slow                                                                   ;\
+
+#define block_tag_none(tag_off, slow)
+
+#define block_store_builder(name, tag_check, safe)                           ;\
+defsymbl(name)                                                               ;\
+  block_meta()                                                               ;\
+  cmp r1, #0x03                                                              ;\
+  bne 1f                                                                     ;\
+  block_range(15, 0x8000, 9f)                                                ;\
+  tag_check(IWRAM_OFF, 9f)                                                   ;\
+  block_return(IWRAM_OFF+0x8000)                                             ;\
+1:                                                                           ;\
+  cmp r1, #0x02                                                              ;\
+  bne 2f                                                                     ;\
+  block_range(18, 0x40000, 9f)                                               ;\
+  tag_check((EWRAM_OFF+0x40000), 9f)                                         ;\
+  block_return(EWRAM_OFF)                                                    ;\
+2:                                                                           ;\
+  cmp r1, #0x06                                                              ;\
+  bne 3f                                                                     ;\
+  block_range(17, 0x18000, 9f)                                               ;\
+  block_return(VRAM_OFF)                                                     ;\
+3:                                                                           ;\
+  cmp r1, #0x07                                                              ;\
+  bne 9f                                                                     ;\
+  block_range(10, 0x400, 9f)                                                 ;\
+  str lr, [reg_base, #OAM_UPDATED]        /* write non zero to signal      */;\
+  block_return(OAM_RAM_OFF)                                                  ;\
+9:                                                                           ;\
+  mov r1, r0, lsr #24                                                        ;\
+  cmp r1, #0x05                                                              ;\
+  beq block_store_palette                                                    ;\
+  ldr r1, [reg_base, #REG_CPSR]                                              ;\
+  tst r1, #0x20                                                              ;\
+  store_registers_cond()                                                     ;\
+  ldr r1, [lr, #8]                                                           ;\
+  mov r2, safe                                                               ;\
+  call_c_function(arm_block_store_slow)   /* r0 = address past the words   */;\
+
+block_store_builder(arm_block_store, block_tag_check, #0)
+  ldr r1, [reg_base, #REG_SAVE]           @ r1 = the last word, r0 = address
+  mov r2, r0, lsr #24
+  cmp r2, #15
+  mvnhi r2, #0
+  add r2, r2, #((STORE_TBL_OFF + 68*2 + 4) >> 2)
+  ldr r2, [reg_base, r2, lsl #2]          @ the 32 bit store handler
+  restore_flags()
+  bx r2                                   @ it returns to the branch
+.size arm_block_store, .-arm_block_store
+
+block_store_builder(arm_block_store_safe, block_tag_none, #1)
+  restore_flags()
+  add pc, lr, #4
+.size arm_block_store_safe, .-arm_block_store_safe
 
 
 @ Start program execution. Normally the mode should be Thumb and the

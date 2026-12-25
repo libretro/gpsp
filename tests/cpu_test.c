@@ -295,6 +295,90 @@ static const u32 code_fade[] = {
    0xe5858000, 0xeafffff6, 0x03007f00, 0x11111111,
 };
 
+/* Block transfers: an ARM and a Thumb function that save, change and
+ * restore registers and return by loading the PC, then blocks that
+ * straddle the end of EWRAM and of IWRAM, are loaded from the cartridge,
+ * stored to and loaded from VRAM and OAM, stored to I/O, and that load
+ * their own base register. Each word is a sum of what was read back.
+ *
+ *   r0-r3 = 0x11111111, 0x22220000, 0x00333300, 0x44000044;  r11 = 0
+ *   bl fa;  add r11, r11, r4;  add r11, r11, r7, ror #3
+ *   ldr r9, =0x0203FFF8;  stmia r9, {r0-r3};  ldmia r9, {r4-r7}
+ *   add r11, r11, r5, ror #5;  add r11, r11, r6, ror #7
+ *   mov r9, #0x08000000;  ldmia r9!, {r4, r5}
+ *   add r11, r11, r4;  add r11, r11, r9
+ *   ldr r9, =0x06000100;  stmia r9!, {r0-r3};  ldmdb r9, {r4-r7}
+ *   add r11, r11, r4, ror #9;  add r11, r11, r7, ror #11
+ *   ldr r9, =0x07000040;  stmia r9, {r2, r3};  ldmia r9, {r5, r6}
+ *   add r11, r11, r6, ror #13
+ *   ldr r9, =0x04000020;  stmia r9, {r0, r1}
+ *   ldr r9, =0x03000100;  stmia r9, {r1, r2, r3};  ldmia r9, {r5, r9, r10}
+ *   add r11, r11, r9, ror #15;  add r11, r11, r10, ror #17
+ *   mov r8, #0x02000000;  str r11, [r8];  adr r0, t + 1;  bx r0
+ * fa: stmfd sp!, {r4-r7, lr};  add r4, r0, r1;  add r7, r2, r3
+ *   stmfd sp!, {r4, r7};  mov r4, #0;  mov r7, #0;  ldmfd sp!, {r4, r7}
+ *   add sp, sp, #16;  ldmfd sp!, {pc}
+ * .thumb
+ * t: ldr r0, =0x55550000;  ldr r1, =0x00006666;  mov r6, #0
+ *   bl ft;  add r6, r4;  add r6, r5
+ *   ldr r3, =0x03007FFC;  stmia r3!, {r0, r1};  sub r3, #8
+ *   ldmia r3!, {r4, r5};  lsl r5, r5, #3
+ *   add r6, r5;  add r6, r4;  add r6, r3
+ *   ldr r3, =0x02000004;  str r6, [r3]
+ * 1: b 1b
+ * ft: push {r4, r5, lr};  add r4, r0, r1;  lsl r5, r4, #1
+ *   push {r4, r5};  mov r4, #0;  mov r5, #0;  pop {r4, r5}
+ *   add sp, #8;  pop {pc} */
+static const u32 code_block[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd0b4, 0xe59f00b4, 0xe59f10b4, 0xe59f20b4,
+   0xe59f30b4, 0xe3a0b000, 0xeb00001e, 0xe08bb004, 0xe08bb1e7, 0xe59f90a4,
+   0xe889000f, 0xe89900f0, 0xe08bb2e5, 0xe08bb3e6, 0xe3a09302, 0xe8b90030,
+   0xe08bb004, 0xe08bb009, 0xe59f9084, 0xe8a9000f, 0xe91900f0, 0xe08bb4e4,
+   0xe08bb5e7, 0xe59f9074, 0xe889000c, 0xe8990060, 0xe08bb6e6, 0xe59f9068,
+   0xe8890003, 0xe59f9064, 0xe889000e, 0xe8990620, 0xe08bb7e9, 0xe08bb8ea,
+   0xe3a08402, 0xe588b000, 0xe28f004d, 0xe12fff10, 0xe92d40f0, 0xe0804001,
+   0xe0827003, 0xe92d0090, 0xe3a04000, 0xe3a07000, 0xe8bd0090, 0xe28dd010,
+   0xe8bd8000, 0x03007f00, 0x11111111, 0x22220000, 0x00333300, 0x44000044,
+   0x0203fff8, 0x06000100, 0x07000040, 0x04000020, 0x03000100, 0x490e480d,
+   0xf0002600, 0x1936f80d, 0x4b0c1976, 0x3b08c303, 0x00edcb30, 0x19361976,
+   0x4b0918f6, 0xe7fe601e, 0x1844b530, 0xb4300065, 0x25002400, 0xb002bc30,
+   0x46c0bd00, 0x55550000, 0x00006666, 0x03007ffc, 0x02000004,
+};
+
+/* A block store over code that already ran is noticed: the function in
+ * IWRAM returns 1, then 2 once its first instruction is replaced.
+ *
+ *   mov r8, #0x02000000;  ldr r9, =0x03000200
+ *   ldr r4, =0xE3A00001 (mov r0, #1);  ldr r5, =0xE12FFF1E (bx lr)
+ *   stmia r9, {r4, r5};  mov lr, pc;  bx r9;  str r0, [r8]
+ *   add r4, r4, #1
+ *   stmia r9, {r4, r5};  mov lr, pc;  bx r9;  str r0, [r8, #4]
+ * 1: b 1b */
+static const u32 code_block_smc[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd034, 0xe3a08402, 0xe59f9030, 0xe59f4030,
+   0xe59f5030, 0xe8890030, 0xe1a0e00f, 0xe12fff19, 0xe5880000, 0xe2844001,
+   0xe8890030, 0xe1a0e00f, 0xe12fff19, 0xe5880004, 0xeafffffe, 0x03007f00,
+   0x03000200, 0xe3a00001, 0xe12fff1e,
+};
+
+/* The fade test above with block stores to the palette: colors 0 to 3
+ * are stored with STMIA, color 1 green on line 50 and red after the last
+ * line.
+ *
+ *   (setup as above)
+ *   mov r7, #0x03E00000;  mov r8, #0;  mov r9, #0x001F0000;  mov r10, #0
+ * 2: ldrh r0, [r4, #6];  cmp r0, #50;  bne 2b;  stmia r5, {r7, r8}
+ * 3: ldrh r0, [r4, #6];  cmp r0, #161;  bne 3b;  stmia r5, {r9, r10}
+ *   b 2b */
+static const u32 code_fade_block[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd078, 0xe3a04301, 0xe3a05405, 0xe3a06406,
+   0xe59f006c, 0xe3a01008, 0xe4860004, 0xe2511001, 0x1afffffc, 0xe3a0001f,
+   0xe1c500b2, 0xe3a00b02, 0xe1c400b8, 0xe3a00081, 0xe1c405b0, 0xe3a00008,
+   0xe1c405b4, 0xe3a00c01, 0xe1c400b0, 0xe3a0763e, 0xe3a08000, 0xe3a0981f,
+   0xe3a0a000, 0xe1d400b6, 0xe3500032, 0x1afffffc, 0xe8850180, 0xe1d400b6,
+   0xe35000a1, 0x1afffffc, 0xe8850600, 0xeafffff6, 0x03007f00, 0x11111111,
+};
+
 struct cpu_case
 {
    const char *name;
@@ -335,6 +419,11 @@ static const struct cpu_case cases[] = {
    CASE("open bus block loads",       code_block_open,    4, 0,
          0xe8940003, 0xeafffffe),
    CASE("palette stores under a fade", code_fade,          8, 2,
+         0xf3ef, 0x7fcf),
+   CASE("block transfers",            code_block,         4, 0,
+         0xa8203903, 0x5858e666),
+   CASE("block store over code",      code_block_smc,     4, 0, 1, 2),
+   CASE("palette block stores under a fade", code_fade_block, 8, 2,
          0xf3ef, 0x7fcf),
    CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
    CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
