@@ -18,25 +18,16 @@
  */
 
 
-/* The link cable over the frontend's link bus (libretro.h,
- * RETRO_ENVIRONMENT_GET_LINK_INTERFACE), protocol "gba-sio".
- *
- * Time on the cable is the emulated time of this console in CPU cycles. A
- * frame is always FRAME_SPAN cycles, and what the CPU ran past the end of one
- * is what the video counter already owes, so the clock follows from the frame
- * edge. Nothing runs past the grant of the bus: it is an event of the
- * scheduler like any other (link_sio_next_event).
+/* The link cable over the frontend's link bus (link_bus.h), protocol
+ * "gba-sio".
  *
  * All work is done in link_sio_step(), which update_gba() reaches through
  * update_serial(). Register writes only leave a note (ACTION_*) and ask for
  * the next event to be recomputed. */
 
-#include <libretro.h>
 #include "common.h"
+#include "link_bus.h"
 
-#define GBA_CLOCK        16777216
-#define FRAME_SPAN       280896     /* 228 lines of 1232 cycles */
-#define LINE_DRAW        960        /* video_count at the start of a line */
 #define MAX_UNITS        4
 
 /* Payload: kind, sender, two zero bytes, two little endian words. It is
@@ -70,30 +61,9 @@
 #define GRAIN_NORMAL_32  240        /* 256 */
 #define GRAIN_MULTI_MAX  512
 #define FIRST_XFER_MIN   (GRAIN_IDLE + 512)
-#define ACTIVE_HOLD      GBA_CLOCK
+#define ACTIVE_HOLD      LINK_CLOCK
 
-#define QUEUE_LEN        32         /* a power of two */
-
-typedef struct
-{
-  u64 tick;
-  u32 from;
-  u8  msg[MSG_LEN];
-} link_msg;
-
-/* The messages the bus handed out that are due later. They come in the order
- * they land in, are received into their slot and are read from there. */
-static link_msg queue[QUEUE_LEN];
-static u32 queue_head, queue_count;
-
-static struct retro_link_interface link_if;
-static retro_link_port_t *link_port;
-static u64 now;            /* derived from frame_edge at each frame */
-static u64 grant;          /* the machine may run up to here */
-
-/* Saved, along with the queue */
-static u64 frame_edge;     /* start of this frame */
-static u64 promise;        /* nothing is sent before this tick */
+/* Saved, along with the bus */
 static u64 active_until;   /* a transfer was seen not long before this */
 static u64 start_tick;     /* our word is taken here (xfer_latch) */
 static u64 finish_tick;
@@ -146,7 +116,7 @@ static u32 transfer_cycles(void)
 
 static u32 sync_grain(void)
 {
-  if (units && now < active_until)
+  if (units && link_bus.now < active_until)
   {
     switch (sio_mode())
     {
@@ -257,7 +227,7 @@ static void send_msg(u64 tick, unsigned to, u32 kind, u32 a, u32 b)
   put_word(&msg[0], kind | (self_id << 8));
   put_word(&msg[4], a);
   put_word(&msg[8], b);
-  link_if.send_msg(link_port, MAX(tick, promise), to, msg, sizeof(msg));
+  link_bus_send(tick, to, msg, sizeof(msg));
 }
 
 /* Takes the word this unit sends */
@@ -292,12 +262,12 @@ static void start_transfer(void)
   if (units && !(mode == MODE_MULTI && self_id))
   {
     /* The others may have promised to be silent for GRAIN_IDLE */
-    if (now >= active_until)
+    if (link_bus.now >= active_until)
       cycles = MAX(cycles, FIRST_XFER_MIN);
 
-    start_tick   = MAX(now, promise);
+    start_tick   = MAX(link_bus.now, link_bus.promise);
     finish_tick  = start_tick + cycles;
-    active_until = now + ACTIVE_HOLD;
+    active_until = link_bus.now + ACTIVE_HOLD;
     xfer_active  = 2;
     send_msg(start_tick, RETRO_LINK_BROADCAST, MSG_XFER_START, cycles, 0);
     send_msg(start_tick, RETRO_LINK_BROADCAST, MSG_XFER_DATA, latch_word(), 0);
@@ -305,7 +275,7 @@ static void start_transfer(void)
   else
   {
     /* An empty cable still clocks the bits in, all ones */
-    finish_tick = now + cycles;
+    finish_tick = link_bus.now + cycles;
     xfer_active = 1;
   }
 }
@@ -324,19 +294,19 @@ static void apply_msg(const link_msg *m)
     case MSG_MODE:
       peer_mode[from] = a & 0xF;
       peer_seen      |= 1 << from;
-      send_msg(now, from, MSG_STATE_ACK, 1, b);
+      send_msg(link_bus.now, from, MSG_STATE_ACK, 1, b);
       break;
 
     case MSG_LINES:
       peer_lines[from] = a & 0xFF;
       peer_seen       |= 0x10 << from;
-      send_msg(now, from, MSG_STATE_ACK, 2, b);
+      send_msg(link_bus.now, from, MSG_STATE_ACK, 2, b);
       break;
 
     case MSG_XFER_START:
     {
       u32 mode = sio_mode();
-      active_until = now + ACTIVE_HOLD;
+      active_until = link_bus.now + ACTIVE_HOLD;
       /* The first unit has the clock in multiplayer mode, any unit in the
        * normal modes */
       if (xfer_active || mode > MODE_MULTI || peer_mode[from] != mode ||
@@ -352,7 +322,7 @@ static void apply_msg(const link_msg *m)
     }
 
     case MSG_XFER_DATA:
-      active_until = now + ACTIVE_HOLD;
+      active_until = link_bus.now + ACTIVE_HOLD;
       if (xfer_active == 2)
       {
         xfer_data[from] = a;
@@ -378,7 +348,7 @@ static bool finish_transfer(void)
     }
     /* The program loads its next word in the interrupt handler */
     if (units && self_id)
-      word_ready = now + sync_grain();
+      word_ready = link_bus.now + sync_grain();
   }
   else
   {
@@ -396,48 +366,11 @@ static bool finish_transfer(void)
   }
 
   if (units)
-    active_until = now + ACTIVE_HOLD;
+    active_until = link_bus.now + ACTIVE_HOLD;
   xfer_active = 0;
   xfer_latch  = 0;
   siocnt     &= ~0x80;
   return (siocnt & 0x4000) != 0;
-}
-
-/* Receives all the bus hands out, as after each advance */
-static void drain_bus(void)
-{
-  while (queue_count < QUEUE_LEN)
-  {
-    link_msg *m   = &queue[(queue_head + queue_count) & (QUEUE_LEN - 1)];
-    unsigned from = 0;
-    uint64_t tick = 0;
-    size_t len    = sizeof(m->msg);
-
-    if (link_if.recv_msg(link_port, &tick, &from, m->msg, &len))
-    {
-      if (len == sizeof(m->msg))
-      {
-        m->tick = tick;
-        m->from = from;
-        queue_count++;
-      }
-    }
-    else if (!len || !link_if.recv_msg(link_port, NULL, NULL, NULL, NULL))
-      break;    /* no more; what is too long is dropped */
-  }
-}
-
-static void advance_bus(u64 tick, u64 request)
-{
-  u64 frame_end = frame_edge + FRAME_SPAN;
-  u64 safe      = tick + sync_grain();
-
-  if (safe > promise)
-    promise = safe;
-  request = MIN(request, promise);
-  request = MIN(request, frame_end);
-  grant   = link_if.advance(link_port, tick, promise, request, NULL);
-  drain_bus();
 }
 
 /* Brings the port up to date with the clock. Returns whether to raise the
@@ -445,46 +378,39 @@ static void advance_bus(u64 tick, u64 request)
  * nothing can be sent then. */
 static bool link_sio_step(void)
 {
-  bool irq      = false;
-  u64 frame_end = frame_edge + FRAME_SPAN;
-  if (now >= frame_end)
+  const link_msg *m;
+  bool irq = false;
+  if (link_bus_frame_over())
     return false;
 
-  /* The clock may be past the grant by the instruction (or the translated
-   * block) that crossed it. What lands on the way is handled before the next
-   * advance: that one promises silence for longer, and an answer would come
-   * too late. */
+  /* What lands on the way is handled before the next advance: that one
+   * promises silence for longer, and an answer would come too late. */
   for (;;)
   {
-    while (queue_count && queue[queue_head].tick <= now)
-    {
-      const link_msg *m = &queue[queue_head];
-      queue_head = (queue_head + 1) & (QUEUE_LEN - 1);
-      queue_count--;
+    while ((m = link_bus_next()))
       apply_msg(m);
-    }
 
-    if (xfer_latch && now >= start_tick)
+    if (xfer_latch && link_bus.now >= start_tick)
     {
       xfer_latch = 0;
       send_msg(start_tick, RETRO_LINK_BROADCAST, MSG_XFER_DATA, latch_word(),
                0);
     }
 
-    if (now < grant)
+    if (link_bus.now < link_bus.grant)
       break;
-    advance_bus(grant, RETRO_LINK_UNBOUNDED);
+    link_bus_advance(sync_grain());
   }
 
   if (actions & ACTION_MODE)
-    send_msg(now, RETRO_LINK_BROADCAST, MSG_MODE, sio_mode(), STATE_TOKEN);
+    send_msg(link_bus.now, RETRO_LINK_BROADCAST, MSG_MODE, sio_mode(), STATE_TOKEN);
   if (actions & ACTION_LINES)
-    send_msg(now, RETRO_LINK_BROADCAST, MSG_LINES, rcnt & 0xFF, STATE_TOKEN);
+    send_msg(link_bus.now, RETRO_LINK_BROADCAST, MSG_LINES, rcnt & 0xFF, STATE_TOKEN);
   if ((actions & ACTION_START) && !xfer_active)
     start_transfer();
   actions = 0;
 
-  if (xfer_active && now >= finish_tick)
+  if (xfer_active && link_bus.now >= finish_tick)
     irq = finish_transfer();
 
   refresh_regs();
@@ -494,12 +420,10 @@ static bool link_sio_step(void)
 /* Reads who is on the cable. It only changes between frames. */
 static void update_units(void)
 {
-  unsigned count = 0;
-  int id         = link_if.peers(link_port, &count);
-
-  if (id < 0 || id >= MAX_UNITS || count < 2 || count > MAX_UNITS)
+  u32 id, count = link_bus_units(&id);
+  if (count > MAX_UNITS)
     id = count = 0;
-  if ((u32)id == self_id && count == units)
+  if (id == self_id && count == units)
     return;
 
   self_id       = id;
@@ -563,58 +487,34 @@ cpu_alert_type link_sio_write_rcnt(u16 value)
 /* Cycles until the port needs to be looked at */
 u32 link_sio_next_event(void)
 {
-  u64 tick = grant;
-  if (now >= frame_edge + FRAME_SPAN)
-    return ~0U;
+  u64 tick = RETRO_LINK_UNBOUNDED;
   if (actions)
-    return 0;
-  if (queue_count && queue[queue_head].tick < tick)
-    tick = queue[queue_head].tick;
-  if (xfer_latch && start_tick < tick)
-    tick = start_tick;
-  if (xfer_active && finish_tick < tick)
-    tick = finish_tick;
-
-  if (tick <= now)
-    return 0;
-  tick -= now;
-  return (tick < ~0U) ? (u32)tick : ~0U;
+    tick = 0;
+  if (xfer_latch)
+    tick = MIN(tick, start_tick);
+  if (xfer_active)
+    tick = MIN(tick, finish_tick);
+  return link_bus_until(tick);
 }
 
 bool link_sio_update(unsigned cycles)
 {
-  now += cycles;
+  link_bus.now += cycles;
   return link_sio_step();
 }
 
 void link_sio_frame_start(void)
 {
   u32 event;
-  s32 owed = LINE_DRAW - video_count;
-
-  now   = frame_edge + MAX(owed, 0);
-  grant = RETRO_LINK_UNBOUNDED;
-  if (link_port)
-  {
-    advance_bus(frame_edge, RETRO_LINK_UNBOUNDED);
-    update_units();
-  }
-
+  link_bus_frame_start(sync_grain());
+  update_units();
   event          = link_sio_next_event();
   execute_cycles = MIN(execute_cycles, event);
 }
 
 void link_sio_frame_end(void)
 {
-  u64 frame_end = frame_edge + FRAME_SPAN;
-  if (link_port)
-  {
-    /* The last instruction may have crossed the grant as well */
-    while (grant < frame_end)
-      advance_bus(grant, RETRO_LINK_UNBOUNDED);
-    advance_bus(frame_end, frame_end);
-  }
-  frame_edge = frame_end;
+  link_bus_frame_end(sync_grain());
 }
 
 /* The port after a reset of the console. The cable, its clock and what is on
@@ -632,10 +532,9 @@ void link_sio_reset(void)
 
 static void forget_link(void)
 {
-  now         = frame_edge = promise = 0;
+  link_bus_forget();
   start_tick  = finish_tick = 0;
   self_id     = units = 0;
-  queue_head  = queue_count = 0;
   peer_seen   = xfer_received = 0;
   memset(xfer_data, 0, sizeof(xfer_data));
   memset(peer_mode, 0, sizeof(peer_mode));
@@ -647,25 +546,15 @@ bool link_sio_open(bool (*env)(unsigned cmd, void *data))
 {
   static const struct retro_link_port_info port =
   {
-    0, RETRO_LINK_PROTOCOL_GBA_SIO, "Link Cable", GBA_CLOCK, MAX_UNITS, 0, 0
+    0, RETRO_LINK_PROTOCOL_GBA_SIO, "Link Cable", LINK_CLOCK, MAX_UNITS, 0, 0
   };
-  static const struct retro_link_port_info *const ports[] = { &port, NULL };
-
   link_sio_close();
-  memset(&link_if, 0, sizeof(link_if));
-  link_if.interface_version = RETRO_LINK_INTERFACE_VERSION;
-  link_if.ports             = ports;
-  if (env(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link_if))
-    link_port = link_if.attach(port.port, port.protocol_id, port.clock_rate);
-  return link_port != NULL;
+  return link_bus_open(env, &port);
 }
 
 void link_sio_close(void)
 {
-  if (link_port)
-    link_if.detach(link_port);
-  link_port = NULL;
-  grant     = RETRO_LINK_UNBOUNDED;
+  link_bus_close();
   forget_link();
 }
 
@@ -677,7 +566,8 @@ void link_sio_close(void)
 
 static u64 *const saved_ticks[] =
 {
-  &frame_edge, &promise, &active_until, &start_tick, &finish_tick, &word_ready
+  &link_bus.frame_edge, &link_bus.promise, &active_until, &start_tick, &finish_tick,
+  &word_ready
 };
 
 static u32 *const saved_words[] =
@@ -691,7 +581,6 @@ static u32 *const saved_words[] =
 
 #define SAVED_TICKS    (sizeof(saved_ticks) / sizeof(saved_ticks[0]))
 #define SAVED_WORDS    (sizeof(saved_words) / sizeof(saved_words[0]))
-#define STATE_MSG      (3 * 4 + MSG_LEN)
 #define STATE_FIXED    ((1 + SAVED_TICKS * 2 + SAVED_WORDS + 1) * 4)
 
 unsigned link_sio_write_savestate(u8 *dst)
@@ -704,7 +593,7 @@ unsigned link_sio_write_savestate(u8 *dst)
 
   *dst++ = BSON_TYPE_BIN;
   bson_write_cstring(dst, STATE_KEY);
-  bson_write_u32(dst, STATE_FIXED + queue_count * STATE_MSG);
+  bson_write_u32(dst, STATE_FIXED + link_bus_queue_size(link_bus.queue_count, MSG_LEN));
   *dst++ = 0;
 
   bson_write_u32(dst, STATE_VERSION);
@@ -716,16 +605,8 @@ unsigned link_sio_write_savestate(u8 *dst)
   for (i = 0; i < SAVED_WORDS; i++)
     bson_write_u32(dst, *saved_words[i]);
 
-  bson_write_u32(dst, queue_count);
-  for (i = 0; i < queue_count; i++)
-  {
-    const link_msg *m = &queue[(queue_head + i) & (QUEUE_LEN - 1)];
-    bson_write_u32(dst, (u32)m->tick);
-    bson_write_u32(dst, (u32)(m->tick >> 32));
-    bson_write_u32(dst, m->from);
-    memcpy(dst, m->msg, MSG_LEN);
-    dst += MSG_LEN;
-  }
+  bson_write_u32(dst, link_bus.queue_count);
+  dst = link_bus_write_queue(dst, MSG_LEN);
   return (unsigned)(dst - startp);
 }
 
@@ -749,7 +630,8 @@ bool link_sio_check_savestate(const u8 *src)
   id    = bson_read_u32(words);
   num   = bson_read_u32(words + 4);
   count = bson_read_u32(p + STATE_FIXED - 4);
-  return count <= QUEUE_LEN && size == STATE_FIXED + count * STATE_MSG &&
+  return count <= LINK_QUEUE_LEN &&
+         size == STATE_FIXED + link_bus_queue_size(count, MSG_LEN) &&
          num <= MAX_UNITS && num != 1 && id < MAX(num, 1);
 }
 
@@ -772,14 +654,6 @@ bool link_sio_read_savestate(const u8 *src)
   for (i = 0; i < SAVED_WORDS; i++, p += 4)
     *saved_words[i] = bson_read_u32(p);
 
-  queue_head  = 0;
-  queue_count = bson_read_u32(p);
-  p += 4;
-  for (i = 0; i < queue_count; i++, p += STATE_MSG)
-  {
-    queue[i].tick = bson_read_u32(p) | ((u64)bson_read_u32(p + 4) << 32);
-    queue[i].from = bson_read_u32(p + 8);
-    memcpy(queue[i].msg, p + 12, MSG_LEN);
-  }
+  link_bus_read_queue(p + 4, bson_read_u32(p), MSG_LEN);
   return true;
 }
