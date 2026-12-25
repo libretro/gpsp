@@ -87,6 +87,7 @@ _##symbol:
 #define PAL_RAM_OFF       0x600
 #define IOREG_OFF         0xA00
 #define PALCNV_RAM_OFF    0xE00
+#define IBTC_OFF         0x2000
 
 // Used for SWI handling
 #define MODE_SUPERVISOR       0x13
@@ -198,23 +199,67 @@ defsymbl(a64_cheat_hook)
 // Input:
 // r0: PC to branch to
 
-defsymbl(a64_indirect_branch_arm)
-  store_registers()
-  bl block_lookup_address_arm
-  load_registers()
+// A hit in the indirect branch target cache jumps straight to the
+// translated block, with the guest registers still in place. The cache maps
+// a guest PC and mode to a host address: 1024 entries of {key, address} in
+// the reg_base block, keyed Thumb = pc | 1, ARM = (pc & ~3) | 2 (zero never
+// matches), cleared by flush_translation_cache_ram/rom.
+// Uses x1-x5; the key waits in REG_SAVE across the C lookup.
+
+#define ibtc_entry_addr()                                                    ;\
+  eor w2, w1, w1, lsr #12                 /* hash the key                  */;\
+  add x3, reg_base, #IBTC_OFF                                                ;\
+  ubfx w2, w2, #1, #10                    /* 10 bit index                  */;\
+  add x3, x3, x2, lsl #4                  /* 16 byte entries               */;\
+
+#define ibtc_branch(type)                                                    ;\
+  ibtc_entry_addr()                                                          ;\
+  ldp x4, x5, [x3]                        /* cached key, host address      */;\
+  cmp x4, x1                                                                 ;\
+  b.ne 9f                                 /* miss: look it up              */;\
+  br x5                                                                      ;\
+9:                                                                           ;\
+  str w1, [reg_base, #REG_SAVE]                                              ;\
+  store_registers()                                                          ;\
+  bl block_lookup_address_##type                                             ;\
+  ldr w1, [reg_base, #REG_SAVE]                                              ;\
+  load_registers()                                                           ;\
+  cmp x0, #0                              /* failed lookups and bad        */;\
+  ccmn x0, #1, #4, ne                     /* targets are not cached        */;\
+  b.eq 8f                                                                    ;\
+  ibtc_entry_addr()                                                          ;\
+  stp x1, x0, [x3]                                                           ;\
+8:                                                                           ;\
   br x0
+
+#define ibtc_key_arm()                                                       ;\
+  and w1, w0, #0xFFFFFFFC                                                    ;\
+  orr w1, w1, #2                                                             ;\
+
+#define ibtc_key_thumb()                                                     ;\
+  orr w1, w0, #1                                                             ;\
+
+defsymbl(a64_indirect_branch_arm)
+  ibtc_key_arm()
+  ibtc_branch(arm)
 
 defsymbl(a64_indirect_branch_thumb)
-  store_registers()
-  bl block_lookup_address_thumb
-  load_registers()
-  br x0
+  ibtc_key_thumb()
+  ibtc_branch(thumb)
 
 defsymbl(a64_indirect_branch_dual)
-  store_registers()
-  bl block_lookup_address_dual
-  load_registers()
-  br x0
+  ldr w2, [reg_base, #REG_CPSR]
+  tbnz w0, #0, 1f
+  add w0, w0, #2                          // two LSB are cleared after
+  and w2, w2, #0xFFFFFFDF                 // going to ARM mode
+  str w2, [reg_base, #REG_CPSR]
+  ibtc_key_arm()
+  ibtc_branch(arm)
+1:
+  orr w2, w2, #0x20                       // going to Thumb mode
+  str w2, [reg_base, #REG_CPSR]
+  ibtc_key_thumb()
+  ibtc_branch(thumb)
 
 
 // Read CPSR and SPSR values
@@ -814,6 +859,9 @@ defsymbl(io_registers)
   .space 0x400
 defsymbl(palette_ram_converted)
   .space 0x400
+  .space 0xE00    // Padding
+defsymbl(ibtc_table)
+  .space 0x4000   // 1024 entries of {key, host address}
 
 #if defined(__linux__) && defined(__ELF__)
   .section .note.GNU-stack,"",%progbits

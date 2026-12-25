@@ -58,9 +58,12 @@ u8 *ram_translation_ptr = ram_translation_cache;
 #define RAM_CACHE_START_OFFSET 16
 
 #if defined(ARM_ARCH)
-/* Indirect branch target cache of the ARM stubs (see arm_stub.S): no entry
-   may outlive the translated code it points to. */
+/* Indirect branch target cache of the ARM stubs (see arm_stub.S and
+   arm64_stub.S): no entry may outlive the translated code it points to. */
 extern u32 ibtc_table[1024 * 2];
+#define ibtc_clear() memset(ibtc_table, 0, sizeof(ibtc_table))
+#elif defined(ARM64_ARCH)
+extern u64 ibtc_table[1024 * 2];
 #define ibtc_clear() memset(ibtc_table, 0, sizeof(ibtc_table))
 #else
 #define ibtc_clear()
