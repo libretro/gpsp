@@ -174,7 +174,8 @@ bool gba_load_state(const void* src)
       !main_check_savestate(srcptr) ||
       !memory_check_savestate(srcptr) ||
       !sound_check_savestate(srcptr) ||
-      !link_sio_check_savestate(srcptr))
+      !link_sio_check_savestate(srcptr) ||
+      !rfu_check_savestate(srcptr))
      return false;
 
   if (!(cpu_read_savestate(srcptr) &&
@@ -182,7 +183,8 @@ bool gba_load_state(const void* src)
       main_read_savestate(srcptr) &&
       memory_read_savestate(srcptr) &&
       sound_read_savestate(srcptr) &&
-      link_sio_read_savestate(srcptr)))
+      link_sio_read_savestate(srcptr) &&
+      rfu_read_savestate(srcptr)))
   {
      // TODO: this should not happen if the validation above is accurate.
      return false;
@@ -226,6 +228,7 @@ void gba_save_state(void* dst)
   wrptr += main_write_savestate(wrptr);
   wrptr += memory_write_savestate(wrptr);
   wrptr += link_sio_write_savestate(wrptr);
+  wrptr += rfu_write_savestate(wrptr);
   /* What is left, less room for the padding element */
   wrptr += sound_write_savestate(wrptr,
       GBA_STATE_MEM_SIZE - (unsigned)(wrptr - stptr) - 64);

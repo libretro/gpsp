@@ -1337,6 +1337,8 @@ bool retro_load_game(const struct retro_game_info* info)
       if (link_sio_open(environ_cb))
          serial_mode = SERIAL_MODE_LINK_CABLE;
    }
+   else if (serial_setting == SERIAL_MODE_RFU)
+      rfu_link_open(environ_cb);
 
    reset_gba();
 
@@ -1476,6 +1478,8 @@ void retro_run(void)
 
    if (serial_mode == SERIAL_MODE_LINK_CABLE)
       link_sio_frame_start();
+   else if (serial_mode == SERIAL_MODE_RFU)
+      rfu_link_frame_start();
 
    /* This runs just a frame */
    #ifdef HAVE_DYNAREC
@@ -1502,6 +1506,7 @@ void retro_run(void)
    switch (serial_mode) {
    case SERIAL_MODE_RFU:
      rfu_frame_update();
+     rfu_link_frame_end();
      break;
    case SERIAL_MODE_SERIAL_POKE:
      serialpoke_frame_update();

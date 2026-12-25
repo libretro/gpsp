@@ -1,7 +1,7 @@
-/* Link cable test: two to four consoles, each in a process of its own, joined
- * by a small link bus over pipes that also checks the rules of
- * RETRO_ENVIRONMENT_GET_LINK_INTERFACE. They run a program that uses every
- * mode of the port and checks each word it gets.
+/* Link cable and wireless adapter test: several consoles, each in a process
+ * of its own, joined by a small link bus over pipes that also checks the
+ * rules of RETRO_ENVIRONMENT_GET_LINK_INTERFACE, or by netplay packets over
+ * the same pipes. They run programs that check each word they get.
  *
  *   make -C tests link      (takes HAVE_DYNAREC, CPU_ARCH, TEST_CC and
  *                            TEST_RUN as the cpu test does) */
@@ -21,12 +21,19 @@
 
 typedef unsigned int u32;
 
-#define ROM_PATH    "link_test.gba"
+#define ROM_PATH    "link_test%u.gba"   /* one for each unit */
 #define ROM_SIZE    0x10000
-#define MAX_UNITS   4
+#define MAX_UNITS   5
 #define RUN_FRAMES  60
 #define FRAME_SPAN  280896
 #define MAX_QUEUED  1024
+
+enum { UNPLUGGED, CABLE, WIRELESS, NETPLAY };
+
+static const char *const mode_names[] =
+{
+   "unplugged", "cable", "wireless", "netplay wireless"
+};
 
 /* Every unit runs this. In round n unit u sends 0x100 + n * 16 + u, so each
  * knows what it has to receive. At 0x02000000 it keeps the number of wrong
@@ -67,6 +74,47 @@ static const u32 code_link[] = {
 };
 #define UNITS_WORD  0x00000002  /* the last word before the literals */
 
+/* The wireless adapter: the first unit ("role" is 0) hosts, the others look
+ * for it, check what it broadcasts and connect. In round n the host sends n
+ * and ~n and waits for the adapter to report an answer; client c answers with
+ * n * 16 + c and n. The host checks the sum of what it gets. At 0x02000000
+ * are the number of wrong rounds and the number of rounds. */
+static const u32 code_wireless[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd2ac, 0xe59f82ac, 0xe3a09402, 0xe289ac01,
+   0xe3a0b000, 0xe3a07000, 0xe3a00902, 0xe1c803b4, 0xe59f0294, 0xe1c803b4,
+   0xe59f0290, 0xe1c803b4, 0xe1c803b4, 0xe3a00000, 0xe1c803b4, 0xe59f0280,
+   0xeb00006b, 0xe59f027c, 0xeb000069, 0xe59f0258, 0xe3500000, 0x1a000031,
+   0xe59f026c, 0xe3a01006, 0xe48a0004, 0xe2800001, 0xe2511001, 0x1afffffb,
+   0xe24aa018, 0xe59f0254, 0xeb000065, 0xe3a00019, 0xeb000063, 0xe3a0001a,
+   0xeb000061, 0xe59f121c, 0xe2411001, 0xe1500001, 0x1afffff9, 0xe2877001,
+   0xe3a00008, 0xe58a0000, 0xe58a7004, 0xe1e00007, 0xe58a0008, 0xe59f0218,
+   0xeb000055, 0xeb00006d, 0xe3a05000, 0xe3a04000, 0xe3a00026, 0xeb000050,
+   0xe28a1004, 0xe2500001, 0xc4912004, 0xc0844002, 0xc2855001, 0xcafffffa,
+   0xe59f11c0, 0xe2411001, 0xe1550081, 0xbafffff3, 0xe0020791, 0xe0822202,
+   0xe2413001, 0xe0000193, 0xe08220a0, 0xe1520004, 0x128bb001, 0xe8890800,
+   0xe5897004, 0xeaffffde, 0xe3a0001c, 0xeb00003a, 0xe3a0001d, 0xeb000038,
+   0xe3500007, 0xbafffffb, 0xe59a5000, 0xe59a1018, 0xe59f0190, 0xe1500001,
+   0x128bb001, 0xe3a0001e, 0xeb00002f, 0xe58a5000, 0xe59f017c, 0xeb00002c,
+   0xe3a00020, 0xeb00002a, 0xe59a0000, 0xe3100401, 0x1afffffa, 0xe3100402,
+   0x1affffe8, 0xe3a00021, 0xeb000023, 0xe59a0000, 0xe1a06820, 0xe2066003,
+   0xe3a00026, 0xeb00001e, 0xe59a0000, 0xe3500000, 0x0afffffa, 0xe2877001,
+   0xe99a0006, 0xe3500008, 0x01510007, 0x01e01007, 0x01510002, 0x128bb001,
+   0xe0861106, 0xe2811008, 0xe3a00008, 0xe1a00110, 0xe58a0000, 0xe0860207,
+   0xe58a0004, 0xe58a7008, 0xe3a00fc9, 0xeb00000a, 0xe589b000, 0xe5897004,
+   0xeaffffe6, 0xe5880020, 0xe59f10e0, 0xe1c812b8, 0xe1d812b8, 0xe3110080,
+   0x1afffffc, 0xe5980020, 0xe12fff1e, 0xe92d4070, 0xe1a04420, 0xe3800499,
+   0xe3800866, 0xebfffff2, 0xe1a0600a, 0xe2544001, 0xa4960004, 0xabffffee,
+   0xe3540000, 0xcafffffa, 0xe3a00102, 0xebffffea, 0xe1a05420, 0xe20550ff,
+   0xe1a0600a, 0xe1a04005, 0xe2544001, 0xa3a00102, 0xabffffe3, 0xa4860004,
+   0xe3540000, 0xcafffff9, 0xe1a00005, 0xe8bd8070, 0xe59f3064, 0xe1c832b8,
+   0xe3a03a01, 0xe1c832b8, 0xe3a03d42, 0xe1c832b8, 0xe1d832b8, 0xe3130080,
+   0x1afffffc, 0xe5983020, 0xe3530102, 0x1afffff7, 0xe12fff1e, 0x00000001,
+   0x00000002, 0x03007f00, 0x04000100, 0x000080a2, 0x000080a0, 0x7fff494e,
+   0xb0bb8001, 0xaaa10000, 0x00000616, 0x00000325, 0xaaa10005, 0x0000011f,
+   0x00001083, 0x00001008,
+};
+#define WIRELESS_ROLE_END 0xe12fff1e /* bx lr: "role" and "units" follow */
+
 /* A multiplayer transfer with nothing plugged in ends, with all ones.
  *
  *   mov r8, #0x02000000;  ldr r9, =0x04000100
@@ -88,7 +136,7 @@ struct packet
 {
    uint64_t tick;             /* the promise, or the stamp of the message */
    u32 len;                   /* 0: a promise */
-   unsigned char msg[20];
+   unsigned char msg[104];
 };
 
 struct queued
@@ -103,7 +151,7 @@ static struct queued queue[MAX_QUEUED];
 static unsigned queued;
 static unsigned units, self;
 static uint64_t promise, local_tick, grant;
-static int attached, in_run, use_drc, plugged;
+static int attached, in_run, use_drc, mode;
 static int broken;            /* a rule of the interface was broken */
 
 #define RULE(cond) \
@@ -146,7 +194,8 @@ static void read_packet(unsigned from)
 static retro_link_port_t *bus_attach(unsigned port, const char *protocol,
       uint64_t rate)
 {
-   RULE(port == 0 && rate == 16777216 && !strcmp(protocol, "gba-sio"));
+   RULE(port == 0 && rate == 16777216 &&
+         !strcmp(protocol, mode == CABLE ? "gba-sio" : "gba-rfu"));
    attached = 1;
    return (retro_link_port_t*)&attached;
 }
@@ -236,6 +285,32 @@ static uint64_t bus_advance(retro_link_port_t *port, uint64_t local,
    return grant;
 }
 
+/* Netplay: what is sent in a frame arrives before the next one */
+static struct retro_netpacket_callback netpacket;
+
+static void RETRO_CALLCONV net_send(int flags, const void *buf, size_t len,
+      uint16_t client_id)
+{
+   (void)flags;
+   bus_send(NULL, promise, client_id == 0xFFFF ? RETRO_LINK_BROADCAST
+         : client_id, buf, len);
+}
+static void RETRO_CALLCONV net_poll(void) { }
+
+static void net_frame(unsigned frame)
+{
+   struct packet p;
+   unsigned char msg[sizeof(p.msg)];
+   unsigned from;
+   size_t len = sizeof(msg);
+   bus_advance(NULL, frame, frame + 1, frame + 1, NULL);
+   while (bus_recv(NULL, NULL, &from, msg, &len))
+   {
+      netpacket.receive(msg, len, (uint16_t)from);
+      len = sizeof(msg);
+   }
+}
+
 static bool env(unsigned cmd, void *data)
 {
    struct retro_variable *v;
@@ -244,7 +319,7 @@ static bool env(unsigned cmd, void *data)
    {
       case RETRO_ENVIRONMENT_GET_LINK_INTERFACE:
          link = (struct retro_link_interface*)data;
-         if (!plugged)
+         if (mode != CABLE && mode != WIRELESS)
             return false;
          link->attach   = bus_attach;
          link->detach   = bus_detach;
@@ -252,6 +327,10 @@ static bool env(unsigned cmd, void *data)
          link->send_msg = bus_send;
          link->recv_msg = bus_recv;
          link->advance  = bus_advance;
+         return true;
+      case RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE:
+         if (data)
+            netpacket = *(const struct retro_netpacket_callback*)data;
          return true;
       case RETRO_ENVIRONMENT_GET_VARIABLE:
          v = (struct retro_variable*)data;
@@ -263,7 +342,8 @@ static bool env(unsigned cmd, void *data)
          else if (!strcmp(v->key, "gpsp_boot_mode"))
             v->value = "game";
          else if (!strcmp(v->key, "gpsp_serial"))
-            v->value = plugged ? "auto" : "cable";
+            v->value = (mode == UNPLUGGED) ? "cable" :
+                       (mode == CABLE) ? "auto" : "rfu";
          return v->value != NULL;
       case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
       case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
@@ -290,11 +370,26 @@ static int16_t state_cb(unsigned a, unsigned b, unsigned c, unsigned d)
    return 0;
 }
 
-static void write_rom(const u32 *code, unsigned words)
+static char rom_path[32];
+
+static void write_rom(void)
 {
    static unsigned char rom[ROM_SIZE];
-   unsigned i, c = 0;
+   const u32 *code = code_unplugged;
+   unsigned i, words = sizeof(code_unplugged) / 4, c = 0;
    FILE *f;
+
+   if (mode == CABLE)
+   {
+      code  = code_link;
+      words = sizeof(code_link) / 4;
+   }
+   else if (mode != UNPLUGGED)
+   {
+      code  = code_wireless;
+      words = sizeof(code_wireless) / 4;
+   }
+
    memset(rom, 0, sizeof(rom));
    rom[0] = 0x2E; rom[3] = 0xEA;       /* b 0x080000C0 */
    memcpy(rom + 0xA0, "LINKTEST    ZZZZ", 16);
@@ -304,13 +399,22 @@ static void write_rom(const u32 *code, unsigned words)
    rom[0xBD] = (unsigned char)(c - 0x19);
    for (i = 0; i < words; i++)
    {
-      u32 w = (code == code_link && code[i] == UNITS_WORD) ? units : code[i];
+      u32 w = code[i];
+      if (code == code_link && w == UNITS_WORD)
+         w = units;
+      if (code == code_wireless && i > 1 && w == 2 && code[i - 1] == 1 &&
+            code[i - 2] == WIRELESS_ROLE_END)
+         w = units;
+      if (code == code_wireless && i && w == 1 &&
+            code[i - 1] == WIRELESS_ROLE_END)
+         w = (self != 0);
       rom[0xC0 + i * 4 + 0] = (unsigned char)(w);
       rom[0xC0 + i * 4 + 1] = (unsigned char)(w >> 8);
       rom[0xC0 + i * 4 + 2] = (unsigned char)(w >> 16);
       rom[0xC0 + i * 4 + 3] = (unsigned char)(w >> 24);
    }
-   f = fopen(ROM_PATH, "wb");
+   sprintf(rom_path, ROM_PATH, self);
+   f = fopen(rom_path, "wb");
    if (!f || fwrite(rom, 1, ROM_SIZE, f) != ROM_SIZE)
       exit(2);
    fclose(f);
@@ -332,10 +436,11 @@ static int console(void)
    struct retro_game_info gi;
    size_t sz = retro_serialize_size();
    unsigned i;
-   int ok;
+   int ok, on_bus = (mode == CABLE || mode == WIRELESS);
 
+   write_rom();
    memset(&gi, 0, sizeof(gi));
-   gi.path = ROM_PATH;
+   gi.path = rom_path;
    retro_set_environment(env);
    retro_set_video_refresh(video_cb);
    retro_set_audio_sample(audio_cb);
@@ -345,15 +450,19 @@ static int console(void)
    retro_init();
    if (sz > sizeof(state[0]) || !retro_load_game(&gi))
       return 2;
-   RULE(attached == plugged);
+   RULE(attached == on_bus);
+   if (mode == NETPLAY)
+      netpacket.start((uint16_t)self, net_send, net_poll);
 
    for (i = 0; i < RUN_FRAMES; i++)
    {
       in_run = 1;
+      if (mode == NETPLAY)
+         net_frame(i);
       retro_run();
       in_run = 0;
-      RULE(!plugged || (local_tick == (uint64_t)(i + 1) * FRAME_SPAN));
-      if (i % 5 == self)
+      RULE(!on_bus || (local_tick == (uint64_t)(i + 1) * FRAME_SPAN));
+      if (mode != NETPLAY && i % 5 == self)
       {
          retro_serialize(state[0], sz);
          retro_reset();
@@ -366,10 +475,10 @@ static int console(void)
       }
    }
 
-   if (plugged)
+   if (mode != UNPLUGGED)
    {
       struct packet p;
-      ok = (ram_word(0) == 0 && ram_word(1) > 200);
+      ok = (ram_word(0) == 0 && ram_word(1) > (mode == NETPLAY ? 8 : 200));
       memset(&p, 0, sizeof(p));
       p.tick = (uint64_t)-1;           /* the others may finish */
       for (i = 0; i < units; i++)
@@ -378,12 +487,13 @@ static int console(void)
    }
    else
       ok = (ram_word(0) == 0xFFFFFFFF && ram_word(1) == 0x200F);
-   printf("%s %u units, unit %u (%s): %08x %08x\n",
-         (ok && !broken) ? "ok  " : "FAIL", units, self,
+   printf("%s %s, %u units, unit %u (%s): %08x %08x\n",
+         (ok && !broken) ? "ok  " : "FAIL", mode_names[mode], units, self,
          use_drc ? "dynarec" : "interpreter", ram_word(0), ram_word(1));
    fflush(stdout);
    retro_unload_game();
    retro_deinit();
+   remove(rom_path);
    return !(ok && !broken);
 }
 
@@ -414,7 +524,7 @@ static int run(const char *self_path)
       const char *argv[5 + 2 * MAX_UNITS];
       sprintf(args[0], "%u", units);
       sprintf(args[1], "%u", i);
-      sprintf(args[2], "%d", use_drc | (plugged << 1));
+      sprintf(args[2], "%d", use_drc | (mode << 1));
       for (j = 0; j < MAX_UNITS; j++)
       {
          int used = (j < units && j != i);
@@ -457,7 +567,8 @@ static int run(const char *self_path)
 #endif
       if (status)
       {
-         printf("FAIL %u units, unit %u: status %x\n", units, i, status);
+         printf("FAIL %s, %u units, unit %u: status %x\n", mode_names[mode],
+               units, i, status);
          fails++;
       }
    }
@@ -481,7 +592,7 @@ int main(int argc, char **argv)
       units   = (unsigned)atoi(argv[1]);
       self    = (unsigned)atoi(argv[2]);
       use_drc = atoi(argv[3]) & 1;
-      plugged = atoi(argv[3]) >> 1;
+      mode    = atoi(argv[3]) >> 1;
       for (j = 0; j < MAX_UNITS; j++)
       {
          rfd[j] = atoi(argv[4 + j * 2]);
@@ -496,18 +607,15 @@ int main(int argc, char **argv)
 #endif
    {
       use_drc = drc;
-      plugged = 0;
-      units   = 1;
-      write_rom(code_unplugged, sizeof(code_unplugged) / 4);
-      fails  += run(argv[0]);
-      plugged = 1;
-      for (units = 2; units <= MAX_UNITS; units++)
+      for (mode = UNPLUGGED; mode <= NETPLAY; mode++)
       {
-         write_rom(code_link, sizeof(code_link) / 4);
-         fails += run(argv[0]);
+         /* The cable joins four at most, an adapter hosts four others */
+         static const unsigned first[] = { 1, 2, 2, 3 };
+         static const unsigned last[]  = { 1, 4, 5, 3 };
+         for (units = first[mode]; units <= last[mode]; units++)
+            fails += run(argv[0]);
       }
    }
-   remove(ROM_PATH);
    printf(fails ? "%d FAILED\n" : "all passed\n", fails);
    return fails != 0;
 }

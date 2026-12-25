@@ -54,6 +54,15 @@ void rfu_frame_update(void);
 void rfu_net_receive(const void* buf, size_t len, uint16_t client_id);
 void rfu_net_disconnect(int client_id);
 
+// The RFU on the frontend's link bus, instead of on netplay
+bool rfu_link_open(bool (*env)(unsigned cmd, void *data));
+void rfu_link_frame_start(void);
+void rfu_link_frame_end(void);
+u32 rfu_next_event(void);
+bool rfu_check_savestate(const u8 *src);
+bool rfu_read_savestate(const u8 *src);
+unsigned rfu_write_savestate(u8 *dst);
+
 // Serial implementations
 void serialproto_reset(void);
 

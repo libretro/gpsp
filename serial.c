@@ -200,6 +200,10 @@ cpu_alert_type write_siocnt(u16 value) {
 u32 serial_next_event() {
   if (serial_mode == SERIAL_MODE_LINK_CABLE)
     return link_sio_next_event();
+  if (serial_mode == SERIAL_MODE_RFU) {
+    u32 event = rfu_next_event();
+    return serial_irq_cycles ? MIN(serial_irq_cycles, event) : event;
+  }
   if (serial_irq_cycles)
     return serial_irq_cycles;
   return ~0U;
