@@ -64,6 +64,9 @@ link_test: link_test.c $(SOURCES_C) $(SOURCES_CC) $(SOURCES_ASM)
 proto_test: proto_test.c $(CORE_DIR)/serial_proto.c
 	$(TEST_CC) $(TEST_CFLAGS) $(INCFLAGS) -o $@ $^
 
+video_test: video_test.c $(CORE_DIR)/video.c
+	$(TEST_CC) $(TEST_CFLAGS) $(INCFLAGS) -o $@ $^
+
 rtc: rtc_test
 	@for m in $(RTC_MODES); do echo "== $$m"; ./rtc_test $$m || exit 1; done
 
@@ -79,4 +82,7 @@ link: link_test
 proto: proto_test
 	$(TEST_RUN) ./proto_test
 
-.PHONY: rtc savestate cpu link proto
+video: video_test
+	$(TEST_RUN) ./video_test
+
+.PHONY: rtc savestate cpu link proto video
