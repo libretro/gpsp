@@ -104,6 +104,10 @@ typedef enum
   /* Machine defined storage */
   REG_USERDEF       = 32,
 
+  /* 16 bytes, one for each 32 palette colors: set by palette stores,
+     cleared by the renderer. Takes four slots. */
+  PAL_UPDATED       = 48,
+
   REG_MAX           = 64
 } ext_reg_numbers;
 

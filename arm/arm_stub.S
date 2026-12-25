@@ -41,6 +41,7 @@ _##symbol:
 #define REG_V_FLAG        (23 * 4)
 #define REG_SLEEP_CYCLES  (24 * 4)
 #define OAM_UPDATED       (25 * 4)
+#define PAL_UPDATED       (48 * 4)
 
 #define CPU_ALERT_HALT    (1 << 0)
 #define CPU_ALERT_SMC     (1 << 1)
@@ -741,6 +742,9 @@ ext_store_palette_u16:
 
   add r1, reg_base, #PAL_CONV_OFF         // r1 = converted palette ram
   strh r2, [r0, r1]                       // Converted value write (r2)
+  add r1, reg_base, r0, lsr #6            // flag these 32 colors as updated
+  mov r2, #1
+  strb r2, [r1, #PAL_UPDATED]
   add pc, lr, #4                          // return
 
 ext_store_palette_u32_safe:
@@ -767,6 +771,9 @@ ext_store_palette_u32:
   and r1, r1, #0x7C00
   orr r9, r1, lsr #10
   strh r9, [r0, r2]                       // Write second halfword
+  add r1, reg_base, r0, lsr #6            // flag these 32 colors as updated
+  mov r2, #1
+  strb r2, [r1, #PAL_UPDATED]
 
   add pc, lr, #4                          // return
 

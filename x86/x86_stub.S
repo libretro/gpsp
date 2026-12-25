@@ -97,6 +97,7 @@ _##symbol:
 .equ REG_V_FLAG,        (23 * 4)
 .equ REG_SLEEP_CYCLES,  (24 * 4)
 .equ OAM_UPDATED,       (25 * 4)
+.equ PAL_UPDATED,       (48 * 4)
 .equ REG_SAVE,          (26 * 4)
 
 .equ load_u8_tbl,           -(9 * 16 * ADDR_SIZE_BYTES)
@@ -483,6 +484,9 @@ ext_store_palette16b:         # entry point for 8bit write
   or %edx, %ecx               # combine green component into ecx
   # write out the freshly converted palette value
   mov %cx, PALETTE_RAM_CNV_OFF(REG_BASE, FULLREG(ax))
+  mov %eax, %ecx
+  shr $6, %ecx                # flag these 32 colors as updated
+  movb $1, PAL_UPDATED(REG_BASE, FULLREG(cx))
   ret                         # done
 
 ext_store_palette32:

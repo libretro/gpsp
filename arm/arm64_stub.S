@@ -59,6 +59,7 @@ _##symbol:
 #define REG_V_FLAG        (23 * 4)
 #define REG_SLEEP_CYCLES  (24 * 4)
 #define OAM_UPDATED       (25 * 4)
+#define PAL_UPDATED       (48 * 4)
 #define REG_SAVE          (26 * 4)
 
 #define CPU_ALERT_HALT_B        0
@@ -775,6 +776,9 @@ ext_store_palette_u16:
   and w0, w0, #(0x3fe)
   add x3, reg_base, #(PAL_RAM_OFF)
   strh w1, [x3, x0]
+  add x3, reg_base, x0, lsr #6            // flag these 32 colors as updated
+  mov w2, #1
+  strb w2, [x3, #PAL_UPDATED]
 
   ubfx w2, w1, #10, #5                    // Extract blue to red
   bfi  w2, w1, #11, #5                    // Move red to blue
@@ -790,6 +794,9 @@ ext_store_palette_u32:
   and w0, w0, #(0x3fc)
   add x3, reg_base, #(PAL_RAM_OFF)
   str w1, [x3, x0]
+  add x3, reg_base, x0, lsr #6            // flag these 32 colors as updated
+  mov w2, #1
+  strb w2, [x3, #PAL_UPDATED]
 
   and   w2, w1, #0x7C007C00               // Get blue components
   and   w3, w1, #0x001F001F               // Get red components

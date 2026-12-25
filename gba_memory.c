@@ -1273,12 +1273,17 @@ cpu_alert_type function_cc write_io_register32(u32 address, u32 value)
   return allow | alhigh;
 }
 
+ /* Tells the renderer which colors changed (see PAL_UPDATED) */
+#define palette_updated(offset)                                               \
+  ((u8*)&reg[PAL_UPDATED])[(offset) >> 6] = 1                                 \
+
 #define write_palette8(address, value)                                        \
 {                                                                             \
   u32 aladdr = address & ~1U;                                                 \
   u16 val16 = (value << 8) | value;                                           \
   address16(palette_ram, aladdr) = eswap16(val16);                            \
   address16(palette_ram_converted, aladdr) = convert_palette(val16);          \
+  palette_updated(aladdr);                                                    \
 }
 
 #define write_palette16(address, value)                                       \
@@ -1287,6 +1292,7 @@ cpu_alert_type function_cc write_io_register32(u32 address, u32 value)
   address16(palette_ram, palette_address) = eswap16(value);                   \
   value = convert_palette(value);                                             \
   address16(palette_ram_converted, palette_address) = value;                  \
+  palette_updated(palette_address);                                           \
 }                                                                             \
 
 #define write_palette32(address, value)                                       \
@@ -1299,6 +1305,7 @@ cpu_alert_type function_cc write_io_register32(u32 address, u32 value)
   address16(palette_ram_converted, palette_address + 2) = value_high;         \
   value_low = convert_palette(value_low);                                     \
   address16(palette_ram_converted, palette_address) = value_low;              \
+  palette_updated(palette_address);                                           \
 }                                                                             \
 
 
@@ -2756,6 +2763,8 @@ void init_memory(void)
   memset(io_registers, 0, sizeof(io_registers));
   memset(oam_ram, 0, sizeof(oam_ram));
   memset(palette_ram, 0, sizeof(palette_ram));
+  memset(palette_ram_converted, 0, sizeof(palette_ram_converted));
+  memset(&reg[PAL_UPDATED], 1, 16);
   memset(iwram, 0, sizeof(iwram));
   memset(ewram, 0, sizeof(ewram));
   memset(vram, 0, sizeof(vram));

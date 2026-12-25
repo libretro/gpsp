@@ -1,6 +1,7 @@
 /* CPU regression test: a mock frontend runs small synthetic programs and
- * checks the words they leave at the start of EWRAM, once on the
- * interpreter and once on the dynarec the test was built with.
+ * checks the words they leave at the start of EWRAM (or two pixels of the
+ * last frame), once on the interpreter and once on the dynarec the test
+ * was built with.
  *
  *   make -C tests cpu
  *   make -C tests cpu HAVE_DYNAREC=1 CPU_ARCH=arm \
@@ -268,6 +269,32 @@ static const u32 code_block_open[] = {
    0x04000010,
 };
 
+/* A brightened layer shows a palette store on the very next line: the
+ * screen is filled with color 1 at half brightness, turned green on line
+ * 50 with a 16 bit store and back to red after the last line with a 32
+ * bit one. The pixels checked are on lines 10 and 100.
+ *
+ *   r4 = 0x04000000, r5 = 0x05000000, r6 = 0x06000000
+ *   ldr r0, =0x11111111;  mov r1, #8
+ * 1: str r0, [r6], #4;  subs r1, r1, #1;  bne 1b      (tile 0)
+ *   mov r0, #0x1F;  strh r0, [r5, #2]                 (color 1)
+ *   mov r0, #0x0800;  strh r0, [r4, #8]               (BG0CNT)
+ *   mov r0, #0x81;  strh r0, [r4, #0x50]              (BLDCNT)
+ *   mov r0, #8;  strh r0, [r4, #0x54]                 (BLDY)
+ *   mov r0, #0x0100;  strh r0, [r4]                   (DISPCNT)
+ *   mov r7, #0x3E0;  mov r8, #0x001F0000
+ * 2: ldrh r0, [r4, #6];  cmp r0, #50;  bne 2b;  strh r7, [r5, #2]
+ * 3: ldrh r0, [r4, #6];  cmp r0, #161;  bne 3b;  str r8, [r5]
+ *   b 2b */
+static const u32 code_fade[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd070, 0xe3a04301, 0xe3a05405, 0xe3a06406,
+   0xe59f0064, 0xe3a01008, 0xe4860004, 0xe2511001, 0x1afffffc, 0xe3a0001f,
+   0xe1c500b2, 0xe3a00b02, 0xe1c400b8, 0xe3a00081, 0xe1c405b0, 0xe3a00008,
+   0xe1c405b4, 0xe3a00c01, 0xe1c400b0, 0xe3a07e3e, 0xe3a0881f, 0xe1d400b6,
+   0xe3500032, 0x1afffffc, 0xe1c570b2, 0xe1d400b6, 0xe35000a1, 0x1afffffc,
+   0xe5858000, 0xeafffff6, 0x03007f00, 0x11111111,
+};
+
 struct cpu_case
 {
    const char *name;
@@ -275,7 +302,8 @@ struct cpu_case
    unsigned words;
    unsigned frames;
    unsigned rom_size;
-   int counts;        /* 0: expect[] exact; 1: word 0 == 0, word 1 != 0 */
+   int counts;        /* 0: expect[] exact; 1: word 0 == 0, word 1 != 0;
+                         2: expect[] are RGB565 pixels of the last frame */
    u32 expect[2];
 };
 
@@ -306,6 +334,8 @@ static const struct cpu_case cases[] = {
          0x77773344, 0x11223344 ^ 0x44112233),
    CASE("open bus block loads",       code_block_open,    4, 0,
          0xe8940003, 0xeafffffe),
+   CASE("palette stores under a fade", code_fade,          8, 2,
+         0xf3ef, 0x7fcf),
    CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
    CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
    CASE("flags over a branch and an interrupt, ARM",
@@ -352,9 +382,19 @@ static bool env(unsigned cmd, void *data)
    return false;
 }
 
+/* First pixel of lines 10 and 100 of the last frame */
+static u32 pixels[2];
+
 static void video_cb(const void *d, unsigned w, unsigned h, size_t p)
 {
-   (void)d; (void)w; (void)h; (void)p;
+   unsigned short a, b;
+   (void)w;
+   if (!d || h <= 100)
+      return;
+   memcpy(&a, (const unsigned char*)d + 10 * p, sizeof(a));
+   memcpy(&b, (const unsigned char*)d + 100 * p, sizeof(b));
+   pixels[0] = a;
+   pixels[1] = b;
 }
 static void audio_cb(int16_t l, int16_t r) { (void)l; (void)r; }
 static size_t audio_batch_cb(const int16_t *d, size_t f) { (void)d; return f; }
@@ -419,6 +459,7 @@ static void run(const struct cpu_case *t)
    int ok;
 
    write_rom(t);
+   pixels[0] = pixels[1] = 0;
    memset(&gi, 0, sizeof(gi));
    gi.path = ROM_PATH;
    retro_set_environment(env);
@@ -442,12 +483,12 @@ static void run(const struct cpu_case *t)
 #ifndef _WIN32
    alarm(0);
 #endif
-   w0 = ram_word(0);
-   w1 = ram_word(1);
+   w0 = (t->counts == 2) ? pixels[0] : ram_word(0);
+   w1 = (t->counts == 2) ? pixels[1] : ram_word(1);
    retro_unload_game();
    retro_deinit();
 
-   if (t->counts)
+   if (t->counts == 1)
       ok = (w0 == 0 && w1 != 0);
    else
       ok = (w0 == t->expect[0] && w1 == t->expect[1]);

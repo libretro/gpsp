@@ -159,6 +159,7 @@ bool gba_load_state(const void* src)
 
   instruction_count = 0;
   reg[OAM_UPDATED] = 1;
+  memset(&reg[PAL_UPDATED], 1, 16);
 
   return true;
 }

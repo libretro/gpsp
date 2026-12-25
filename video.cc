@@ -1744,6 +1744,46 @@ typedef enum
   BLEND_DARK,   // Same but with darken effecg
 } blendtype;
 
+// Brighten/darken work through a palette of 1024 colors, indexed by the
+// color index plus the 1st target bit: the lower half is the palette itself
+// and the upper half is the same palette with the effect applied. It is
+// rebuilt when the effect changes, and palette stores (PAL_UPDATED) refresh
+// just the 32 color groups they touch.
+static u16 palette_fade[1024];
+static u32 palette_fade_key = ~0U;
+
+static inline u16 fade_color(u16 pixcol, u32 pa, u32 brightness) {
+  u32 epixel = (pixcol | (pixcol << 16)) & BLND_MSK;
+  u32 pb = ((epixel * (16 - brightness)) >> 4) & BLND_MSK;  // Pixel color
+  epixel = (pa + pb) & BLND_MSK;
+  return (epixel >> 16) | epixel;
+}
+
+static const u16 *fade_palette(bool dark, u32 brightness) {
+  u32 key = brightness | (dark ? 0x100 : 0);
+  u32 rebuild = (key != palette_fade_key);
+
+  if (rebuild || (reg[PAL_UPDATED] | reg[PAL_UPDATED + 1] |
+                  reg[PAL_UPDATED + 2] | reg[PAL_UPDATED + 3])) {
+    u32 pa = dark ? 0 : ((BLND_MSK * brightness) >> 4) & BLND_MSK; // B/W
+    u8 *updated = (u8*)&reg[PAL_UPDATED];
+    u32 group, i;
+
+    for (group = 0; group < 16; group++) {
+      if (rebuild || updated[group]) {
+        for (i = group * 32; i < group * 32 + 32; i++) {
+          u16 pixcol = palette_ram_converted[i];
+          palette_fade[i] = pixcol;
+          palette_fade[i + 512] = fade_color(pixcol, pa, brightness);
+        }
+        updated[group] = 0;
+      }
+    }
+    palette_fade_key = key;
+  }
+  return palette_fade;
+}
+
 // Applies blending (and optional brighten/darken) effect to a bunch of
 // color-indexed pixel pairs. Depending on the mode and the pixel target
 // number, blending, darken/brighten or no effect will be applied.
@@ -1757,6 +1797,11 @@ static void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
   u32 brightf = MIN(16, read_ioreg(REG_BLDY) & 0x1F);
   u32 blend_a = MIN(16, (bldalpha >> 0) & 0x1F);
   u32 blend_b = MIN(16, (bldalpha >> 8) & 0x1F);
+
+  bool fade = (bldtype == BLEND_DARK || bldtype == BLEND_BRIGHT);
+  const u16 *pal = fade ? fade_palette(bldtype == BLEND_DARK, brightf)
+                        : palette_ram_converted;
+  u32 palmsk = fade ? 0x3FF : 0x1FF;
 
   bool can_saturate = blend_a + blend_b > 16;
 
@@ -1789,18 +1834,9 @@ static void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
         pfe &= BLND_MSK;
         dst[start++] = (pfe >> 16) | pfe;
       }
-      else if ((bldtype == BLEND_DARK || bldtype == BLEND_BRIGHT) &&
-               (pixpair & 0x200) == 0x200) {
-        // Top pixel is 1st-target, can still apply bright/dark effect.
-        u16 pidx = palette_ram_converted[pixpair & 0x1FF];
-        u32 epixel = (pidx | (pidx << 16)) & BLND_MSK;
-        u32 pa = bldtype == BLEND_DARK ? 0 : ((BLND_MSK * brightf) >> 4) & BLND_MSK;
-        u32 pb = ((epixel * (16 - brightf)) >> 4) & BLND_MSK;
-        epixel = (pa + pb) & BLND_MSK;
-        dst[start++] = (epixel >> 16) | epixel;
-      }
       else {
-        dst[start++] = palette_ram_converted[pixpair & 0x1FF];   // No effects
+        // A 1st-target pixel takes the bright/dark effect, others none.
+        dst[start++] = pal[pixpair & palmsk];
       }
     }
   } else {
@@ -1817,18 +1853,9 @@ static void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
         u32 pfe = (((p1e * blend_a) + (p2e * blend_b)) >> 4) & BLND_MSK;
         dst[start++] = (pfe >> 16) | pfe;
       }
-      else if ((bldtype == BLEND_DARK || bldtype == BLEND_BRIGHT) &&
-               (pixpair & 0x200) == 0x200) {
-        // Top pixel is 1st-target, can still apply bright/dark effect.
-        u16 pidx = palette_ram_converted[pixpair & 0x1FF];
-        u32 epixel = (pidx | (pidx << 16)) & BLND_MSK;
-        u32 pa = bldtype == BLEND_DARK ? 0 : ((BLND_MSK * brightf) >> 4) & BLND_MSK;
-        u32 pb = ((epixel * (16 - brightf)) >> 4) & BLND_MSK;
-        epixel = (pa + pb) & BLND_MSK;
-        dst[start++] = (epixel >> 16) | epixel;
-      }
       else {
-        dst[start++] = palette_ram_converted[pixpair & 0x1FF];   // No effects
+        // A 1st-target pixel takes the bright/dark effect, others none.
+        dst[start++] = pal[pixpair & palmsk];
       }
     }
   }
@@ -1838,21 +1865,12 @@ static void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
 template <blendtype bldtype>
 static void merge_brightness(u32 start, u32 end, u16 *srcdst) {
   u32 brightness = MIN(16, read_ioreg(REG_BLDY) & 0x1F);
+  const u16 *pal = fade_palette(bldtype == BLEND_DARK, brightness);
 
+  // Bit 9 marks a 1st target pixel, which takes the effect.
   while (start < end) {
-    u16 spix = srcdst[start];
-    u16 pixcol = palette_ram_converted[spix & 0x1FF];
-
-    if ((spix & 0x200) == 0x200) {
-      // Pixel is 1st target, can apply color effect.
-      u32 epixel = (pixcol | (pixcol << 16)) & BLND_MSK;
-      u32 pa = bldtype == BLEND_DARK ? 0 : ((BLND_MSK * brightness) >> 4) & BLND_MSK; // B/W
-      u32 pb = ((epixel * (16 - brightness)) >> 4) & BLND_MSK;  // Pixel color
-      epixel = (pa + pb) & BLND_MSK;
-      pixcol = (epixel >> 16) | epixel;
-    }
-
-    srcdst[start++] = pixcol;
+    srcdst[start] = pal[srcdst[start] & 0x3FF];
+    start++;
   }
 }
 

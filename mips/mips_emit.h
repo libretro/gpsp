@@ -2547,6 +2547,11 @@ static void emit_palette_hdl(
   if (size == 0) {
     double_byte(reg_a1, reg_temp);    // value = value | (value << 8)
   }
+  // Flag these 32 colors as updated (a0 is free from here on)
+  mips_emit_srl(reg_temp, reg_rv, 6);
+  mips_emit_addu(reg_temp, reg_temp, reg_base);
+  mips_emit_ori(reg_a0, reg_zero, 1);
+  mips_emit_sb(reg_a0, reg_temp, (PAL_UPDATED * 4));
   mips_emit_addu(reg_rv, reg_rv, reg_base);
 
   // Store the data in real palette memory
