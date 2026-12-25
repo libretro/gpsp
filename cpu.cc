@@ -889,17 +889,12 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
      !(map = memory_map_read[_address >> 15])        /* Unmapped memory */    \
   )                                                                           \
   {                                                                           \
-    if (_io_handler)                                                          \
-    {                                                                         \
-      /* The interpreter has already advanced PC for this instruction.        \
-       * read_open* expects the current instruction PC, like dynarec stubs. */ \
-      u32 _saved_pc = reg[REG_PC];                                            \
-      reg[REG_PC] -= (reg[REG_CPSR] & 0x20) ? 2 : 4;                         \
-      dest = (type)(readfn)(_address);                                        \
-      reg[REG_PC] = _saved_pc;                                                \
-    }                                                                         \
-    else                                                                      \
-      dest = (type)(readfn)(_address);                                        \
+    /* The interpreter has already advanced PC for this instruction.          \
+     * read_open* expects the current instruction PC, like dynarec stubs. */  \
+    u32 _saved_pc = reg[REG_PC];                                              \
+    reg[REG_PC] -= (reg[REG_CPSR] & 0x20) ? 2 : 4;                            \
+    dest = (type)(readfn)(_address);                                          \
+    reg[REG_PC] = _saved_pc;                                                  \
   }                                                                           \
   else                                                                        \
   {                                                                           \

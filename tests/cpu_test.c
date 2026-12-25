@@ -151,6 +151,32 @@ static const u32 code_branch_pair[] = {
    0xe351002a, 0x0a000000, 0xea000000, 0xeafffffe, 0xeafffffe, 0x03007f00,
 };
 
+/* Loads above the address space and from the unmirrored part of the I/O
+ * region read the open bus, which holds the instruction two ahead.
+ *
+ *   ldr r8, =0x02000000;  mov r3, #0x10000000;  ldr r4, =0x04010000
+ *   ldr r0, [r3];  str r0, [r8]
+ *   ldr r1, [r4];  str r1, [r8, #4]
+ * 1: b 1b */
+static const u32 code_open_bus[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd01c, 0xe3a08402, 0xe3a03201, 0xe59f4014,
+   0xe5930000, 0xe5880000, 0xe5941000, 0xe5881004, 0xeafffffe, 0x03007f00,
+   0x04010000,
+};
+
+/* With a blank save and no EEPROM, a halfword read at an odd backup
+ * address sees the byte on both halves of the bus, rotated, and region
+ * 0x0D reads as cartridge space past the end of the ROM.
+ *
+ *   ldr r8, =0x02000000;  mov r3, #0x0E000000;  mov r4, #0x0D000000
+ *   ldrh r0, [r3, #1];  str r0, [r8]
+ *   ldr r1, [r4];  str r1, [r8, #4]
+ * 1: b 1b */
+static const u32 code_cart_bus[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd01c, 0xe3a08402, 0xe3a0340e, 0xe3a0440d,
+   0xe1d300b1, 0xe5880000, 0xe5941000, 0xe5881004, 0xeafffffe, 0x03007f00,
+};
+
 struct cpu_case
 {
    const char *name;
@@ -170,6 +196,10 @@ static const struct cpu_case cases[] = {
    CASE("swap on the open bus",       code_swap_open,     4, 0,
          0xe1432091, 0xfe),
    CASE("branch after a branch",      code_branch_pair,   4, 0, 0x2A, 0),
+   CASE("open bus loads",             code_open_bus,      4, 0,
+         0xe5941000, 0xeafffffe),
+   CASE("backup and EEPROM region loads", code_cart_bus,  4, 0,
+         0xff0000ff, 0x00010000),
    CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
    CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
    CASE("flags over a branch and an interrupt, ARM",

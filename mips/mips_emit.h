@@ -2198,7 +2198,8 @@ static void emit_pmemld_stub(
       (u32)&read_memory8s, (u32)&read_memory16s, (u32)&read_memory32 };
     u8 *direct1, *slow1, *direct2;
 
-    mips_emit_andi(reg_temp, reg_a0, 0xFFFF);
+    /* The registers are not mirrored: compare the whole offset. */
+    extract_bits(reg_temp, reg_a0, 0, 24);
     mips_emit_sltiu(reg_rv, reg_temp, 0x10);
     mips_emit_b_filler(bne, reg_rv, reg_zero, direct1);
     mips_emit_nop();
@@ -2269,13 +2270,26 @@ static void emit_pmemld_stub(
     mips_emit_addu(reg_rv, reg_rv, reg_temp);
   } else if (region == 14) {
     // Read from flash, is a bit special, fn call
+    /* The backup bus is 8 bits wide: wider reads see the byte repeated. */
     emit_mem_call_ds(&read_backup, 0xFFFF);
-    if (!size && signext) {
+    if (size == 0) {
+      if (signext) {
+        extend_byte_signed(reg_rv, reg_rv);
+      }
+    } else if (size == 1 && signext && alignment) {
       extend_byte_signed(reg_rv, reg_rv);
-    } else if (size == 1 && alignment) {
-      extend_byte_signed(reg_rv, reg_rv);
-    } else if (size == 2) {
-      rotate_right(reg_rv, reg_rv, reg_temp, 8 * alignment);
+    } else {
+      mips_emit_sll(reg_temp, reg_rv, 8);
+      mips_emit_or(reg_rv, reg_rv, reg_temp);
+      if (size == 2) {
+        mips_emit_sll(reg_temp, reg_rv, 16);
+        mips_emit_or(reg_rv, reg_rv, reg_temp);
+      } else if (signext) {
+        mips_emit_sll(reg_rv, reg_rv, 16);
+        mips_emit_sra(reg_rv, reg_rv, 16);
+      } else if (alignment) {
+        rotate_right(reg_rv, reg_rv, reg_temp, 8);
+      }
     }
     generate_function_return_swap_delay();
     *tr_ptr = translation_ptr;
@@ -2554,10 +2568,8 @@ static void emit_saveaccess_stub(u8 **tr_ptr) {
   tmemld[1][8] = (u32)translation_ptr;
   emit_mem_call(&write_gpio, 0xFE);
 
-  // These are for region 0xD where EEPROM is mapped. Addr is ignored
-  // Value is limited to one bit (both reading and writing!)
-  u32 *read_hndlr = (u32*)translation_ptr;
-  emit_mem_call(&read_eeprom, 0x3FF);
+  // This is for region 0xD where EEPROM is mapped. Addr is ignored
+  // Value is limited to one bit
   u32 *write_hndlr = (u32*)translation_ptr;
   emit_mem_call(&write_eeprom, 0x3FF);
 
@@ -2571,7 +2583,9 @@ static void emit_saveaccess_stub(u8 **tr_ptr) {
     mips_emit_xori(reg_rv, reg_temp, 0x0D);
     mips_emit_b(bne, reg_rv, reg_zero, branch_handlerid(opt));
     mips_emit_nop();
-    mips_emit_b(beq, reg_zero, reg_zero, branch_offset(read_hndlr));
+    // The C reader tells an EEPROM from plain cartridge space
+    mips_emit_b(beq, reg_zero, reg_zero,
+                branch_offset(openld_core_ptrs[ldopmap[opt][0]]));
   }
   // This is for stores
   for (strop = 0; strop <= 3; strop++) {
