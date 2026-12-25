@@ -559,7 +559,7 @@ ld_slow_##load_type:                      /* Slow C path                   */;\
   .quad ld_slow_##aload_type              /* 0x01: Open bus                */;\
   .quad ld_ewram_##load_type              /* 0x02: ewram                   */;\
   .quad ld_iwram_##load_type              /* 0x03: iwram                   */;\
-  .quad ld_ioram_##load_type              /* 0x04: I/O regs                */;\
+  .quad ld_ioram_##aload_type             /* 0x04: I/O regs                */;\
   .quad ld_palram_##load_type             /* 0x05: palette RAM             */;\
   .quad ld_rdmap_##load_type              /* 0x06: vram                    */;\
   .quad ld_oamram_##load_type             /* 0x07: oam ram                 */;\
@@ -587,8 +587,27 @@ ld_slow_aligned_u32:                      // Slow C path for multiple loads
   ldr lr, [reg_base, #REG_SAVE]
   load_registers()
   ret
+ld_ioram_aligned_u32:                     // As ld_ioram_u32, PC in memory
+  tst w0, #0x00fffff0
+  b.ne 8f
+  and w0, w0, #(0x3ff)
+  add x3, reg_base, #(IOREG_OFF)
+  ldr w0, [x3, x0]
+  ret
+8:
+  tst w0, #0x00fffc00
+  b.ne ld_slow_aligned_u32
+  tst w0, #0x300
+  b.eq ld_slow_aligned_u32
+  and w0, w0, #(0x3ff)
+  add x3, reg_base, #(IOREG_OFF)
+  ldr w0, [x3, x0]
+  ret
 ld_bios_aligned_u32:
-  and w0, w0, #(0x7fff)                   // Do not verify PC on purpose
+  ldr w3, [reg_base, #REG_PC]             // Are we running the BIOS
+  lsr w3, w3, #24
+  cbnz w3, ld_slow_aligned_u32
+  and w0, w0, #(0x7fff)                   // BIOS only 16 KB
   add x3, reg_base, #(RDMAP_OFF)
   ldr x3, [x3]
   ldr w0, [x3, x0]

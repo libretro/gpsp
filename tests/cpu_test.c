@@ -255,6 +255,19 @@ static const u32 code_obj_byte_store[] = {
    0xeafffffe, 0x03007f00, 0x11223344, 0x06010000, 0x06014000,
 };
 
+/* Every word an LDM loads from the open bus is the instruction two ahead
+ * of it: above the address space, and from a write-only I/O register.
+ *
+ *   ldr r8, =0x02000000;  mov r3, #0x10000000;  ldr r4, =0x04000010
+ *   ldmia r3, {r0, r1};  str r1, [r8]
+ *   ldmia r4, {r0, r1};  str r1, [r8, #4]
+ * 1: b 1b */
+static const u32 code_block_open[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd01c, 0xe3a08402, 0xe3a03201, 0xe59f4014,
+   0xe8930003, 0xe5881000, 0xe8940003, 0xe5881004, 0xeafffffe, 0x03007f00,
+   0x04000010,
+};
+
 struct cpu_case
 {
    const char *name;
@@ -291,6 +304,8 @@ static const struct cpu_case cases[] = {
          0x00010000, 0x00010000),
    CASE("byte stores to OBJ memory",  code_obj_byte_store, 4, 0,
          0x77773344, 0x11223344 ^ 0x44112233),
+   CASE("open bus block loads",       code_block_open,    4, 0,
+         0xe8940003, 0xeafffffe),
    CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
    CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
    CASE("flags over a branch and an interrupt, ARM",

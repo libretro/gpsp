@@ -1327,6 +1327,14 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
   generate_function_call_swap_delay(execute_aligned_load32);                  \
   generate_store_reg(reg_rv, i)                                               \
 
+/* The aligned load handlers take the PC from memory when a load leaves
+   mapped memory. */
+#define block_memory_pc_load()                                                \
+  generate_load_pc(reg_a1, (pc));                                             \
+  mips_emit_sw(reg_a1, reg_base, (REG_PC * 4))                                \
+
+#define block_memory_pc_store()                                               \
+
 #define arm_block_memory_store()                                              \
   generate_load_reg_pc(reg_a1, i, 8);                                         \
   generate_function_call_swap_delay(execute_aligned_store32)                  \
@@ -1448,6 +1456,7 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
   else                                                                        \
   {                                                                           \
     emit_align_reg(reg_a2, 2);                                                \
+    block_memory_pc_##access_type();                                          \
                                                                               \
     for(i = 0; i < 16; i++)                                                   \
     {                                                                         \
@@ -1787,6 +1796,7 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
   else                                                                        \
   {                                                                           \
     emit_align_reg(reg_a2, 2);                                                \
+    block_memory_pc_##access_type();                                          \
                                                                               \
     for(i = 0; i < 8; i++)                                                    \
     {                                                                         \
@@ -2233,11 +2243,15 @@ static void emit_pmemld_stub(
     mips_emit_srl(reg_rv, reg_a0, 14);
     mips_emit_b(bne, reg_zero, reg_rv, branch_offset(openld_core_ptrs[memop_number]));
 
-    // Check whether the read is allowed. Only within BIOS! (Ignore aligned, bad a1)
-    if (!aligned) {
+    // Check whether the read is allowed. Only within BIOS! (Aligned loads
+    // have their PC in memory)
+    if (aligned) {
+      mips_emit_lw(reg_temp, reg_base, ReOff_RegPC);
+      mips_emit_srl(reg_temp, reg_temp, 14);
+    } else {
       mips_emit_srl(reg_temp, reg_a1, 14);
-      mips_emit_b(bne, reg_zero, reg_temp, branch_offset(openld_core_ptrs[memop_number]));
     }
+    mips_emit_b(bne, reg_zero, reg_temp, branch_offset(openld_core_ptrs[memop_number]));
   }
   
   if (region >= 8 && region <= 12) {

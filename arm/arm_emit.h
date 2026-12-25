@@ -1505,7 +1505,7 @@ static void trace_instruction(u32 pc, u32 mode)
 
 #define arm_block_memory_load()                                               \
   generate_load_call_u32();                                                   \
-  write32((pc + 8));                                                          \
+  write32(pc);                                                                \
   arm_generate_store_reg(reg_rv, i)                                           \
 
 #define arm_block_memory_store()                                              \
@@ -1849,7 +1849,7 @@ static void trace_instruction(u32 pc, u32 mode)
   thumb_generate_load_reg(reg_s0, REG_SAVE);                                  \
   generate_add_reg_reg_imm(reg_a0, reg_s0, (bit_count[reg_list] * 4), 0);     \
   generate_load_call_u32();                                                   \
-  write32((pc + 4));                                                          \
+  write32(pc);                                                                \
   generate_indirect_branch_cycle_update(thumb)                                \
 
 #define thumb_block_memory_extra_push_lr(base_reg)                            \
@@ -1860,7 +1860,7 @@ static void trace_instruction(u32 pc, u32 mode)
 
 #define thumb_block_memory_load()                                             \
   generate_load_call_u32();                                                   \
-  write32((pc + 4));                                                          \
+  write32(pc);                                                                \
   thumb_generate_store_reg(reg_rv, i)                                         \
 
 #define thumb_block_memory_store()                                            \

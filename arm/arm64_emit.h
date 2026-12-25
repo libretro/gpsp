@@ -1397,6 +1397,17 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address, u32 store_mask)
   generate_function_call(execute_aligned_load32);                             \
   generate_store_reg(reg_res, i)                                              \
 
+/* The aligned load handlers take the PC from memory when a load leaves
+   mapped memory. Loads through the stack pointer skip it. */
+#define block_memory_pc_load(base)                                            \
+  if((base) != REG_SP)                                                        \
+  {                                                                           \
+    generate_load_pc(reg_a1, (pc));                                           \
+    aa64_emit_str(reg_a1, reg_base, REG_PC);                                  \
+  }                                                                           \
+
+#define block_memory_pc_store(base)                                           \
+
 #define arm_block_memory_store()                                              \
   generate_load_reg_pc(reg_a1, i, 8);                                         \
   generate_function_call(execute_aligned_store32)                             \
@@ -1467,6 +1478,7 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address, u32 store_mask)
                                                                               \
   arm_block_memory_offset_##offset_type();                                    \
   arm_block_memory_writeback_pre_##access_type(writeback_type);               \
+  block_memory_pc_##access_type(rn);                                          \
                                                                               \
   {                                                                           \
     aa64_emit_andi(reg_save0, reg_save0, 30, 29);  /* clear 2 LSB */          \
@@ -1758,6 +1770,7 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address, u32 store_mask)
                                                                               \
   thumb_block_address_preadjust_##pre_op(base_reg);                           \
   thumb_block_address_postadjust_##post_op(base_reg);                         \
+  block_memory_pc_##access_type(arm_base_reg);                                \
                                                                               \
   {                                                                           \
     aa64_emit_andi(reg_save0, reg_save0, 30, 29);  /* clear 2 LSB */          \
