@@ -635,6 +635,7 @@ void function_cc write_eeprom(u32 unused_address, u32 value)
    back to the latched bus value instead of recursing. */
 #define fetch_is_open_bus(a)                                                  \
   ((((a) >> 24) > 0x0F) || (((a) >> 24) == 0x01) ||                           \
+   (((a) >> 24) == 0x04) ||                                                   \
    ((((a) >> 24) == 0x00) && ((a) >= 0x4000)))
 
 #define read_open8()                                                          \

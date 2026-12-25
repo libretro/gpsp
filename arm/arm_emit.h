@@ -1612,7 +1612,7 @@ static void trace_instruction(u32 pc, u32 mode)
   cycle_count += 3;                                                           \
   arm_generate_load_reg(reg_a0, rn);                                          \
   generate_load_call_##type();                                                \
-  write32((pc + 8));                                                          \
+  write32(pc);                                                                \
   generate_mov(reg_a2, reg_rv);                                               \
   arm_generate_load_reg(reg_a0, rn);                                          \
   arm_generate_load_reg(reg_a1, rm);                                          \

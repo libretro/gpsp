@@ -121,6 +121,19 @@ static const u32 code_indirect[] = {
    0x03000100, 0x00002009,
 };
 
+/* SWP and SWPB at an unmapped I/O address read the open bus, which holds
+ * the instruction two ahead of them.
+ *
+ *   ldr r8, =0x02000000;  ldr r3, =0x04000800;  mov r1, #0x55
+ *   swp r0, r1, [r3];  str r0, [r8]
+ *   swpb r2, r1, [r3];  str r2, [r8, #4]
+ * 1: b 1b */
+static const u32 code_swap_open[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd01c, 0xe3a08402, 0xe59f3018, 0xe3a01055,
+   0xe1030091, 0xe5880000, 0xe1432091, 0xe5882004, 0xeafffffe, 0x03007f00,
+   0x04000800,
+};
+
 struct cpu_case
 {
    const char *name;
@@ -137,6 +150,8 @@ struct cpu_case
 static const struct cpu_case cases[] = {
    CASE("store to an ignored region", code_store_ignore,  4, 0, 2, 2),
    CASE("indirect branches",          code_indirect,      4, 0, 112, 80),
+   CASE("swap on the open bus",       code_swap_open,     4, 0,
+         0xe1432091, 0xfe),
    CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
    CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
    CASE("flags over a branch and an interrupt, ARM",

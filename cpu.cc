@@ -1184,10 +1184,10 @@ inline cpu_alert_type exec_thumb_block_mem(u32 rn, u32 reglist, s32 &cycles_rema
 {                                                                             \
   arm_decode_swap();                                                          \
   u32 temp;                                                                   \
+  arm_pc_offset(4);                                                           \
   load_memory_##type(reg[rn], temp);                                          \
   store_memory_##type(reg[rn], reg[rm]);                                      \
   reg[rd] = temp;                                                             \
-  arm_pc_offset(4);                                                           \
 }                                                                             \
 
 // Types: add_sub, add_sub_imm, alu_op, imm

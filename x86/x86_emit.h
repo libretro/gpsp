@@ -1676,6 +1676,7 @@ u32 execute_store_cpsr_body()
   generate_load_reg(a0, rn);                                                  \
   generate_load_reg(a1, rm);                                                  \
   generate_store_reg(a2, rd);                                                 \
+  generate_store_reg_i32(pc + 4, REG_PC);                                     \
   generate_function_call(execute_store_##type);                               \
 }                                                                             \
 

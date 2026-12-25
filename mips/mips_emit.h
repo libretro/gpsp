@@ -1478,10 +1478,12 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
 {                                                                             \
   arm_decode_swap();                                                          \
   cycle_count += 3;                                                           \
+  generate_load_pc(reg_a1, (pc));                                             \
   mips_emit_jal(mips_absolute_offset(execute_load_##type));                   \
   generate_load_reg(reg_a0, rn);                                              \
   generate_load_reg(reg_a0, rn);                                              \
   generate_load_reg(reg_a1, rm);                                              \
+  generate_load_pc(reg_a2, (pc + 4));                                         \
   mips_emit_jal(mips_absolute_offset(execute_store_##type));                  \
   generate_store_reg(reg_rv, rd);                                             \
 }                                                                             \

@@ -1502,10 +1502,12 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address, u32 store_mask)
   arm_decode_swap();                                                          \
   cycle_count += 3;                                                           \
   generate_load_reg(reg_a0, rn);                                              \
+  generate_load_pc(reg_a1, (pc));                                             \
   generate_function_call(execute_load_##type);                                \
   generate_load_reg(reg_a1, rm);                                              \
   generate_store_reg(reg_res, rd);                                            \
   generate_load_reg(reg_a0, rn);                                              \
+  generate_load_pc(reg_a2, (pc + 4));                                         \
   generate_function_call(execute_store_##type);                               \
 }                                                                             \
 
