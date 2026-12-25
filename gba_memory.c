@@ -2669,6 +2669,13 @@ u8 *load_gamepak_page(u32 physical_index)
   if (physical_index >= rom_blocks)
     return &gamepak_open_bus[(physical_index & 3) * 32 * 1024];
 
+  /* It can be here already: a PC in a region without memory also ends up on
+   * a ROM page. With a second copy of it in the queue, evicting one would
+   * unmap the other, and a queue full of copies of a page that is in use
+   * would have nothing to evict. */
+  if (memory_map_read[(0x8000000 / (32 * 1024)) + physical_index])
+    return memory_map_read[(0x8000000 / (32 * 1024)) + physical_index];
+
   u32 entry = evict_gamepak_page();
   u32 block_idx = entry / 32;
   u32 block_off = entry % 32;

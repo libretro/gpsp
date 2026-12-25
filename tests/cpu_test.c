@@ -451,6 +451,20 @@ static const u32 code_high_pc[] = {
    0xe3a01001, 0xe5881000, 0xeafffffe,
 };
 
+/* A program that jumps to a region without memory runs from the ROM page
+ * that its address gives. Doing that many times in a frame ends (interpreter
+ * only, as above).
+ *
+ *   mov r8, #0x02000000;  mov r2, #0;  adr r0, t
+ * t: add r2, r2, #1;  cmp r2, #0x800
+ *   eor r0, r0, #0x06000000;  bxne r0
+ *   str r2, [r8]
+ * 1: b 1b */
+static const u32 code_no_memory[] = {
+   0xe3a08402, 0xe3a02000, 0xe24f0004, 0xe2822001, 0xe3520b02, 0xe2200406,
+   0x112fff10, 0xe5882000, 0xeafffffe,
+};
+
 struct cpu_case
 {
    const char *name;
@@ -503,6 +517,7 @@ static const struct cpu_case cases[] = {
          0x2000, 0x2008),
    CASE("unaligned load into the PC", code_load_pc,   4, 0, 1, 0),
    CASE("jump past the memory map",   code_high_pc,   4, 3, 1, 0),
+   CASE("jumps to where there is no memory", code_no_memory, 8, 3, 0x800, 0),
    CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
    CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
    CASE("flags over a branch and an interrupt, ARM",
