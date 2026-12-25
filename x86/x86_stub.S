@@ -307,6 +307,11 @@ execute_vram_common:
 ext_store_gpio8:              # No GPIO/RTC writes on byte or word access
 ext_store_gpio32:
 ext_store_backup16:           # Backup (flash) accessed via byte writes
+# Byte writes to OAM are ignored
+.set ext_store_oamtbl8,  ext_store_ignore
+.set ext_store_oamtbl16, ext_store_oam16
+.set ext_store_oamtbl32, ext_store_oam32
+
 ext_store_backup32:
 ext_store_eeprom8:            # EEPROM accesses are performed using 16 bit DMA
 ext_store_eeprom32:
@@ -448,7 +453,7 @@ ext_store_palette8:
   jmp ext_store_palette16b    # perform 16bit palette write
 
 ext_store_palette16:
-  and $0x3FF, %eax            # wrap around address
+  and $0x3FE, %eax            # wrap around address and align to 16bits
 ext_store_palette16b:         # entry point for 8bit write
   mov %dx, PALETTE_RAM_OFF(REG_BASE, FULLREG(ax)) # write out palette value
   mov %edx, %ecx              # cx = dx
@@ -463,7 +468,7 @@ ext_store_palette16b:         # entry point for 8bit write
   ret                         # done
 
 ext_store_palette32:
-  and $0x3FF, %eax            # wrap around address
+  and $0x3FC, %eax            # wrap around address and align to 32bits
   call ext_store_palette16b   # write first 16bits
   add $2, %eax                # go to next address
   shr $16, %edx               # go to next 16bits
@@ -657,7 +662,7 @@ return_to_main:
   ADDR_TYPE ext_store_io##asize           /* 0x04 I/O registers            */;\
   ADDR_TYPE ext_store_palette##asize      /* 0x05 Palette RAM              */;\
   ADDR_TYPE ext_store_vram##asize         /* 0x06 VRAM                     */;\
-  ADDR_TYPE ext_store_oam##asize          /* 0x07 OAM RAM                  */;\
+  ADDR_TYPE ext_store_oamtbl##asize       /* 0x07 OAM RAM                  */;\
   ADDR_TYPE ext_store_gpio##asize         /* 0x08 gamepak (RTC or ignore)  */;\
   ADDR_TYPE ext_store_ignore              /* 0x09 gamepak, ignore          */;\
   ADDR_TYPE ext_store_ignore              /* 0x0A gamepak, ignore          */;\

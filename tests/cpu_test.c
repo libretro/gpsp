@@ -200,6 +200,34 @@ static const u32 code_small_rom[] = {
    0xe5880000, 0xe3a03521, 0xe5931000, 0xe5881004, 0xeafffffe, 0x03007f00,
 };
 
+/* A word store to an odd palette address lands on the aligned word, and a
+ * byte store to OAM is ignored.
+ *
+ *   ldr r8, =0x02000000;  ldr r1, =0x11223344;  mov r2, #0x77
+ *   mov r3, #0x05000000;  str r1, [r3, #0x21];  ldr r0, [r3, #0x20]
+ *   str r0, [r8]
+ *   mov r3, #0x07000000;  str r1, [r3, #0x40];  strb r2, [r3, #0x40]
+ *   ldr r0, [r3, #0x40];  str r0, [r8, #4]
+ * 1: b 1b */
+static const u32 code_video_store[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd030, 0xe3a08402, 0xe59f102c, 0xe3a02077,
+   0xe3a03405, 0xe5831021, 0xe5930020, 0xe5880000, 0xe3a03407, 0xe5831040,
+   0xe5c32040, 0xe5930040, 0xe5880004, 0xeafffffe, 0x03007f00, 0x11223344,
+};
+
+/* Only 16 bit writes reach an EEPROM: after a word and a byte store,
+ * region 0x0D still reads as cartridge space past the end of the ROM.
+ *
+ *   ldr r8, =0x02000000;  mov r3, #0x0D000000;  mov r1, #1
+ *   str r1, [r3];  ldr r0, [r3];  str r0, [r8]
+ *   strb r1, [r3];  ldr r0, [r3];  str r0, [r8, #4]
+ * 1: b 1b */
+static const u32 code_eeprom_store[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd024, 0xe3a08402, 0xe3a0340d, 0xe3a01001,
+   0xe5831000, 0xe5930000, 0xe5880000, 0xe5c31000, 0xe5930000, 0xe5880004,
+   0xeafffffe, 0x03007f00,
+};
+
 struct cpu_case
 {
    const char *name;
@@ -230,6 +258,10 @@ static const struct cpu_case cases[] = {
          0x00010000, 0x00000100),
    CASE_1M("loads from a 1 MiB ROM",  code_small_rom,     4, 0,
          0xea00002e, 0x00010000),
+   CASE("video memory stores",        code_video_store,   4, 0,
+         0x11223344, 0x11223344),
+   CASE("EEPROM region stores",       code_eeprom_store,  4, 0,
+         0x00010000, 0x00010000),
    CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
    CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
    CASE("flags over a branch and an interrupt, ARM",

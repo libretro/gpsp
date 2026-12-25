@@ -702,6 +702,12 @@ ext_store_ioreg_u##store_type:                                               ;\
 ext_store_ignore:
   ret                                     // return
 
+// Byte writes to OAM are ignored
+.set ext_store_oam_tbl_u8,  ext_store_ignore
+.set ext_store_oam_tbl_u16, ext_store_oam_ram_u16
+.set ext_store_oam_tbl_u32, ext_store_oam_ram_u32
+.set ext_store_oam_tbl_u32_safe, ext_store_oam_ram_u32_safe
+
 #define store_lookup_table(store_type)                                       ;\
   .quad ext_store_ignore                  /* 0x00: BIOS, ignore            */;\
   .quad ext_store_ignore                  /* 0x01: ignore                  */;\
@@ -710,7 +716,7 @@ ext_store_ignore:
   .quad ext_store_ioreg_u##store_type     /* 0x04: I/O regs                */;\
   .quad ext_store_palette_u##store_type   /* 0x05: palette RAM             */;\
   .quad ext_store_vram_u##store_type      /* 0x06: vram                    */;\
-  .quad ext_store_oam_ram_u##store_type   /* 0x07: oam ram                 */;\
+  .quad ext_store_oam_tbl_u##store_type   /* 0x07: oam ram                 */;\
   .quad ext_store_u##store_type           /* 0x08: gamepak: ignore         */;\
   .quad ext_store_u##store_type           /* 0x09: gamepak: ignore         */;\
   .quad ext_store_u##store_type           /* 0x0A: gamepak: ignore         */;\

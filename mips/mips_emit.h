@@ -2367,6 +2367,18 @@ static void emit_pmemst_stub(
   // Add the stub to the table (add the JAL instruction encoded already)
   tmemst[memop_number][region] = (u32)translation_ptr;
 
+  if (region == 7 && size == 0) {
+    // Byte writes to OAM are ignored
+    mips_emit_srl(reg_temp, reg_a0, 24);
+    mips_emit_xori(reg_temp, reg_temp, 7);
+    mips_emit_b(bne, reg_temp, reg_zero, st_phndlr_branch(memop_number));
+    mips_emit_nop();
+    mips_emit_jr(mips_reg_ra);
+    mips_emit_nop();
+    *tr_ptr = translation_ptr;
+    return;
+  }
+
   // First check we are in the right memory region (same as loads)
   mips_emit_srl(reg_temp, reg_a0, 24);
   mips_emit_xori(reg_temp, reg_temp, region);
@@ -2594,7 +2606,14 @@ static void emit_saveaccess_stub(u8 **tr_ptr) {
     mips_emit_xori(reg_rv, reg_temp, 0x0D);
     mips_emit_b(bne, reg_rv, reg_zero, st_phndlr_branch(strop));
     mips_emit_nop();
-    mips_emit_b(beq, reg_zero, reg_zero, branch_offset(write_hndlr));
+    if (strop == 1) {
+      mips_emit_b(beq, reg_zero, reg_zero, branch_offset(write_hndlr));
+      mips_emit_nop();
+    } else {
+      // The EEPROM only listens to 16 bit writes
+      mips_emit_jr(mips_reg_ra);
+      mips_emit_nop();
+    }
   }
   
   // Flash/SRAM/Backup writes are only 8 byte supported

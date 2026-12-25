@@ -666,6 +666,12 @@ ext_store_ignore_u32_safe:
   bx lr                                   @ return
 
 .set ext_store_ignore_u8,  ext_store_ignore
+
+@ Byte writes to OAM are ignored
+.set ext_store_oam_tbl_u8,  ext_store_ignore
+.set ext_store_oam_tbl_u16, ext_store_oam_ram_u16
+.set ext_store_oam_tbl_u32, ext_store_oam_ram_u32
+.set ext_store_oam_tbl_u32_safe, ext_store_oam_ram_u32_safe
 .set ext_store_ignore_u16, ext_store_ignore
 .set ext_store_ignore_u32, ext_store_ignore
 
@@ -678,7 +684,7 @@ ext_store_ignore_u32_safe:
   .word ext_io_store_u##store_type        /* 0x04: I/O regs                */;\
   .word ext_store_palette_u##store_type   /* 0x05: palette RAM             */;\
   .word ext_store_vram_u##store_type      /* 0x06: vram                    */;\
-  .word ext_store_oam_ram_u##store_type   /* 0x07: oam ram                 */;\
+  .word ext_store_oam_tbl_u##store_type   /* 0x07: oam ram                 */;\
   .word ext_store_u##store_type           /* 0x08: gamepak: ignore         */;\
   .word ext_store_ignore_u##store_type    /* 0x09: gamepak: ignore         */;\
   .word ext_store_ignore_u##store_type    /* 0x0A: gamepak: ignore         */;\
