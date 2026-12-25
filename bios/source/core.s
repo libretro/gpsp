@@ -53,7 +53,7 @@ reset_vector: @This isn't required if not booting from bios
 	strb    r2, [r3,#0x208]
 	
 	ldr   r0, =DrawLogo
-	ldr   lr, =swi_SoftReset
+	ldr   lr, =bios_BootHook
 	bx r0
 	
 @---------------------------------------------------------------------------------
@@ -157,7 +157,7 @@ swi_branch_table:
 	.word swi_Invalid						@ 0x22_MusicPlayerStop
 	.word swi_MusicPlayerContinue			@ 0x23_MusicPlayerContinue
 	.word swi_MusicPlayerFadeOut			@ 0x24_MusicPlayerFadeOut
-	.word swi_Invalid						@ 0x25_MultiBoot
+	.word swi_MultiBoot					@ 0x25_MultiBoot
 	.word swi_Invalid						@ 0x26_HardReset
 	.word swi_CustomHalt					@ 0x27_CustomHalt
 	.word swi_Invalid						@ 0x28_SoundDriverVSyncOff

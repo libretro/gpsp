@@ -20,3 +20,5 @@ tests/link_test?.gba
 tests/cpu_test
 tests/cpu_test.exe
 tests/cpu_test.gba
+bios/multiboot/bios.elf
+bios/multiboot/bios.bin
