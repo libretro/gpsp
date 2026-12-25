@@ -49,16 +49,16 @@ else ifeq ($(CPU_ARCH), x86_32)
 CPU_CFLAGS  += -DX86_ARCH
 endif
 
-rtc_test: rtc_test.c $(SOURCES_C) $(SOURCES_CC) $(SOURCES_ASM)
+rtc_test: rtc_test.c $(SOURCES_C) $(SOURCES_ASM)
 	$(RTC_CC) $(TEST_CFLAGS) $(INCFLAGS) -o $@ $^ -lm
 
-savestate_test: savestate_test.c $(SOURCES_C) $(SOURCES_CC) $(SOURCES_ASM)
+savestate_test: savestate_test.c $(SOURCES_C) $(SOURCES_ASM)
 	$(TEST_CC) $(TEST_CFLAGS) $(INCFLAGS) -o $@ $^ -lm
 
-cpu_test: cpu_test.c $(SOURCES_C) $(SOURCES_CC) $(SOURCES_ASM)
+cpu_test: cpu_test.c $(SOURCES_C) $(SOURCES_ASM)
 	$(TEST_CC) $(CPU_CFLAGS) $(INCFLAGS) -o $@ $^ -lm
 
-link_test: link_test.c $(SOURCES_C) $(SOURCES_CC) $(SOURCES_ASM)
+link_test: link_test.c $(SOURCES_C) $(SOURCES_ASM)
 	$(TEST_CC) $(CPU_CFLAGS) $(INCFLAGS) -o $@ $^ -lm
 
 proto_test: proto_test.c $(CORE_DIR)/serial_proto.c

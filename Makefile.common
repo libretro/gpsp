@@ -4,9 +4,8 @@ INCFLAGS   := -I$(CORE_DIR)/libretro -I$(LIBRETRO_COMM_DIR)/include  -I$(CORE_DI
 
 SOURCES_ASM := $(CORE_DIR)/bios_data.S
 
-SOURCES_CC := $(CORE_DIR)/cpu.cc
-
 SOURCES_C := $(CORE_DIR)/main.c \
+             $(CORE_DIR)/cpu.c \
              $(CORE_DIR)/gba_memory.c \
              $(CORE_DIR)/video.c \
              $(CORE_DIR)/savestate.c \

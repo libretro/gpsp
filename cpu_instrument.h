@@ -1,11 +1,11 @@
 
-// Instrumentation and debugging code
-// Used to count instruction and register usage
-// Also provides some tracing capabilities
+/* Instrumentation and debugging code */
+/* Used to count instruction and register usage */
+/* Also provides some tracing capabilities */
 
 
 #ifdef MEMORY_STATS_ANALYZE
-  // Collects memory stats by region, access type, etc.
+  /* Collects memory stats by region, access type, etc. */
 
   u32 memory_region_access_read_u8[16];
   u32 memory_region_access_read_s8[16];
@@ -35,7 +35,7 @@
   u64 thumb_reg_access_total = 0;
   u64 thumb_instructions_total = 0;
 
-  // mla/long mla's addition operand are not counted yet.
+  /* mla/long mla's addition operand are not counted yet. */
 
   #define using_register(instruction_set, register, type)                     \
     instruction_set##_reg_freq[register]++;                                   \
