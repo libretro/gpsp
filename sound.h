@@ -148,10 +148,13 @@ void render_gbc_sound();
 void init_sound();
 
 bool sound_check_savestate(const u8 *src);
-unsigned sound_write_savestate(u8 *dst);
+unsigned sound_write_savestate(u8 *dst, unsigned max_bytes);
 bool sound_read_savestate(const u8 *src);
 
 u32 sound_read_samples(s16 *out, u32 frames);
+
+/* Fraction of an output frame owed to the frontend (libretro.c), in [0, 1) */
+extern float audio_samples_accumulator;
 
 void reset_sound(void);
 

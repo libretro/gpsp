@@ -2968,6 +2968,8 @@ bool memory_read_savestate(const u8 *src)
 
   rtc_data = rtc_data_array[0] | (((u64)rtc_data_array[1]) << 32);
 
+  reload_timing_info();   /* The wait states follow REG_WAITCNT */
+
   return true;
 }
 

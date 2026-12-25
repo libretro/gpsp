@@ -57,7 +57,7 @@ static int translation_caches_inited = 0;
 
 static s16 *audio_sample_buffer        = NULL;
 static float audio_samples_per_frame   = 0.0f;
-static float audio_samples_accumulator = 0.0f;
+float audio_samples_accumulator        = 0.0f;
 
 /* Apply the gpsp_sound_rate core option. reinit_env is non-NULL only for
  * mid-session changes (retro_run variable check), where issuing

@@ -631,6 +631,7 @@ bool sound_check_savestate(const u8 *src)
   };
 
   int i, j;
+  const u8 *ring;
   const u8 *snddoc = bson_find_key(src, "sound");
   if (!snddoc)
     return false;
@@ -641,6 +642,12 @@ bool sound_check_savestate(const u8 *src)
   if (!bson_contains_key(snddoc, "wav-samples", BSON_TYPE_BIN))
     return false;
 
+  /* Optional */
+  ring = bson_find_key(snddoc, "ring-buf");
+  if (ring && (!bson_contains_key(snddoc, "ring-buf", BSON_TYPE_BIN) ||
+               (bson_read_u32(ring) & 3) ||
+               bson_read_u32(ring) > sizeof(sound_buffer)))
+    return false;
 
   for (i = 0; i < 2; i++)
   {
@@ -676,17 +683,12 @@ bool sound_check_savestate(const u8 *src)
 bool sound_read_savestate(const u8 *src)
 {
   int i;
+  u32 acc_bits;
+  const u8 *ring;
   const u8 *snddoc = bson_find_key(src, "sound");
 
-  /* The 256KiB ring buffer holding rendered samples is intentionally not
-   * serialized (it would inflate the savestate well beyond its hard size
-   * cap). Zero it on load so that the gbc_sound and direct_sound mixers,
-   * which use += into this buffer, do not pick up stale data from before
-   * the load. The saved buffer_base / buffer_index pair remains valid
-   * against this zero-filled ring: any range that was 'in flight' at save
-   * time decodes as silence after load instead of random pre-load mix.
-   * This makes audio output deterministic across save/load at the cost of
-   * up to one frame of silence at the load point. */
+  /* The mixers add into the ring, so all that a state does not carry (all
+   * of it, for states without "ring-buf") has to be silence. */
   memset(sound_buffer, 0, sizeof(sound_buffer));
 
   if (!(
@@ -700,6 +702,28 @@ bool sound_read_savestate(const u8 *src)
     bson_read_int32(snddoc, "gbc-ms-vol", &gbc_sound_master_volume) &&
     bson_read_bytes(snddoc, "wav-samples", wave_samples, sizeof(wave_samples))))
     return false;
+
+  sound_buffer_base      &= BUFFER_SIZE_MASK;
+  gbc_sound_buffer_index &= BUFFER_SIZE_MASK - 1;
+
+  audio_samples_accumulator = 0.0f;
+  if (bson_read_int32(snddoc, "audio-acc", &acc_bits))
+  {
+    float acc;
+    memcpy(&acc, &acc_bits, sizeof(acc));
+    if (acc >= 0.0f && acc < 1.0f)
+      audio_samples_accumulator = acc;
+  }
+
+  ring = bson_find_key(snddoc, "ring-buf");
+  if (ring)
+  {
+    u32 idx, count = bson_read_u32(ring) / 4;
+    ring += 5;
+    for (idx = 0; idx < count; idx++, ring += 4)
+      sound_buffer[(sound_buffer_base + idx) & BUFFER_SIZE_MASK] =
+        (s32)bson_read_u32(ring);
+  }
 
   for (i = 0; i < 2; i++)
   {
@@ -715,6 +739,9 @@ bool sound_read_savestate(const u8 *src)
       bson_read_bytes(sndchan, "fifo-bytes", ds->fifo, sizeof(ds->fifo)) &&
       bson_read_int32(sndchan, "buf-idx", &ds->buffer_index)))
       return false;
+    ds->fifo_base    &= 31;
+    ds->fifo_top     &= 31;
+    ds->buffer_index &= BUFFER_SIZE_MASK - 1;
   }
 
   for (i = 0; i < 4; i++)
@@ -757,9 +784,31 @@ bool sound_read_savestate(const u8 *src)
   return true;
 }
 
-unsigned sound_write_savestate(u8 *dst)
+/* Samples of the ring that are mixed but not read out yet: up to the PSG
+ * write position, or to the last nonzero sample when direct sound runs
+ * ahead of it. An idle direct sound channel can be anywhere, but the ring
+ * is zeroed as it is read, so it adds nothing. */
+static u32 sound_pending_samples(u32 max_samples)
+{
+  u32 i, psg = (gbc_sound_buffer_index - sound_buffer_base) & BUFFER_SIZE_MASK;
+  u32 count  = psg;
+  for (i = 0; i < 2; i++)
+  {
+    u32 ds = (direct_sound_channel[i].buffer_index - sound_buffer_base) &
+             BUFFER_SIZE_MASK;
+    if (ds > count && ds <= max_samples)
+      count = ds;
+  }
+  while (count > psg &&
+         !sound_buffer[(sound_buffer_base + count - 1) & BUFFER_SIZE_MASK])
+    count--;
+  return count;
+}
+
+unsigned sound_write_savestate(u8 *dst, unsigned max_bytes)
 {
   int i;
+  u32 idx, count, max_samples, acc_bits;
   u8 *wbptr, *startp = dst;
   bson_start_document(dst, "sound", wbptr);
   bson_write_int32(dst, "on", sound_on);
@@ -771,6 +820,8 @@ unsigned sound_write_savestate(u8 *dst)
   bson_write_int32(dst, "gbc-ms-vol-right", gbc_sound_master_volume_right);
   bson_write_int32(dst, "gbc-ms-vol", gbc_sound_master_volume);
   bson_write_bytes(dst, "wav-samples", wave_samples, sizeof(wave_samples));
+  memcpy(&acc_bits, &audio_samples_accumulator, sizeof(acc_bits));
+  bson_write_int32(dst, "audio-acc", acc_bits);
 
   for (i = 0; i < 2; i++)
   {
@@ -826,6 +877,21 @@ unsigned sound_write_savestate(u8 *dst)
     // No longer used fields, keep for backwards compatibility.
     bson_write_int32(dst, "env-step", 0);
     bson_finish_document(dst, wbptr2);
+  }
+
+  /* 15 bytes of element header and the end of the document */
+  max_samples = max_bytes - (unsigned)(dst - startp) - 16;
+  max_samples = MIN(max_samples / 4, BUFFER_SIZE);
+  count       = sound_pending_samples(max_samples);
+  if (count && count <= max_samples)
+  {
+    *dst++ = BSON_TYPE_BIN;
+    bson_write_cstring(dst, "ring-buf");
+    bson_write_u32(dst, count * 4);
+    *dst++ = 0;
+    for (idx = 0; idx < count; idx++)
+      bson_write_u32(dst,
+        (u32)sound_buffer[(sound_buffer_base + idx) & BUFFER_SIZE_MASK]);
   }
 
   bson_finish_document(dst, wbptr);
