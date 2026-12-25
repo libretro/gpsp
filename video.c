@@ -1,0 +1,1851 @@
+/* gameplaySP
+ *
+ * Copyright (C) 2006 Exophase <exophase@gmail.com>
+ * Copyright (C) 2023 David Guillen Fandos <david@davidgf.net>
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License as
+ * published by the Free Software Foundation; either version 2 of
+ * the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+#include "common.h"
+
+/* The renderers are written once, as functions that take what they are
+ * specialized for (pixel mode, color depth, mosaic...) as their first
+ * arguments. These functions are always inlined into small functions that
+ * pass constants, which leaves one specialized renderer for each. */
+#if defined(_MSC_VER)
+  #define SPECIALIZE static __forceinline
+#elif defined(__GNUC__)
+  #define SPECIALIZE static __inline__ __attribute__((always_inline))
+#else
+  #define SPECIALIZE static INLINE
+#endif
+
+/* Object blending modes */
+#define OBJ_MOD_NORMAL     0
+#define OBJ_MOD_SEMITRAN   1
+#define OBJ_MOD_WINDOW     2
+#define OBJ_MOD_INVALID    3
+
+/* BLDCNT color effect modes */
+#define COL_EFFECT_NONE    0
+#define COL_EFFECT_BLEND   1
+#define COL_EFFECT_BRIGHT  2
+#define COL_EFFECT_DARK    3
+
+/* Byte length of a complete tile row in 4bpp and 8bpp. */
+#define TILE_WIDTH(is8bpp) ((is8bpp) ?  8 :  4)
+#define TILE_SIZE(is8bpp)  ((is8bpp) ? 64 : 32)
+
+/* Sprite rendering cycles */
+#define REND_CYC_MAX          32768   /* Theoretical max is 17920 */
+#define REND_CYC_SCANLINE      1210
+#define REND_CYC_REDUCED        954
+
+/* What a renderer writes for a pixel.
+ * An index has the palette index in bits 0-8 (so bit 8 is set for objects), bit
+ * 9 is set if the pixel belongs to a 1st target layer, bit 10 if it belongs to
+ * a 2nd target layer and bit 11 if it belongs to a semi-transparent object. */
+typedef enum
+{
+  FULLCOLOR,  /* 16 bit: the color */
+  INDEX16,    /* 16 bit: the index, to apply dark/bright later */
+  INDEX32,    /* 32 bit: the index */
+  STACK32,    /* 32 bit: the index, with the one that was there above it */
+  PIXCOPY     /* 16 bit: the pixel one line below. For the object window */
+} pixmode;
+
+#define PIX_IS32(mode)  ((mode) == INDEX32 || (mode) == STACK32)
+
+/* An index with the one that it covers above it. It is a sum so that compilers
+ * do not mix it with the bits of the index, which go together best. */
+#define STACK_PIXEL(index, below)  ((index) + ((below) << 16))
+
+/* Pixels are addressed by position, from the pointer to the first one. */
+#define PIX16(dst, x)   (((u16*)(dst))[x])
+#define PIX32(dst, x)   (((u32*)(dst))[x])
+#define PIX_AT(mode, dst, x) \
+  ((void*)((u8*)(dst) + (x) * (PIX_IS32(mode) ? 4 : 2)))
+
+/* How a bitmap or an object maps to the scanline */
+typedef enum
+{
+  BLIT,     /* No scaling nor rotation on the X axis */
+  SCALED,   /* Some scaling (on the X axis) but no rotation */
+  ROTATED   /* Rotation (and perhaps scaling too) */
+} bm_rendmode;
+
+/* Masks to work on the three channels of a color at once, spread to 32 bits as
+ * 0G0R0B: the channels, and the bits that they overflow into. Factors are at
+ * most 16, so a channel can not reach the next one. */
+#ifdef USE_XBGR1555_FORMAT
+  #define OVFG_MSK 0x04000000
+  #define OVFR_MSK 0x00008000
+  #define OVFB_MSK 0x00000020
+  #define SATG_MSK 0x03E00000
+  #define SATR_MSK 0x00007C00
+  #define SATB_MSK 0x0000001F
+#else
+  #define OVFG_MSK 0x08000000
+  #define OVFR_MSK 0x00010000
+  #define OVFB_MSK 0x00000020
+  #define SATG_MSK 0x07E00000
+  #define SATR_MSK 0x0000F800
+  #define SATB_MSK 0x0000001F
+#endif
+
+#define BLND_MSK (SATR_MSK | SATG_MSK | SATB_MSK)
+#define OVF_MSK  (OVFR_MSK | OVFG_MSK | OVFB_MSK)
+
+#define SPREAD_COLOR(c)  (((c) | ((c) << 16)) & BLND_MSK)
+
+typedef struct {
+  u16 attr0, attr1, attr2, attr3;
+} t_oam;
+
+typedef struct {
+  u16 pad0[3];
+  u16 dx;
+  u16 pad1[3];
+  u16 dmx;
+  u16 pad2[3];
+  u16 dy;
+  u16 pad3[3];
+  u16 dmy;
+} t_affp;
+
+typedef struct {
+  s32 obj_x, obj_y;
+  s32 obj_w, obj_h;
+  u32 attr1, attr2;
+  u32 px_comb;
+  bool is_double;
+} t_sprite;
+
+/* A palette, or a sub-palette of it, which has 16 colors. As an array in a
+ * struct its address is worked out once, not again for each pixel. */
+typedef struct {
+  u16 color[256];
+} t_palette;
+
+#define SUB_PALETTE(pal, offset) \
+  ((const t_palette*)&(pal)->color[offset])
+#define FULL_PALETTE  ((const t_palette*)palette_ram_converted)
+
+typedef void (*bitmap_render_function)(
+  u32 start, u32 end, void *scanline, const t_palette *pal);
+typedef void (*tile_render_function)(
+  u32 layer, u32 start, u32 end, void *scanline, const t_palette *pal);
+typedef void (*affine_render_function)(
+  u32 layer, u32 x, u32 end, const u8 *map_base, u32 map_size,
+  const u8 *tile_base, void *scanline, const t_palette *pal);
+typedef void (*layers_render_function)(
+  u32 start, u32 end, void *scanline, u32 enable_flags);
+
+typedef struct
+{
+  layers_render_function fullcolor;
+  layers_render_function indexed_u16;
+  layers_render_function indexed_u32;
+  layers_render_function stacked;
+} layer_render_struct;
+
+u16 *gba_screen_pixels = NULL;
+
+s32 affine_reference_x[2];
+s32 affine_reference_y[2];
+
+static const u32 map_widths[] = { 256, 512, 256, 512 };
+
+static const u8 obj_dim_table[3][4][2] = {
+  { {8, 8}, {16, 16}, {32, 32}, {64, 64} },
+  { {16, 8}, {32, 8}, {32, 16}, {64, 32} },
+  { {8, 16}, {8, 32}, {16, 32}, {32, 64} }
+};
+
+static const u8 active_layers[] = {
+  0x1F,   /* Mode 0, Tile BG0-3 and OBJ */
+  0x17,   /* Mode 1, Tile BG0-2 and OBJ */
+  0x1C,   /* Mode 2, Tile BG2-3 and OBJ */
+  0x14,   /* Mode 3, BMP  BG2 and OBJ */
+  0x14,   /* Mode 4, BMP  BG2 and OBJ */
+  0x14,   /* Mode 5, BMP  BG2 and OBJ */
+  0,      /* Unused */
+  0
+};
+
+/* Objects of each line by priority (4 for the object window) */
+static u8 obj_priority_list[5][160][128];
+static u8 obj_priority_count[5][160];
+static u8 obj_alpha_count[160];
+
+/* Active layers, back to front. Bit 2 is set for objects. */
+static u32 layer_order[8];
+static u32 layer_count;
+
+/* Brighten/darken work through a palette of 1024 colors, indexed by the
+ * color index plus the 1st target bit: the lower half is the palette itself
+ * and the upper half is the same palette with the effect applied. It is
+ * rebuilt when the effect changes, and palette stores (PAL_UPDATED) refresh
+ * just the 32 color groups they touch. */
+static u16 palette_fade[1024];
+static u32 palette_fade_key = ~0U;
+
+static void render_scanline_conditional(
+  u32 start, u32 end, u16 *scanline, u32 enable_flags);
+
+/* Bits 9 and 10 of an index for a layer (4 for objects, 5 for the backdrop) */
+SPECIALIZE u32 color_flags(u32 layer) {
+  u32 bldcnt = read_ioreg(REG_BLDCNT);
+  return (
+    ((bldcnt >> layer) & 0x01) |            /* 1st target */
+    ((bldcnt >> (layer + 7)) & 0x02)        /* 2nd target */
+  ) << 9;
+}
+
+/* Sign extends the 28 bit reference points */
+#define signext28(value)  (((s32)((value) << 4)) >> 4)
+
+void video_reload_counters(void)
+{
+  /* This happens every Vblank */
+  affine_reference_x[0] = signext28(read_ioreg32(REG_BG2X_L));
+  affine_reference_y[0] = signext28(read_ioreg32(REG_BG2Y_L));
+  affine_reference_x[1] = signext28(read_ioreg32(REG_BG3X_L));
+  affine_reference_y[1] = signext28(read_ioreg32(REG_BG3Y_L));
+}
+
+/* Writes a background pixel.
+ * pval is the pixel, 0 is transparent. attr has the bits to combine with it for
+ * an index, and pal is the palette for a color, or with is8bpp not set the
+ * sub-palette. backdrop is what the backdrop looks like in this mode: the base
+ * layer, which is the first one to be drawn, draws it where it is transparent.
+ * That is color 0 of the palette, so a full palette has it in place. */
+SPECIALIZE void write_bg_pixel(
+  const pixmode mode, const int isbase, const int is8bpp,
+  void *dst, u32 x, u32 pval, u32 attr, const t_palette *pal, u32 backdrop)
+{
+  if (isbase) {
+    u32 pix = (mode == FULLCOLOR) ? pal->color[pval] :
+              (mode == STACK32)   ? STACK_PIXEL(attr | pval, backdrop) :
+                                    (attr | pval);
+    if (!pval && !(mode == FULLCOLOR && is8bpp))
+      pix = backdrop;
+    if (PIX_IS32(mode))
+      PIX32(dst, x) = pix;
+    else
+      PIX16(dst, x) = pix;
+  }
+  else if (pval) {
+    if (mode == FULLCOLOR)
+      PIX16(dst, x) = pal->color[pval];
+    else if (mode == INDEX16)
+      PIX16(dst, x) = attr | pval;
+    else if (mode == INDEX32)
+      PIX32(dst, x) = attr | pval;
+    else
+      PIX32(dst, x) = STACK_PIXEL(attr | pval, PIX32(dst, x));
+  }
+}
+
+/* Same for an object. An object that covers another one replaces it. */
+SPECIALIZE void write_obj_pixel(const pixmode mode,
+  void *dst, u32 x, u32 pval, u32 attr, const t_palette *pal)
+{
+  if (pval) {
+    if (mode == FULLCOLOR)
+      PIX16(dst, x) = pal->color[pval];
+    else if (mode == INDEX16)
+      PIX16(dst, x) = attr | pval;
+    else if (mode == INDEX32)
+      PIX32(dst, x) = attr | pval;
+    else if (mode == PIXCOPY)
+      PIX16(dst, x) = PIX16(dst, x + GBA_SCREEN_PITCH);
+    else {
+      u32 below = PIX32(dst, x);
+      below = (below & 0x100) ? (below & 0xFFFF0000) : (below << 16);
+      PIX32(dst, x) = (attr | pval) + below;
+    }
+  }
+}
+
+SPECIALIZE void write_backdrop(
+  const pixmode mode, void *dst, u32 x, u32 backdrop)
+{
+  if (PIX_IS32(mode))
+    PIX32(dst, x) = backdrop;
+  else
+    PIX16(dst, x) = backdrop;
+}
+
+/* What the backdrop looks like in a mode */
+#define BACKDROP(mode) \
+  ((mode) == FULLCOLOR ? (u32)palette_ram_converted[0] : color_flags(5))
+
+/* Fills a segment with the backdrop. */
+SPECIALIZE void fill_backdrop(
+  const pixmode mode, u32 start, u32 end, void *scanline)
+{
+  const u32 backdrop = BACKDROP(mode);
+
+  for (; start < end; start++)
+    write_backdrop(mode, scanline, start, backdrop);
+}
+
+/* Regular (non-affine) tiled backgrounds */
+
+/* Renders pixels "start" to "end" (within 0..8) of a tile row. */
+SPECIALIZE void render_tile_part(
+  const pixmode mode, const int isbase, const int is8bpp,
+  void *dst, u32 start, u32 end, u32 tile, const u8 *tile_base,
+  s32 vflip_off, u32 px_comb, const t_palette *pal, u32 backdrop)
+{
+  const u8 *tile_ptr = &tile_base[(tile & 0x3FF) * TILE_SIZE(is8bpp)];
+  u32 cnt = end - start;
+  u32 i;
+
+  /* On vertical flip, apply the mirror offset */
+  if (tile & 0x800)
+    tile_ptr += vflip_off;
+
+  if (is8bpp) {
+    /* On horizontal flip, select the bytes in reverse order */
+    const u32 flip = (tile & 0x400) ? 7 : 0;
+    for (i = 0; i < cnt; i++)
+      write_bg_pixel(mode, isbase, is8bpp, dst, i, tile_ptr[(start + i) ^ flip],
+                     px_comb, pal, backdrop);
+  } else {
+    /* Bits 12-15 have the sub-palette number */
+    const u32 tilepal = (tile >> 12) << 4;
+    u32 tilepix = eswap32(*(const u32*)tile_ptr);
+    pal = SUB_PALETTE(pal, tilepal);
+    if (tile & 0x400) {
+      tilepix <<= start * 4;
+      for (i = 0; i < cnt; i++, tilepix <<= 4)
+        write_bg_pixel(mode, isbase, is8bpp, dst, i, tilepix >> 28,
+                       px_comb | tilepal, pal, backdrop);
+    } else {
+      tilepix >>= start * 4;
+      for (i = 0; i < cnt; i++, tilepix >>= 4)
+        write_bg_pixel(mode, isbase, is8bpp, dst, i, tilepix & 0xF,
+                       px_comb | tilepal, pal, backdrop);
+    }
+  }
+}
+
+/* Renders a full tile row. */
+SPECIALIZE void render_tile(
+  const pixmode mode, const int isbase, const int is8bpp, const int hflip,
+  void *dst, u32 tile, const u8 *tile_base,
+  s32 vflip_off, u32 px_comb, const t_palette *pal, u32 backdrop)
+{
+  const u8 *tile_ptr = &tile_base[(tile & 0x3FF) * TILE_SIZE(is8bpp)];
+  u32 i, j;
+
+  if (tile & 0x800)
+    tile_ptr += vflip_off;
+
+  if (is8bpp) {
+    for (j = 0; j < 8; j += 4) {
+      u32 tilepix = eswap32(*(const u32*)&tile_ptr[hflip ? 4 - j : j]);
+      if (tilepix) {
+        for (i = 0; i < 4; i++)
+          write_bg_pixel(mode, isbase, is8bpp, dst, j + i,
+                         (u8)(tilepix >> (hflip ? 24 - i*8 : i*8)),
+                         px_comb, pal, backdrop);
+      }
+      else if (isbase) {
+        for (i = 0; i < 4; i++)
+          write_backdrop(mode, dst, j + i, backdrop);
+      }
+    }
+  } else {
+    u32 tilepix = eswap32(*(const u32*)tile_ptr);
+    if (tilepix) {  /* We can skip it all if the row is transparent */
+      const u32 tilepal = (tile >> 12) << 4;
+      const u32 attr = px_comb | tilepal;
+      pal = SUB_PALETTE(pal, tilepal);
+      for (i = 0; i < 8; i++)
+        write_bg_pixel(mode, isbase, is8bpp, dst, i,
+                       (tilepix >> (hflip ? 28 - i*4 : i*4)) & 0xF,
+                       attr, pal, backdrop);
+    }
+    else if (isbase) {
+      for (i = 0; i < 8; i++)
+        write_backdrop(mode, dst, i, backdrop);
+    }
+  }
+}
+
+/* The place in the map and the tiles where a line starts */
+typedef struct {
+  const u16 *map_ptr;        /* The first tile */
+  const u16 *second_ptr;     /* The tile after the block's right border */
+  const u8 *tile_base;       /* Tile data, at the row within the tile */
+  s32 vflip_off;             /* From a row to its vertical mirror */
+  u32 hoffset;               /* Horizontal offset within the block */
+} t_textpos;
+
+SPECIALIZE void locate_text_line(const int is8bpp,
+  t_textpos *pos, u32 layer, u32 start, u32 vcount)
+{
+  u32 bg_control = read_ioreg(REG_BGxCNT(layer));
+  u32 map_size = (bg_control >> 14) & 0x03;
+  u32 hoffset = (start + read_ioreg(REG_BGxHOFS(layer))) % 512;
+  u32 voffset = (vcount + read_ioreg(REG_BGxVOFS(layer))) % 512;
+  u32 row_offset = (voffset % 8) * TILE_WIDTH(is8bpp);
+
+  /* Background map data is in vram, at an offset specified in 2K blocks.
+   * (each map data block is 32x32 tiles, at 16bpp, so 2KB) */
+  const u16 *map_base =
+    (const u16*)&vram[((bg_control >> 8) & 0x1F) * 2048];
+
+  /* Skip the top one/two block(s) if using the bottom half */
+  if ((map_size & 0x02) && (voffset >= 256))
+    map_base += (map_widths[map_size] / 8) * 32;
+
+  /* Skip the top tiles within the block */
+  map_base += ((voffset % 256) / 8) * 32;
+
+  /* We might need to render from two blocks, store a second pointer. */
+  pos->second_ptr = map_base;
+  if (map_size & 0x01) {    /* If background is 512 pixels wide */
+    if (hoffset >= 256)
+      map_base += 32 * 32;          /* Right block, might wrap to the left */
+    else
+      pos->second_ptr += 32 * 32;   /* Left block, might reach the right one */
+  }
+  hoffset %= 256;
+
+  /* Skip the left tiles within the block */
+  pos->map_ptr = map_base + hoffset / 8;
+  pos->hoffset = hoffset;
+
+  /* The tile base is selected via bgcnt (16KiB chunks) */
+  pos->tile_base = &vram[((bg_control >> 2) & 0x03) * 16*1024 + row_offset];
+  pos->vflip_off = TILE_SIZE(is8bpp) - TILE_WIDTH(is8bpp) - 2 * row_offset;
+}
+
+SPECIALIZE void render_text_fast(
+  const pixmode mode, const int isbase, const int is8bpp,
+  u32 layer, u32 start, u32 end, void *scanline, const t_palette *pal)
+{
+  void *dst = PIX_AT(mode, scanline, start);
+  const u32 px_comb = (mode == FULLCOLOR) ? 0 : color_flags(layer);
+  const u32 backdrop = isbase ? BACKDROP(mode) : 0;
+  u32 cnt = end - start;
+  u32 tile_hoff, pixel_run, tiles;
+  t_textpos pos;
+
+  locate_text_line(is8bpp, &pos, layer, start, read_ioreg(REG_VCOUNT));
+
+  /* Number of pixels available until the end of the map block */
+  pixel_run = 256 - pos.hoffset;
+
+  tile_hoff = pos.hoffset % 8;
+  if (tile_hoff) {
+    /* First partial tile, only right side is visible. */
+    u32 todraw = MIN(cnt, 8 - tile_hoff);
+    render_tile_part(mode, isbase, is8bpp, dst, tile_hoff, tile_hoff + todraw,
+                     eswap16(*pos.map_ptr), pos.tile_base, pos.vflip_off,
+                     px_comb, pal, backdrop);
+    pos.map_ptr++;
+    dst = PIX_AT(mode, dst, todraw);
+    cnt -= todraw;
+    pixel_run -= todraw;
+  }
+
+  /* Now render full tiles, from one or two map blocks */
+  tiles = MIN(cnt, pixel_run) / 8;
+  cnt -= tiles * 8;
+  pixel_run -= tiles * 8;
+
+  for (;;) {
+    const u16 *map_end = pos.map_ptr + tiles;
+    while (pos.map_ptr != map_end) {
+      u32 tile = eswap16(*pos.map_ptr);
+      pos.map_ptr++;
+      if (tile & 0x400)   /* Tile horizontal flip */
+        render_tile(mode, isbase, is8bpp, 1, dst, tile, pos.tile_base,
+                    pos.vflip_off, px_comb, pal, backdrop);
+      else
+        render_tile(mode, isbase, is8bpp, 0, dst, tile, pos.tile_base,
+                    pos.vflip_off, px_comb, pal, backdrop);
+      dst = PIX_AT(mode, dst, 8);
+    }
+
+    /* Switch to the next map block if we ran out of tiles */
+    if (!pixel_run) {
+      pos.map_ptr = pos.second_ptr;
+      pixel_run = 256;
+    }
+    if (cnt < 8)
+      break;
+    tiles = cnt / 8;
+    cnt %= 8;
+  }
+
+  /* Finalize with the left side of a tile (from 0 up to "cnt"). */
+  if (cnt)
+    render_tile_part(mode, isbase, is8bpp, dst, 0, cnt, eswap16(*pos.map_ptr),
+                     pos.tile_base, pos.vflip_off, px_comb, pal, backdrop);
+}
+
+/* Looks up a pixel of a tile row. */
+SPECIALIZE u32 tile_pixel(
+  const int is8bpp, const u8 *tile_ptr, u32 x, bool hflip)
+{
+  x = hflip ? 7 - x % 8 : x % 8;
+  if (is8bpp)
+    return tile_ptr[x];
+  return (tile_ptr[x >> 1] >> ((x & 1) * 4)) & 0xF;
+}
+
+/* A slow version of the above function that allows for mosaic effects */
+SPECIALIZE void render_text_mosaic(
+  const pixmode mode, const int isbase, const int is8bpp,
+  u32 layer, u32 start, u32 end, void *scanline, const t_palette *pal)
+{
+  const u32 mosh = (read_ioreg(REG_MOSAIC) & 0xF) + 1;
+  const u32 mosv = ((read_ioreg(REG_MOSAIC) >> 4) & 0xF) + 1;
+  const u32 px_comb = (mode == FULLCOLOR) ? 0 : color_flags(layer);
+  const u32 backdrop = isbase ? BACKDROP(mode) : 0;
+  u32 vcount = read_ioreg(REG_VCOUNT);
+  u32 tile, tilepal;
+  t_textpos pos;
+
+  locate_text_line(is8bpp, &pos, layer, start, vcount - vcount % mosv);
+  tile = eswap16(*pos.map_ptr);
+  tilepal = is8bpp ? 0 : (tile >> 12) << 4;
+
+  /* Look up a pixel for every "mosh" of them to honor mosaic */
+  while (start < end) {
+    const u8 *tile_ptr = &pos.tile_base[(tile & 0x3FF) * TILE_SIZE(is8bpp)];
+    u32 pval, cnt = MIN(mosh, end - start);
+
+    if (tile & 0x800)
+      tile_ptr += pos.vflip_off;
+    pval = tile_pixel(is8bpp, tile_ptr, pos.hoffset, (tile & 0x400) != 0);
+
+    for (; cnt; cnt--, start++) {
+      write_bg_pixel(mode, isbase, is8bpp, scanline, start, pval,
+                     px_comb | tilepal, SUB_PALETTE(pal, tilepal), backdrop);
+
+      /* Continue with the next tile, or from the next map block */
+      pos.hoffset++;
+      if (pos.hoffset % 8 == 0) {
+        pos.map_ptr++;
+        if (pos.hoffset >= 256) {
+          pos.hoffset = 0;
+          pos.map_ptr = pos.second_ptr;
+        }
+        tile = eswap16(*pos.map_ptr);
+        tilepal = is8bpp ? 0 : (tile >> 12) << 4;
+      }
+    }
+  }
+}
+
+/* Affine tiled backgrounds */
+
+/* Affine background rendering logic, from x to end.
+ * wrap extends the background infinitely, otherwise transparent/backdrop fill
+ * rotate indicates if there's any rotation (optimized version for no-rotation)
+ * mosaic applies to horizontal mosaic (vertical is adjusted via affine ref)
+ *
+ * The mosaic counter avoids a division per pixel: mosh does not change within
+ * the line but is not a constant, so compilers do not turn "x % mosh" into
+ * something cheaper. */
+SPECIALIZE void render_affine_line(
+  const pixmode mode, const int isbase,
+  const int wrap, const int rotate, const int mosaic,
+  u32 layer, u32 x, u32 end, const u8 *map_base, u32 map_size,
+  const u8 *tile_base, void *scanline, const t_palette *pal)
+{
+  const u32 px_comb = (mode == FULLCOLOR) ? 0 : color_flags(layer);
+  const u32 backdrop = isbase ? BACKDROP(mode) : 0;
+
+  const s32 dx = (s16)read_ioreg(REG_BGxPA(layer));
+  const s32 dy = (s16)read_ioreg(REG_BGxPC(layer));
+
+  u32 source_x = affine_reference_x[layer - 2] + (x * dx);
+  u32 source_y = affine_reference_y[layer - 2] + (x * dy);
+
+  /* Maps are squared, four sizes available (128x128 to 1024x1024). The pitch
+   * is the log2 of the tiles per row (from 16 to 128) */
+  const u32 map_dim = 128 << map_size;
+  const u32 map_pitch = map_size + 4;
+
+  const u32 mosh = (mosaic ? read_ioreg(REG_MOSAIC) & 0xF : 0) + 1;
+  u32 pval = 0, mctr = 0;
+
+  if (!wrap) {
+    /* Skip the pixels outside of the background, until we reach its edge */
+    if (!rotate && (source_y >> 8) >= map_dim) {
+      if (isbase)
+        fill_backdrop(mode, x, end, scanline);
+      return;
+    }
+    while (x < end) {
+      if ((source_x >> 8) < map_dim && (!rotate || (source_y >> 8) < map_dim))
+        break;
+      if (isbase)
+        write_backdrop(mode, scanline, x, backdrop);
+      source_x += dx;
+      if (rotate)
+        source_y += dy;
+      x++;
+    }
+  }
+
+  /* Without rotation the row in the map and in its tiles is always the same */
+  if (!rotate) {
+    const u32 pix_y = (source_y >> 8) & (map_dim - 1);
+    map_base  += (pix_y / 8) << map_pitch;
+    tile_base += (pix_y % 8) * 8;
+  }
+
+  for (; x < end; x++) {
+    u32 pix_x = source_x >> 8;
+    u32 pix_y = source_y >> 8;
+
+    if (wrap) {
+      pix_x &= map_dim - 1;
+      pix_y &= map_dim - 1;
+    }
+    else if (pix_x >= map_dim || (rotate && pix_y >= map_dim))
+      break;
+
+    if (!mosaic || !mctr) {
+      /* Find the 8x8 tile in the map, then the 8 bit color within the tile */
+      if (rotate) {
+        u32 tile = map_base[(pix_x / 8) + ((pix_y / 8) << map_pitch)];
+        pval = tile_base[(tile << 6) | ((pix_y % 8) << 3) | (pix_x % 8)];
+      }
+      else
+        pval = tile_base[map_base[pix_x / 8] * 64 + (pix_x % 8)];
+      mctr = mosh;
+    }
+    if (mosaic)
+      mctr--;
+
+    write_bg_pixel(mode, isbase, 1, scanline, x, pval, px_comb, pal, backdrop);
+
+    source_x += dx;
+    if (rotate)
+      source_y += dy;
+  }
+
+  /* Complete the line on the right, if we ran out over the bg edge.
+   * Only necessary for the base layer, otherwise we can safely finish. */
+  if (!wrap && isbase)
+    fill_backdrop(mode, x, end, scanline);
+}
+
+/* Renders affine backgrounds. These differ substantially from non-affine
+ * ones. Tile maps are byte arrays (instead of 16 bit), limiting the map to
+ * 256 different tiles (with no flip bits and just one single 256 color pal). */
+static void render_affine(const affine_render_function *renderers,
+  u32 layer, u32 start, u32 end, void *scanline, const t_palette *pal)
+{
+  u32 bg_control = read_ioreg(REG_BGxCNT(layer));
+  bool has_mosaic = (bg_control & 0x40) && (read_ioreg(REG_MOSAIC) & 0xFF);
+  bool has_rotation = read_ioreg(REG_BGxPC(layer)) != 0;
+
+  u32 fidx = ((bg_control >> 11) & 0x4) |      /* Wraps around */
+             (has_rotation ? 0x2 : 0) |
+             (has_mosaic   ? 0x1 : 0);
+
+  renderers[fidx](layer, start, end,
+    &vram[((bg_control >> 8) & 0x1F) * 2048], (bg_control >> 14) & 0x03,
+    &vram[((bg_control >> 2) & 0x03) * 16*1024], scanline, pal);
+}
+
+/* The renderers of tiled layers, for each mode as base layer and on top */
+#define affine_renderer(mode, base, wrap, rotate, mosaic)                     \
+static void affine_##mode##_##base##wrap##rotate##mosaic(                     \
+  u32 layer, u32 x, u32 end, const u8 *map_base, u32 map_size,                \
+  const u8 *tile_base, void *scanline, const t_palette *pal)                  \
+{                                                                             \
+  render_affine_line(mode, base, wrap, rotate, mosaic, layer, x, end,         \
+                     map_base, map_size, tile_base, scanline, pal);           \
+}
+
+#define text_renderer(name, mode, base, bpp8)                                 \
+static void name##_##mode##_##base##bpp8(                                     \
+  u32 layer, u32 start, u32 end, void *scanline, const t_palette *pal)        \
+{                                                                             \
+  render_##name(mode, base, bpp8, layer, start, end, scanline, pal);          \
+}
+
+#define tile_layer_renderers(mode, base)                                      \
+affine_renderer(mode, base, 0, 0, 0)                                          \
+affine_renderer(mode, base, 0, 0, 1)                                          \
+affine_renderer(mode, base, 0, 1, 0)                                          \
+affine_renderer(mode, base, 0, 1, 1)                                          \
+affine_renderer(mode, base, 1, 0, 0)                                          \
+affine_renderer(mode, base, 1, 0, 1)                                          \
+affine_renderer(mode, base, 1, 1, 0)                                          \
+affine_renderer(mode, base, 1, 1, 1)                                          \
+static const affine_render_function affine_##mode##_##base[8] = {             \
+  affine_##mode##_##base##000, affine_##mode##_##base##001,                   \
+  affine_##mode##_##base##010, affine_##mode##_##base##011,                   \
+  affine_##mode##_##base##100, affine_##mode##_##base##101,                   \
+  affine_##mode##_##base##110, affine_##mode##_##base##111                    \
+};                                                                            \
+text_renderer(text_fast,   mode, base, 0)                                     \
+text_renderer(text_fast,   mode, base, 1)                                     \
+text_renderer(text_mosaic, mode, base, 0)                                     \
+text_renderer(text_mosaic, mode, base, 1)                                     \
+static const tile_render_function text_##mode##_##base[4] = {                 \
+  text_fast_##mode##_##base##0,   text_fast_##mode##_##base##1,               \
+  text_mosaic_##mode##_##base##0, text_mosaic_##mode##_##base##1              \
+};
+
+tile_layer_renderers(FULLCOLOR, 0)
+tile_layer_renderers(FULLCOLOR, 1)
+tile_layer_renderers(INDEX16, 0)
+tile_layer_renderers(INDEX16, 1)
+tile_layer_renderers(INDEX32, 0)
+tile_layer_renderers(INDEX32, 1)
+tile_layer_renderers(STACK32, 0)
+tile_layer_renderers(STACK32, 1)
+
+/* By mode, then on top or as base layer */
+static const tile_render_function *const text_renderers[4][2] = {
+  { text_FULLCOLOR_0, text_FULLCOLOR_1 },
+  { text_INDEX16_0,   text_INDEX16_1 },
+  { text_INDEX32_0,   text_INDEX32_1 },
+  { text_STACK32_0,   text_STACK32_1 }
+};
+static const affine_render_function *const affine_renderers[4][2] = {
+  { affine_FULLCOLOR_0, affine_FULLCOLOR_1 },
+  { affine_INDEX16_0,   affine_INDEX16_1 },
+  { affine_INDEX32_0,   affine_INDEX32_1 },
+  { affine_STACK32_0,   affine_STACK32_1 }
+};
+
+/* Bitmap backgrounds */
+
+/* Renders a bitmap honoring the pixel mode and any affine transformations.
+ * There's optimized versions for bitmaps without scaling / rotation. Only mode
+ * 4 has a palette, so there are no indices for the others. */
+SPECIALIZE void render_bitmap(
+  const pixmode mode, const int video_mode,
+  const bm_rendmode rendmode, const int mosaic,
+  u32 start, u32 end, void *scanline, const t_palette *pal)
+{
+  /* Bitmap size (not screen!) */
+  const u32 width  = (video_mode == 5) ? 160 : 240;
+  const u32 height = (video_mode == 5) ? 128 : 160;
+
+  const s32 dx = (s16)read_ioreg(REG_BG2PA);
+  const s32 dy = (s16)read_ioreg(REG_BG2PC);
+  u32 source_x = affine_reference_x[0] + (start * dx);
+  u32 source_y = affine_reference_y[0] + (start * dy);
+
+  /* Modes 4 and 5 feature double buffering. */
+  const bool second_frame =
+    (video_mode >= 4) && (read_ioreg(REG_DISPCNT) & 0x10);
+  const u8 *bitmap = &vram[second_frame ? 0xA000 : 0x0000];
+  const u32 px_attr = (mode == FULLCOLOR) ? 0 : color_flags(2);
+  const u32 mosh = (mosaic ? read_ioreg(REG_MOSAIC) & 0xF : 0) + 1;
+  u32 val = 0, mctr = 0, cnt;
+
+  /* The bitmap is out of the screen for this line. */
+  if (rendmode != ROTATED && (source_y >> 8) >= height)
+    return;
+
+  if (rendmode == BLIT) {
+    /* We just copy pixels: find where the first and last ones are. */
+    if ((s32)source_x < 0) {
+      u32 delta = (0 - source_x + 255) >> 8;
+      if (start >= end || delta >= end - start)
+        return;
+      start += delta;
+      source_x = 0;
+    }
+    source_x >>= 8;
+    if (start >= end || source_x >= width)
+      return;
+    cnt = MIN(end - start, width - source_x);
+  } else {
+    /* Find the "inside" of the bitmap */
+    while (start < end) {
+      if ((source_x >> 8) < width &&
+          (rendmode != ROTATED || (source_y >> 8) < height))
+        break;
+      source_x += dx;
+      if (rendmode == ROTATED)
+        source_y += dy;
+      start++;
+    }
+    cnt = end - start;
+  }
+
+  scanline = PIX_AT(mode, scanline, start);
+  if (rendmode != ROTATED)
+    bitmap += (source_y >> 8) * width * (video_mode == 4 ? 1 : 2);
+  if (rendmode == BLIT)
+    bitmap += source_x * (video_mode == 4 ? 1 : 2);
+
+  for (; cnt; cnt--) {
+    u32 pixel = 0;
+
+    if (rendmode != BLIT) {
+      /* Stop at the end of the bitmap */
+      const u32 pixel_x = source_x >> 8;
+      const u32 pixel_y = source_y >> 8;
+      pixel = (rendmode == ROTATED ? pixel_y * width : 0) + pixel_x;
+      if (pixel_x >= width || (rendmode == ROTATED && pixel_y >= height))
+        break;
+    }
+
+    if (!mosaic || !mctr) {
+      if (video_mode == 4)
+        val = bitmap[pixel];
+      else
+        val = eswap16(((const u16*)bitmap)[pixel]);
+      mctr = mosh;
+    }
+    if (mosaic)
+      mctr--;
+
+    if (video_mode == 4)
+      write_bg_pixel(mode, 0, 1, scanline, 0, val, px_attr, pal, 0);
+    else
+      PIX16(scanline, 0) = convert_palette(val);
+    scanline = PIX_AT(mode, scanline, 1);
+
+    if (rendmode == BLIT)
+      bitmap += (video_mode == 4) ? 1 : 2;
+    else
+      source_x += dx;
+    if (rendmode == ROTATED)
+      source_y += dy;
+  }
+}
+
+#define bitmap_renderer(mode, video_mode, rendmode, mosaic)                   \
+static void bitmap_##mode##_##video_mode##_##rendmode##mosaic(                \
+  u32 start, u32 end, void *scanline, const t_palette *pal)                   \
+{                                                                             \
+  render_bitmap(mode, video_mode, rendmode, mosaic,                           \
+                start, end, scanline, pal);                                   \
+}
+
+#define bitmap_layer_renderers(mode, video_mode)                              \
+bitmap_renderer(mode, video_mode, BLIT,    0)                                 \
+bitmap_renderer(mode, video_mode, SCALED,  0)                                 \
+bitmap_renderer(mode, video_mode, ROTATED, 0)                                 \
+bitmap_renderer(mode, video_mode, BLIT,    1)                                 \
+bitmap_renderer(mode, video_mode, SCALED,  1)                                 \
+bitmap_renderer(mode, video_mode, ROTATED, 1)                                 \
+static const bitmap_render_function bitmap_##mode##_##video_mode[2][3] = {    \
+  { bitmap_##mode##_##video_mode##_BLIT0,                                     \
+    bitmap_##mode##_##video_mode##_SCALED0,                                   \
+    bitmap_##mode##_##video_mode##_ROTATED0 },                                \
+  { bitmap_##mode##_##video_mode##_BLIT1,                                     \
+    bitmap_##mode##_##video_mode##_SCALED1,                                   \
+    bitmap_##mode##_##video_mode##_ROTATED1 }                                 \
+};
+
+bitmap_layer_renderers(FULLCOLOR, 3)
+bitmap_layer_renderers(FULLCOLOR, 4)
+bitmap_layer_renderers(FULLCOLOR, 5)
+bitmap_layer_renderers(INDEX16, 4)
+bitmap_layer_renderers(INDEX32, 4)
+bitmap_layer_renderers(STACK32, 4)
+
+/* Object/Sprite rendering logic */
+
+/* Renders pixels "start" to "end" (within 0..8) of a tile row of a regular
+ * (non-affine) object. tile_offset is where the row is in the object VRAM. */
+SPECIALIZE void render_obj_tile_part(
+  const pixmode mode, const int is8bpp, const int hflip,
+  void *dst, u32 start, u32 end,
+  u32 tile_offset, u32 attr, const t_palette *pal)
+{
+  /* Note that the last VRAM bank wrap around, hence the offset aliasing */
+  const u8 *tile_ptr = &vram[0x10000 + (tile_offset & 0x7FFF)];
+  u32 cnt = end - start;
+  u32 i;
+
+  if (is8bpp) {
+    for (i = 0; i < cnt; i++)
+      write_obj_pixel(mode, dst, i,
+                      tile_ptr[hflip ? 7 - start - i : start + i], attr, pal);
+  } else {
+    u32 tilepix = eswap32(*(const u32*)tile_ptr);
+    if (hflip) tilepix <<= start * 4;
+    else       tilepix >>= start * 4;
+    for (i = 0; i < cnt; i++) {
+      write_obj_pixel(mode, dst, i,
+                      hflip ? tilepix >> 28 : tilepix & 0xF, attr, pal);
+      if (hflip) tilepix <<= 4;
+      else       tilepix >>= 4;
+    }
+  }
+}
+
+/* Same as above but optimized for full tiles */
+SPECIALIZE void render_obj_tile(
+  const pixmode mode, const int is8bpp, const int hflip,
+  void *dst, u32 tile_offset, u32 attr, const t_palette *pal)
+{
+  const u8 *tile_ptr = &vram[0x10000 + (tile_offset & 0x7FFF)];
+  u32 i, j;
+
+  if (is8bpp) {
+    for (j = 0; j < 8; j += 4) {
+      u32 tilepix = eswap32(*(const u32*)&tile_ptr[hflip ? 4 - j : j]);
+      if (tilepix)
+        for (i = 0; i < 4; i++)
+          write_obj_pixel(mode, dst, j + i,
+                          (u8)(tilepix >> (hflip ? 24 - i*8 : i*8)), attr, pal);
+    }
+  } else {
+    u32 tilepix = eswap32(*(const u32*)tile_ptr);
+    if (tilepix)    /* Can skip all pixels if the row is just transparent */
+      for (i = 0; i < 8; i++)
+        write_obj_pixel(mode, dst, i,
+                        (tilepix >> (hflip ? 28 - i*4 : i*4)) & 0xF, attr, pal);
+  }
+}
+
+/* Renders a regular sprite (non-affine) row to screen.
+ * delta_x is the object X coordinate referenced from the window start.
+ * cnt is the maximum number of pixels to draw, honoring window, width, etc. */
+SPECIALIZE void render_object(
+  const pixmode mode, const int is8bpp, const int hflip,
+  s32 delta_x, u32 cnt, void *dst,
+  u32 tile_offset, u32 attr, const t_palette *pal)
+{
+  /* Number of bytes to advance (or rewind) on the tile map */
+  const s32 tile_size_off = hflip ? -TILE_SIZE(is8bpp) : TILE_SIZE(is8bpp);
+  s32 num_tiles;
+
+  if (delta_x < 0) {      /* Left part is outside of the screen/window. */
+    u32 offx = -delta_x;  /* How many pixels did we skip from the object? */
+    u32 tile_off = offx % 8;
+
+    /* Skip the first object tiles (skips in the flip direction) */
+    tile_offset += (offx / 8) * tile_size_off;
+
+    /* Render a partial tile to the left */
+    if (tile_off) {
+      u32 maxpix = MIN(8 - tile_off, cnt);
+      render_obj_tile_part(mode, is8bpp, hflip, dst,
+        tile_off, tile_off + maxpix, tile_offset, attr, pal);
+
+      tile_offset += tile_size_off;
+      cnt -= maxpix;
+      dst = PIX_AT(mode, dst, maxpix);
+    }
+  } else {
+    /* Render object completely from the left. Skip the space before it */
+    dst = PIX_AT(mode, dst, delta_x);
+  }
+
+  /* Render full tiles to the scan line. */
+  for (num_tiles = cnt / 8; num_tiles; num_tiles--) {
+    render_obj_tile(mode, is8bpp, hflip, dst, tile_offset, attr, pal);
+    tile_offset += tile_size_off;
+    dst = PIX_AT(mode, dst, 8);
+  }
+
+  /* Render any partial tile on the end */
+  cnt = cnt % 8;
+  if (cnt)
+    render_obj_tile_part(mode, is8bpp, hflip, dst, 0, cnt,
+                         tile_offset, attr, pal);
+}
+
+/* A slower version of the version above, that renders objects pixel by pixel.
+ * This allows proper mosaic effects whenever necessary. */
+SPECIALIZE void render_object_mosaic(
+  const pixmode mode, const int is8bpp, const int hflip,
+  s32 delta_x, u32 cnt, void *dst, u32 base_tile_offset, u32 mosh,
+  u32 attr, const t_palette *pal)
+{
+  const s32 tile_size_off = hflip ? -TILE_SIZE(is8bpp) : TILE_SIZE(is8bpp);
+  u32 offx = 0, i;
+
+  if (delta_x < 0)        /* Left part is outside of the screen/window. */
+    offx = -delta_x;
+  else
+    dst = PIX_AT(mode, dst, delta_x);
+
+  while (cnt) {
+    const u32 tile_offset = base_tile_offset + (offx / 8) * tile_size_off;
+    const u32 run = MIN(mosh, cnt);
+    const u32 pval = tile_pixel(is8bpp,
+      &vram[0x10000 + (tile_offset & 0x7FFF)], offx, hflip);
+
+    if (pval)
+      for (i = 0; i < run; i++)
+        write_obj_pixel(mode, dst, i, pval, attr, pal);
+    dst = PIX_AT(mode, dst, run);
+    offx += run;
+    cnt -= run;
+  }
+}
+
+/* Renders an affine sprite row to screen.
+ * They support 4bpp and 8bpp modes. 1D and 2D tile mapping modes.
+ * Their render area is limited to their size (and optionally double size) */
+SPECIALIZE void render_affine_object(
+  const pixmode mode, const int is8bpp, const int mosaic, const int rotate,
+  const t_sprite *obji, const t_affp *affp, u32 start, u32 end, void *scanline,
+  u32 mosv, u32 mosh, u32 base_tile, u32 attr, const t_palette *pal)
+{
+  const s32 dx = (s16)eswap16(affp->dx);
+  const s32 dy = (s16)eswap16(affp->dy);
+  const s32 dmx = (s16)eswap16(affp->dmx);
+  const s32 dmy = (s16)eswap16(affp->dmy);
+
+  /* Object dimensions and boundaries */
+  const u32 obj_dimw = obji->obj_w;
+  const u32 obj_dimh = obji->obj_h;
+  const s32 obj_width  = obji->is_double ? obji->obj_w * 2 : obji->obj_w;
+  const s32 obj_height = obji->is_double ? obji->obj_h * 2 : obji->obj_h;
+  s32 middle_x = obj_width / 2;
+
+  const bool obj1dmap = (read_ioreg(REG_DISPCNT) & 0x40) != 0;
+  const u32 tile_pitch =
+    obj1dmap ? (obj_dimw / 8) * TILE_SIZE(is8bpp) : 1024;
+
+  s32 vcount = read_ioreg(REG_VCOUNT);
+  u32 source_x, source_y, x, pval = 0, mctr = 0;
+  s32 y_delta;
+
+  if (mosaic)
+    vcount -= vcount % mosv;
+  y_delta = vcount - (obji->obj_y + obj_height / 2);
+
+  if (obji->obj_x < (s32)start)
+    middle_x -= (start - obji->obj_x);
+  source_x = (obj_dimw << 7) + (y_delta * dmx) - (middle_x * dx);
+  source_y = (obj_dimh << 7) + (y_delta * dmy) - (middle_x * dy);
+
+  /* Early optimization if Y-coord is out completely for this line.
+   * (if there's no rotation Y coord remains identical through the line). */
+  if (!rotate && (source_y >> 8) >= obj_dimh)
+    return;
+
+  x   = MAX((s32)start, obji->obj_x);
+  end = MIN((s32)end,   obji->obj_x + obj_width);
+
+  /* Skip pixels outside of the sprite area, until we reach the "inside" */
+  for (; x < end; x++) {
+    if ((source_x >> 8) < obj_dimw && (!rotate || (source_y >> 8) < obj_dimh))
+      break;
+    source_x += dx;
+    if (rotate)
+      source_y += dy;
+  }
+
+  /* Draw sprite pixels by looking them up first. Lookup address is tricky! */
+  for (; x < end; x++) {
+    u32 pixel_x = source_x >> 8;
+    u32 pixel_y = source_y >> 8;
+
+    /* Check if we run out of the sprite, then we can safely abort. */
+    if (pixel_x >= obj_dimw || (rotate && pixel_y >= obj_dimh))
+      return;
+
+    /* For mosaic, we "remember" the last looked up pixel. */
+    if (!mosaic || !mctr) {
+      const u32 row_offset =
+        base_tile +                               /* Character base */
+        (pixel_y / 8) * tile_pitch +              /* Skip vertical blocks */
+        (pixel_y % 8) * TILE_WIDTH(is8bpp);       /* Skip rows in the tile */
+      const u32 tile_offset = row_offset +
+        (pixel_x / 8) * TILE_SIZE(is8bpp);        /* Skip horizontal blocks */
+
+      if (is8bpp)
+        pval = vram[0x10000 + ((tile_offset + pixel_x % 8) & 0x7FFF)];
+      else {
+        /* Read two pixels at 4bpp */
+        pval = vram[0x10000 + ((tile_offset + (pixel_x % 8) / 2) & 0x7FFF)];
+        pval = (pixel_x & 1) ? pval >> 4 : pval & 0xF;
+      }
+      mctr = mosh;
+    }
+    if (mosaic)
+      mctr--;
+
+    write_obj_pixel(mode, scanline, x, pval, attr, pal);
+
+    /* Move to the next pixel, update coords accordingly */
+    source_x += dx;
+    if (rotate)
+      source_y += dy;
+  }
+}
+
+/* Renders a single sprite on the current scanline.
+ * This function calls the affine or regular renderer depending on the sprite.
+ * Will calculate whether sprite has certain effects (flip, rotation ...) to
+ * use an optimized renderer function. */
+SPECIALIZE void render_sprite(
+  const pixmode mode, const int is8bpp, const int mosaic,
+  const t_sprite *obji, bool is_affine,
+  u32 start, u32 end, void *scanline, const t_palette *pal)
+{
+  const bool obj1dmap = (read_ioreg(REG_DISPCNT) & 0x40) != 0;
+  const u32 msk = is8bpp && !obj1dmap ? 0x3FE : 0x3FF;
+  const u32 base_tile = (obji->attr2 & msk) * 32;
+
+  const u32 mosv = (mosaic ? (read_ioreg(REG_MOSAIC) >> 12) & 0xF : 0) + 1;
+  const u32 mosh = (mosaic ? (read_ioreg(REG_MOSAIC) >>  8) & 0xF : 0) + 1;
+
+  /* Objects use the higher palette part (in 4bpp mode a sub-palette of it) */
+  const u32 palnum = 0x100 | (is8bpp ? 0 : (obji->attr2 >> 8) & 0xF0);
+  const u32 attr = palnum | obji->px_comb;
+
+  pal = SUB_PALETTE(pal, palnum);
+
+  if (is_affine) {
+    const t_affp *affp = &((const t_affp*)oam_ram)[(obji->attr1 >> 9) & 0x1F];
+
+    if (affp->dy == 0)     /* No rotation happening (just scale) */
+      render_affine_object(mode, is8bpp, mosaic, 0, obji, affp,
+        start, end, scanline, mosv, mosh, base_tile, attr, pal);
+    else                   /* Full rotation and scaling */
+      render_affine_object(mode, is8bpp, mosaic, 1, obji, affp,
+        start, end, scanline, mosv, mosh, base_tile, attr, pal);
+  } else {
+    /* Non-affine objects can be flipped on both edges. */
+    const bool hflip = (obji->attr1 & 0x1000) != 0;
+    const bool vflip = (obji->attr1 & 0x2000) != 0;
+    const u32 obj_pitch =
+      obj1dmap ? (obji->obj_w / 8) * TILE_SIZE(is8bpp) : 1024;
+
+    /* Calulate the vertical offset (row) to be displayed. */
+    u32 voffset = read_ioreg(REG_VCOUNT) - obji->obj_y;
+    u32 tile_offset, max_draw;
+    s32 delta_x;
+
+    if (vflip)
+      voffset = obji->obj_h - 1 - voffset;
+    if (mosaic)
+      voffset -= voffset % mosv;
+
+    /* Calculate the offset of the tile. */
+    tile_offset =
+      base_tile +                               /* Char offset */
+      (voffset / 8) * obj_pitch +               /* Select tile row offset */
+      (voffset % 8) * TILE_WIDTH(is8bpp);       /* Skip tile rows */
+    if (hflip)
+      tile_offset += (obji->obj_w / 8 - 1) * TILE_SIZE(is8bpp);
+
+    /* Make everything relative to start */
+    delta_x = obji->obj_x - start;
+    if (delta_x >= 0)
+      max_draw = MIN(end - obji->obj_x, (u32)obji->obj_w);
+    else
+      max_draw = MIN(end - start, (u32)(obji->obj_w + delta_x));
+
+    scanline = PIX_AT(mode, scanline, start);
+    if (mosaic && mosh > 1) {
+      if (hflip)
+        render_object_mosaic(mode, is8bpp, 1, delta_x, max_draw, scanline,
+                             tile_offset, mosh, attr, pal);
+      else
+        render_object_mosaic(mode, is8bpp, 0, delta_x, max_draw, scanline,
+                             tile_offset, mosh, attr, pal);
+    } else {
+      if (hflip)
+        render_object(mode, is8bpp, 1, delta_x, max_draw, scanline,
+                      tile_offset, attr, pal);
+      else
+        render_object(mode, is8bpp, 0, delta_x, max_draw, scanline,
+                      tile_offset, attr, pal);
+    }
+  }
+}
+
+/* Renders objects on a scanline for a given priority.
+ * This function assumes that order_obj has been called to prepare the objects.
+ *
+ * In PIXCOPY mode the area outside of the object window is there already. For
+ * each object, the area with what is inside is rendered on the next scanline,
+ * and its pixels copy (merge) from there. */
+SPECIALIZE void render_objs(
+  const pixmode mode,
+  u32 priority, u32 start, u32 end, void *scanline, const t_palette *pal)
+{
+  const u32 vcount = read_ioreg(REG_VCOUNT);
+  const u8 *objlist = obj_priority_list[priority][vcount];
+  s32 objn = obj_priority_count[priority][vcount];
+
+  const u32 px_comb =
+    (mode == FULLCOLOR || mode == PIXCOPY) ? 0 : color_flags(4);
+  /* Some games enable mosaic but set it to size 0 (1), so ignore. */
+  const u32 mosaic_mask = (read_ioreg(REG_MOSAIC) & 0xFF00) ? 0x1000 : 0;
+  /* Semi-transparent objects have an extra bit, to always blend. If the effect
+   * is blending they are a 1st target too, so that one bit tells it for all. */
+  const u32 semitran =
+    ((read_ioreg(REG_BLDCNT) >> 6) & 0x03) == COL_EFFECT_BLEND ? 0xA00 : 0x800;
+
+  /* Render all the visible objects for this priority (back to front) */
+  while (--objn >= 0) {
+    /* Objects in the list are pre-filtered and sorted */
+    const t_oam *oamentry = &((const t_oam*)oam_ram)[objlist[objn]];
+    const u32 attr0 = eswap16(oamentry->attr0);
+    const u32 attr1 = eswap16(oamentry->attr1);
+    const u8 *obj_dim = obj_dim_table[attr0 >> 14][attr1 >> 14];
+    const bool is_affine = (attr0 & 0x100) != 0;
+    t_sprite obji;
+    s32 obj_maxw;
+
+    obji.obj_x = ((s32)(attr1 << 23)) >> 23;
+    obji.obj_w = obj_dim[0];
+    obji.is_double = (attr0 & 0x200) != 0;
+    obj_maxw = obji.is_double ? obji.obj_w * 2 : obji.obj_w;
+
+    /* The object could be out of the window, check and skip. */
+    if (obji.obj_x >= (s32)end || obji.obj_x + obj_maxw <= (s32)start)
+      continue;
+
+    obji.obj_y = attr0 & 0xFF;
+    if (obji.obj_y > 160)
+      obji.obj_y -= 256;
+    obji.obj_h = obj_dim[1];
+    obji.attr1 = attr1;
+    obji.attr2 = eswap16(oamentry->attr2);
+    obji.px_comb = px_comb;
+
+    if (mode != FULLCOLOR && mode != PIXCOPY &&
+        ((attr0 >> 10) & 0x3) == OBJ_MOD_SEMITRAN)
+      obji.px_comb |= semitran;
+
+    if (mode == PIXCOPY)
+      render_scanline_conditional(
+        MAX((s32)start, obji.obj_x), MIN((s32)end, obji.obj_x + obj_maxw),
+        &PIX16(scanline, GBA_SCREEN_PITCH), read_ioreg(REG_WINOUT) >> 8);
+
+    if (attr0 & mosaic_mask) {
+      if (attr0 & 0x2000)
+        render_sprite(mode, 1, 1, &obji, is_affine,
+                      start, end, scanline, pal);
+      else
+        render_sprite(mode, 0, 1, &obji, is_affine,
+                      start, end, scanline, pal);
+    } else {
+      if (attr0 & 0x2000)
+        render_sprite(mode, 1, 0, &obji, is_affine,
+                      start, end, scanline, pal);
+      else
+        render_sprite(mode, 0, 0, &obji, is_affine,
+                      start, end, scanline, pal);
+    }
+  }
+}
+
+#define objs_renderer(mode)                                                   \
+static void objs_##mode(                                                      \
+  u32 priority, u32 start, u32 end, void *scanline, const t_palette *pal)     \
+{                                                                             \
+  render_objs(mode, priority, start, end, scanline, pal);                     \
+}
+
+objs_renderer(FULLCOLOR)
+objs_renderer(INDEX16)
+objs_renderer(INDEX32)
+objs_renderer(STACK32)
+objs_renderer(PIXCOPY)
+
+static const tile_render_function objs_renderers[4] = {
+  objs_FULLCOLOR, objs_INDEX16, objs_INDEX32, objs_STACK32
+};
+
+/* Goes through the object list in the OAM (from #0 to #127) and adds objects
+ * into a sorted list by priority for the current row.
+ * Invisible objects are discarded. ST-objects are flagged. Cycle counting is
+ * performed to discard excessive objects (to match HW capabilities). */
+static void order_obj(u32 video_mode)
+{
+  const t_oam *oam_ptr = (const t_oam*)oam_ram;
+  const u32 hblank_free = read_ioreg(REG_DISPCNT) & 0x20;
+  const u32 max_rend_cycles = !sprite_limit ? REND_CYC_MAX :
+                              hblank_free   ? REND_CYC_REDUCED :
+                                              REND_CYC_SCANLINE;
+  u16 rend_cycles[160];
+  u32 obj_num;
+
+  memset(obj_priority_count, 0, sizeof(obj_priority_count));
+  memset(obj_alpha_count, 0, sizeof(obj_alpha_count));
+  memset(rend_cycles, 0, sizeof(rend_cycles));
+
+  for (obj_num = 0; obj_num < 128; obj_num++, oam_ptr++) {
+    const u32 attr0 = eswap16(oam_ptr->attr0);
+    const u32 obj_shape = attr0 >> 14;
+    const u32 obj_mode = (attr0 >> 10) & 0x03;
+    u32 attr1, attr2, priority, cycles, row, endy;
+    const u8 *obj_dim;
+    s32 obj_x, obj_y, obj_width, obj_height;
+
+    /* Bit 9 disables regular sprites (that is, non-affine ones). */
+    if ((attr0 & 0x0300) == 0x0200)
+      continue;
+
+    /* Prohibited shape and mode */
+    if (obj_shape == 0x3 || obj_mode == OBJ_MOD_INVALID)
+      continue;
+
+    /* On bitmap modes, objs 0-511 are not usable, ingore them. */
+    attr2 = eswap16(oam_ptr->attr2);
+    if (video_mode >= 3 && !(attr2 & 0x200))
+      continue;
+
+    /* Object size, doubled for affine sprites with the double bit set */
+    attr1 = eswap16(oam_ptr->attr1);
+    obj_dim = obj_dim_table[obj_shape][attr1 >> 14];
+    obj_width  = obj_dim[0];
+    obj_height = obj_dim[1];
+    if (attr0 & 0x200) {
+      obj_width  *= 2;
+      obj_height *= 2;
+    }
+
+    obj_y = attr0 & 0xFF;
+    if (obj_y > 160)
+      obj_y -= 256;
+    obj_x = ((s32)(attr1 << 23)) >> 23;
+
+    if (obj_y + obj_height <= 0 || obj_y >= 160 ||
+        obj_x + obj_width  <= 0 || obj_x >= 240)
+      continue;
+
+    /* Clip Y coord and height to the 0..159 interval */
+    row  = MAX(obj_y, 0);
+    endy = MIN(obj_y + obj_height, 160);
+
+    /* Calculate needed cycles to render the sprite */
+    cycles = (attr0 & 0x100) ? 10 + obj_width * 2 : obj_width;
+
+    priority = (obj_mode == OBJ_MOD_WINDOW) ? 4 : (attr2 >> 10) & 0x03;
+
+    /* Add the object to the list of each row. */
+    for (; row < endy; row++) {
+      const u32 row_cycles = rend_cycles[row];
+      if (row_cycles < max_rend_cycles) {
+        const u32 cnt = obj_priority_count[priority][row];
+        rend_cycles[row] = row_cycles + cycles;
+        obj_priority_list[priority][row][cnt] = obj_num;
+        obj_priority_count[priority][row] = cnt + 1;
+        /* Mark the row as having semi-transparent objects */
+        if (obj_mode == OBJ_MOD_SEMITRAN)
+          obj_alpha_count[row] = 1;
+      }
+    }
+  }
+}
+
+/* Sorts active BG/OBJ layers and generates an ordered list of layers.
+ * Things are drawn back to front, so lowest priority goes first. */
+static void order_layers(u32 layer_flags, u32 vcnt)
+{
+  s32 priority, lnum;
+  u32 layer_prio[4];
+  u32 count = 0;
+
+  layer_count = 0;
+  if (!layer_flags)
+    return;
+
+  /* A priority that is never reached, for the layers that are disabled */
+  for (lnum = 0; lnum < 4; lnum++)
+    layer_prio[lnum] = ((layer_flags >> lnum) & 1) ?
+                       (u32)(read_ioreg(REG_BGxCNT(lnum)) & 0x03) : 4;
+
+  for (priority = 3; priority >= 0; priority--) {
+    for (lnum = 3; lnum >= 0; lnum--)
+      if (layer_prio[lnum] == (u32)priority)
+        layer_order[count++] = lnum;
+
+    if ((layer_flags & 0x10) && obj_priority_count[priority][vcnt])
+      layer_order[count++] = priority | 0x04;
+  }
+  layer_count = count;
+}
+
+static u32 fade_color(u32 pixcol, u32 pa, u32 brightness)
+{
+  u32 pb = ((SPREAD_COLOR(pixcol) * (16 - brightness)) >> 4) & BLND_MSK;
+  pb = (pa + pb) & BLND_MSK;
+  return (pb >> 16) | pb;
+}
+
+static const u16 *fade_palette(bool dark, u32 brightness)
+{
+  u32 key = brightness | (dark ? 0x100 : 0);
+  bool rebuild = (key != palette_fade_key);
+
+  if (rebuild || (reg[PAL_UPDATED] | reg[PAL_UPDATED + 1] |
+                  reg[PAL_UPDATED + 2] | reg[PAL_UPDATED + 3])) {
+    u32 pa = dark ? 0 : ((BLND_MSK * brightness) >> 4) & BLND_MSK; /* B/W */
+    u8 *updated = (u8*)&reg[PAL_UPDATED];
+    u32 group, i;
+
+    for (group = 0; group < 16; group++) {
+      if (rebuild || updated[group]) {
+        for (i = group * 32; i < group * 32 + 32; i++) {
+          u32 pixcol = palette_ram_converted[i];
+          palette_fade[i] = pixcol;
+          palette_fade[i + 512] = fade_color(pixcol, pa, brightness);
+        }
+        updated[group] = 0;
+      }
+    }
+    palette_fade_key = key;
+  }
+  return palette_fade;
+}
+
+/* Blends the pixels that have all the bits in "blends". The others go through
+ * the palette. */
+SPECIALIZE void blend_pixels(const int fade, const int saturate,
+  u32 x, u32 end, u16 *dst, const u32 *src,
+  const u16 *pal, u32 blends, u32 blend_a, u32 blend_b)
+{
+  for (; x < end; x++) {
+    u32 pixpair = src[x];
+    u32 color;
+    if ((pixpair & blends) == blends) {
+      u32 p1 = palette_ram_converted[pixpair & 0x1FF];
+      u32 p2 = palette_ram_converted[(pixpair >> 16) & 0x1FF];
+      color = (SPREAD_COLOR(p1) * blend_a + SPREAD_COLOR(p2) * blend_b) >> 4;
+
+      /* If the overflow bit is set, saturate (set) all bits to one. */
+      if (saturate && (color & OVF_MSK)) {
+        if (color & OVFG_MSK)
+          color |= SATG_MSK;
+        if (color & OVFR_MSK)
+          color |= SATR_MSK;
+        if (color & OVFB_MSK)
+          color |= SATB_MSK;
+      }
+      color &= BLND_MSK;
+      color |= color >> 16;
+    }
+    else
+      color = fade ? pal[pixpair & 0x3FF] :
+                     palette_ram_converted[pixpair & 0x1FF];
+    dst[x] = color;
+  }
+}
+
+/* Applies blending to a bunch of color-indexed pixel pairs: always for objects
+ * that are semi-transparent, and for other 1st target pixels if that is the
+ * effect. If the effect is brighten or darken, they get that instead. */
+static void merge_blend(u32 effect, u32 start, u32 end, u16 *dst,
+  const u32 *src)
+{
+  const u32 bldalpha = read_ioreg(REG_BLDALPHA);
+  const u32 blend_a = MIN(16, (bldalpha >> 0) & 0x1F);
+  const u32 blend_b = MIN(16, (bldalpha >> 8) & 0x1F);
+
+  /* The pixel below has to be a 2nd target. */
+  const u32 blends = 0x04000000 | (effect == COL_EFFECT_BLEND ? 0x200 : 0x800);
+
+  /* If blending can result in saturation, we need to clamp output values. */
+  const bool saturate = blend_a + blend_b > 16;
+
+  if (effect >= COL_EFFECT_BRIGHT) {
+    /* Bit 9 marks a 1st target pixel, which takes the effect. */
+    u32 brightness = MIN(16, read_ioreg(REG_BLDY) & 0x1F);
+    const u16 *pal = fade_palette(effect == COL_EFFECT_DARK, brightness);
+    if (saturate)
+      blend_pixels(1, 1, start, end, dst, src, pal, blends, blend_a, blend_b);
+    else
+      blend_pixels(1, 0, start, end, dst, src, pal, blends, blend_a, blend_b);
+  } else {
+    if (saturate)
+      blend_pixels(0, 1, start, end, dst, src, NULL, blends, blend_a, blend_b);
+    else
+      blend_pixels(0, 0, start, end, dst, src, NULL, blends, blend_a, blend_b);
+  }
+}
+
+/* Applies brighten/darken effect to a bunch of color-indexed pixels. */
+static void merge_brightness(u32 effect, u32 x, u32 end, u16 *scanline)
+{
+  u32 brightness = MIN(16, read_ioreg(REG_BLDY) & 0x1F);
+  const u16 *pal = fade_palette(effect == COL_EFFECT_DARK, brightness);
+
+  /* Bit 9 marks a 1st target pixel, which takes the effect. */
+  for (; x < end; x++)
+    scanline[x] = pal[scanline[x] & 0x3FF];
+}
+
+/* Renders the backdrop color (ie. whenever no layer is active) applying
+ * any effects that might still apply (usually darken/brighten). */
+static void render_backdrop(u32 start, u32 end, u16 *scanline)
+{
+  u32 bldcnt = read_ioreg(REG_BLDCNT);
+  u32 pixcol = palette_ram_converted[0];
+  u32 effect = (bldcnt >> 6) & 0x03;
+
+  if ((bldcnt & 0x20) && effect >= COL_EFFECT_BRIGHT) {
+    u32 brightness = MIN(16, read_ioreg(REG_BLDY) & 0x1F);
+    u32 pa = (effect == COL_EFFECT_DARK) ? 0 :
+             ((BLND_MSK * brightness) >> 4) & BLND_MSK;
+    pixcol = fade_color(pixcol, pa, brightness);
+  }
+
+  for (; start < end; start++)
+    scanline[start] = pixcol;
+}
+
+/* Renders all the available and enabled layers (in tiled mode).
+ * Walks the list of layers in visibility order and renders them in the
+ * specified mode (taking into consideration the first layer, etc). */
+SPECIALIZE void render_tile_layers(
+  const pixmode bgmode, const pixmode objmode,
+  u32 start, u32 end, void *scanline, u32 enable_flags)
+{
+  const u32 video_mode = read_ioreg(REG_DISPCNT) & 0x07;
+  const u32 bldcnt = read_ioreg(REG_BLDCNT);
+  const bool has_trans_obj = obj_alpha_count[read_ioreg(REG_VCOUNT)] != 0;
+  u32 base = 1, lnum;
+
+  for (lnum = 0; lnum < layer_count; lnum++) {
+    u32 layer = layer_order[lnum];
+    if (layer & 0x04) {
+      if (enable_flags & 0x10) {
+        /* Skip stacking if no blending can happen to this layer */
+        const bool blends = has_trans_obj || (bldcnt & 0x10);
+
+        /* If it's the first layer, make sure to fill with backdrop color. */
+        if (base)
+          fill_backdrop(bgmode, start, end, scanline);
+        base = 0;
+
+        objs_renderers[(objmode == STACK32 && !blends) ? INDEX32 : objmode](
+          layer & 0x3, start, end, scanline, FULL_PALETTE);
+      }
+    }
+    else if ((enable_flags >> layer) & 1) {
+      const bool blends = has_trans_obj || ((bldcnt >> layer) & 1);
+      const pixmode mode =
+        (bgmode == STACK32 && !blends) ? INDEX32 : bgmode;
+
+      if (video_mode >= 1 && layer >= 2)
+        render_affine(affine_renderers[mode][base],
+                      layer, start, end, scanline, FULL_PALETTE);
+      else {
+        u32 bg_control = read_ioreg(REG_BGxCNT(layer));
+        u32 fidx = (bg_control >> 7) & 1;
+        if ((bg_control & 0x40) && (read_ioreg(REG_MOSAIC) & 0xFF))
+          fidx |= 2;
+        text_renderers[mode][base][fidx](
+          layer, start, end, scanline, FULL_PALETTE);
+      }
+      base = 0;
+    }
+  }
+
+  /* Render background if we did not render any active layer. */
+  if (base)
+    fill_backdrop(bgmode, start, end, scanline);
+}
+
+/* Render the BG and OBJ in a bitmap scanline from start to end ONLY if
+ * enable_flag allows that layer/OBJ. */
+SPECIALIZE void render_bitmap_layers(
+  const pixmode bgmode, const pixmode objmode,
+  const bitmap_render_function *renderers,
+  u32 start, u32 end, void *scanline, u32 enable_flags)
+{
+  const u32 bldcnt = read_ioreg(REG_BLDCNT);
+  const bool has_trans_obj = obj_alpha_count[read_ioreg(REG_VCOUNT)] != 0;
+  u32 lnum;
+
+  fill_backdrop(bgmode, start, end, scanline);
+
+  for (lnum = 0; lnum < layer_count; lnum++) {
+    u32 layer = layer_order[lnum];
+    if (layer & 0x04) {
+      if (enable_flags & 0x10) {
+        /* Skip stacking if no blending can happen to this layer */
+        const bool blends = has_trans_obj || (bldcnt & 0x10);
+        objs_renderers[(objmode == STACK32 && !blends) ? INDEX32 : objmode](
+          layer & 0x3, start, end, scanline, FULL_PALETTE);
+      }
+    }
+    else if (enable_flags & 0x04) {
+      const bool blends = has_trans_obj || (bldcnt & 0x04);
+      const bool mosaic = (read_ioreg(REG_BG2CNT) & 0x40) &&
+                          (read_ioreg(REG_MOSAIC) & 0xFF);
+      const bm_rendmode rendmode =
+        read_ioreg(REG_BG2PC)          ? ROTATED :
+        read_ioreg(REG_BG2PA) == 0x100 ? BLIT : SCALED;
+      const bitmap_render_function *rd =
+        (bgmode == STACK32 && !blends) ? bitmap_INDEX32_4[0] : renderers;
+
+      rd[(mosaic ? 3 : 0) + rendmode](
+        start, end, scanline, FULL_PALETTE);
+    }
+  }
+}
+
+#define layers_renderer(name, bgmode, objmode)                                \
+static void tile_layers_##name(                                               \
+  u32 start, u32 end, void *scanline, u32 enable_flags)                       \
+{                                                                             \
+  render_tile_layers(bgmode, objmode, start, end, scanline, enable_flags);    \
+}                                                                             \
+static void bitmap_layers_##name(                                             \
+  u32 start, u32 end, void *scanline, u32 enable_flags)                       \
+{                                                                             \
+  const u32 video_mode = read_ioreg(REG_DISPCNT) & 0x07;                      \
+  const bitmap_render_function *renderers =                                   \
+    (bgmode != FULLCOLOR || video_mode == 4) ? bitmap_##bgmode##_4[0] :       \
+    (video_mode == 3) ? bitmap_FULLCOLOR_3[0] : bitmap_FULLCOLOR_5[0];        \
+  render_bitmap_layers(bgmode, objmode, renderers,                            \
+                       start, end, scanline, enable_flags);                   \
+}
+
+/* No effects use full color. For blending, we record the two top-most pixels.
+ * Brighten/darken record an index, and with semi-transparent objects they
+ * record what is below an object too. */
+layers_renderer(fullcolor,   FULLCOLOR, FULLCOLOR)
+layers_renderer(indexed_u16, INDEX16,   INDEX16)
+layers_renderer(indexed_u32, INDEX32,   STACK32)
+layers_renderer(stacked,     STACK32,   STACK32)
+
+static const layer_render_struct tile_mode_renderers = {
+  tile_layers_fullcolor, tile_layers_indexed_u16,
+  tile_layers_indexed_u32, tile_layers_stacked
+};
+
+static const layer_render_struct bitmap_mode_renderers = {
+  bitmap_layers_fullcolor, bitmap_layers_indexed_u16,
+  bitmap_layers_indexed_u32, bitmap_layers_stacked
+};
+
+/* Renders all layers honoring color effects (blending, brighten/darken).
+ * It uses different rendering routines depending on the coloring effect
+ * requirements, speeding up common cases where no effects are used. */
+static void render_w_effects(
+  u32 start, u32 end, u16 *scanline, u32 enable_flags,
+  const layer_render_struct *renderers)
+{
+  const u32 bldcnt = read_ioreg(REG_BLDCNT);
+  const bool obj_blend = obj_alpha_count[read_ioreg(REG_VCOUNT)] != 0;
+  u32 effect = COL_EFFECT_NONE;
+  u32 tmp_buf[240];
+
+  /* The window bits can disable effects. Without a 1st target layer no effect
+   * will really happen. */
+  if ((enable_flags & 0x20) && (bldcnt & 0x3F))
+    effect = (bldcnt >> 6) & 0x03;
+
+  if (effect == COL_EFFECT_BLEND) {
+    /* It needs a 2nd target too. If the 1st one is 100% opacity and the 2nd is
+     * 0%, just render regularly. */
+    if (!(bldcnt & 0x3F00) ||
+        (read_ioreg(REG_BLDALPHA) & 0x1F1F) == 0x001F)
+      effect = COL_EFFECT_NONE;
+  }
+  else if (effect != COL_EFFECT_NONE) {
+    /* If the factor is zero, it's the same as "regular" rendering. */
+    if (!(read_ioreg(REG_BLDY) & 0x1F))
+      effect = COL_EFFECT_NONE;
+    else if (!obj_blend) {
+      renderers->indexed_u16(start, end, scanline, enable_flags);
+      merge_brightness(effect, start, end, scanline);
+      return;
+    }
+  }
+
+  if (effect == COL_EFFECT_NONE && !obj_blend) {
+    renderers->fullcolor(start, end, scanline, enable_flags);
+    return;
+  }
+
+  if (effect >= COL_EFFECT_BRIGHT)
+    renderers->indexed_u32(start, end, tmp_buf, enable_flags);
+  else
+    renderers->stacked(start, end, tmp_buf, enable_flags);
+  merge_blend(effect, start, end, scanline, tmp_buf);
+}
+
+/* Renders a full scanline, given an enable_flags mask (for which layers and
+ * effects are enabled). */
+static void render_scanline_conditional(
+  u32 start, u32 end, u16 *scanline, u32 enable_flags)
+{
+  u32 video_mode = read_ioreg(REG_DISPCNT) & 0x07;
+
+  /* Check if any layer is actually active. */
+  if (layer_count && (enable_flags & 0x1F)) {
+    /* Color effects currently only supported in indexed-color modes (tiled
+     * and mode 4) */
+    if (video_mode < 3)
+      render_w_effects(start, end, scanline, enable_flags,
+                       &tile_mode_renderers);
+    else if (video_mode == 4)
+      render_w_effects(start, end, scanline, enable_flags,
+                       &bitmap_mode_renderers);
+    else
+      /* TODO: Implement mode 3 & 5 color effects (at least partially, ie. ST
+       * objs) */
+      bitmap_mode_renderers.fullcolor(start, end, scanline, enable_flags);
+  }
+  else
+    /* Render the backdrop color, since no layers are enabled/visible. */
+    render_backdrop(start, end, scanline);
+}
+
+/* If the window Y coordinates are out of the window range we can skip
+ * rendering the inside of the window. */
+static bool in_window_y(u32 vcount, u32 top, u32 bottom)
+{
+  /* TODO: check if these are reversed when top-bottom are also reversed. */
+  if (top > 227)     /* This causes the window to be invisible */
+    return false;
+  if (bottom > 227)  /* This makes it all visible */
+    return true;
+
+  if (top > bottom)  /* Reversed: if not in the "band" */
+    return vcount > top || vcount <= bottom;
+
+  return vcount >= top && vcount < bottom;
+}
+
+/* Renders a segment, taking into consideration windowing effects. win_ctrl has
+ * the windows that are still to be checked: bits 0 and 1 for windows 0 and 1,
+ * bit 2 for the object window. Each window splits the segment into subsegments
+ * (if necessary), and what is outside of it goes to the next one. */
+static void render_scanline_window(
+  u16 *scanline, u32 start, u32 end, u32 win_ctrl)
+{
+  while (win_ctrl & 0x3) {
+    const u32 winnum = (win_ctrl & 1) ? 0 : 1;
+    const u32 win_v = read_ioreg(REG_WINxV(winnum));
+    const u32 win_h = read_ioreg(REG_WINxH(winnum));
+    const u32 win_lraw = win_h >> 8;
+    const u32 win_rraw = win_h & 0xFF;
+
+    win_ctrl &= ~(1 << winnum);
+
+    /* If the window is completely out, just render all out. */
+    if (win_lraw != win_rraw &&
+        in_window_y(read_ioreg(REG_VCOUNT), win_v >> 8, win_v & 0xFF)) {
+      /* Clip the coordinates to the [start, end) range. */
+      const u32 win_l = MAX(start, MIN(end, win_lraw));
+      const u32 win_r = MAX(start, MIN(end, win_rraw));
+      /* Enable bits for stuff inside the window */
+      const u32 win_enable =
+        (read_ioreg(REG_WININ) >> (8 * winnum)) & 0x3F;
+
+      if (win_lraw < win_rraw) {
+        /* Outside on the left, the window, and outside on the right */
+        if (win_l != start)
+          render_scanline_window(scanline, start, win_l, win_ctrl);
+        render_scanline_conditional(win_l, win_r, scanline, win_enable);
+        if (win_r == end)
+          return;
+        start = win_r;
+      } else {
+        /* The window is defined upside down, so the outside is in the middle */
+        if (win_r != start)
+          render_scanline_conditional(start, win_r, scanline, win_enable);
+        if (win_l != end)
+          render_scanline_conditional(win_l, end, scanline, win_enable);
+        start = win_r;
+        end = win_l;
+      }
+    }
+  }
+
+  /* The area outside of all active windows. */
+  render_scanline_conditional(start, end, scanline,
+                              read_ioreg(REG_WINOUT) & 0x3F);
+
+  /* The object window is a pixel-level windowing effect, based on sprites with
+   * a special rendering mode (the sprites are not themselves visible but rather
+   * "enable" other pixels to be rendered conditionally).
+   * TODO: Evaluate whether it's better to render the whole line and copy,
+   * or render subsegments and copy as we go (depends on the pixel/obj count) */
+  if (win_ctrl)
+    objs_PIXCOPY(4, start, end, scanline, FULL_PALETTE);
+}
+
+/* Moves the reference point of an affine background (0 for BG2, 1 for BG3) to
+ * the next line. With vertical mosaic it moves after the last line of each step
+ * of mosv lines, for all of them. */
+SPECIALIZE void advance_affine_reference(const u32 num, u32 vcount, u32 mosv)
+{
+  s32 dx = (s16)read_ioreg(REG_BGxPB(num + 2));
+  s32 dy = (s16)read_ioreg(REG_BGxPD(num + 2));
+
+  if (read_ioreg(REG_BGxCNT(num + 2)) & 0x40) {
+    if (vcount % mosv != mosv - 1)
+      return;
+    dx *= mosv;
+    dy *= mosv;
+  }
+  affine_reference_x[num] += dx;
+  affine_reference_y[num] += dy;
+}
+
+void update_scanline(void)
+{
+  u32 dispcnt = read_ioreg(REG_DISPCNT);
+  u32 vcount = read_ioreg(REG_VCOUNT);
+  u16 *screen_offset = gba_screen_pixels + (vcount * GBA_SCREEN_PITCH);
+  u32 video_mode = dispcnt & 0x07;
+
+  if (skip_next_frame)
+    return;
+
+  /* If OAM has been modified since the last scanline has been updated then
+   * reorder and reprofile the OBJ lists. */
+  if (reg[OAM_UPDATED]) {
+    order_obj(video_mode);
+    reg[OAM_UPDATED] = 0;
+  }
+
+  order_layers((dispcnt >> 8) & active_layers[video_mode], vcount);
+
+  /* If the screen is in in forced blank draw pure white. */
+  if (dispcnt & 0x80)
+    memset(screen_offset, 0xff, 240*sizeof(u16));
+  else if (dispcnt >> 13)
+    render_scanline_window(screen_offset, 0, 240, dispcnt >> 13);
+  else
+    render_scanline_conditional(0, 240, screen_offset, 0x3F);
+
+  /* Green swap: each pixel pair exchanges its green channel, in place. */
+  if (read_ioreg(REG_GRNSWP) & 1) {
+    u32 x;
+    for (x = 0; x < 240; x += 2) {
+      u16 swap = (screen_offset[x] ^ screen_offset[x + 1]) & GREEN_MASK;
+      screen_offset[x]     ^= swap;
+      screen_offset[x + 1] ^= swap;
+    }
+  }
+
+  /* Mode 0 does not use any affine params at all. */
+  if (video_mode) {
+    const u32 mosv = ((read_ioreg(REG_MOSAIC) >> 4) & 0xF) + 1;
+    advance_affine_reference(0, vcount, mosv);
+    advance_affine_reference(1, vcount, mosv);
+  }
+}
