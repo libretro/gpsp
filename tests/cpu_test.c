@@ -320,6 +320,36 @@ static const u32 code_stack_any[] = {
    0x11111111, 0x03007f00, 0x06000400,
 };
 
+/* Block transfers through SP that go past the end of IWRAM or EWRAM, where the
+ * memory starts again. Single loads from its start check what was stored.
+ *
+ *   mov r8, #0x02000000;  mov r9, #0;  adr r11, tbl
+ * 1: ldr sp, [r11], #4;  cmp sp, #0;  beq 3f
+ *   ldr r0, =0x11111111;  add r1, r0, r11, lsl #28;  add r2, r1, #0x30
+ *   mov r3, sp;  stmia sp!, {r0-r2}
+ *   mov r4, r3, lsr #24;  cmp r4, #3
+ *   moveq r5, #0x8000;  movne r5, #0x40000;  sub r5, r5, #1
+ *   mov r4, r4, lsl #24
+ *   add r6, r3, #4;  and r7, r6, r5;  ldr r7, [r4, r7];  add r9, r7, r9, ror #5
+ *   add r6, r3, #8;  and r7, r6, r5;  ldr r7, [r4, r7];  add r9, r7, r9, ror #5
+ *   ldmdb sp!, {r4-r6}
+ *   add r9, r4, r9, ror #5;  add r9, r5, r9, ror #5;  add r9, r6, r9, ror #5
+ *   add r9, sp, r9, ror #5;  b 1b
+ * 3: str r9, [r8]
+ * 2: b 2b
+ * tbl: .word 0x03007FFC, 0x03007FF8, 0x03007FF4, 0x03FFFFF8, 0x0300FFFC
+ *      .word 0x0203FFFC, 0x0203FFF8, 0x02FFFFFC, 0 */
+static const u32 code_stack_wrap[] = {
+   0xe3a08402, 0xe3a09000, 0xe28fb074, 0xe49bd004, 0xe35d0000, 0x0a000018,
+   0xe59f0088, 0xe0801e0b, 0xe2812030, 0xe1a0300d, 0xe8ad0007, 0xe1a04c23,
+   0xe3540003, 0x03a05902, 0x13a05701, 0xe2455001, 0xe1a04c04, 0xe2836004,
+   0xe0067005, 0xe7947007, 0xe08792e9, 0xe2836008, 0xe0067005, 0xe7947007,
+   0xe08792e9, 0xe93d0070, 0xe08492e9, 0xe08592e9, 0xe08692e9, 0xe08d92e9,
+   0xeaffffe3, 0xe5889000, 0xeafffffe, 0x03007ffc, 0x03007ff8, 0x03007ff4,
+   0x03fffff8, 0x0300fffc, 0x0203fffc, 0x0203fff8, 0x02fffffc, 0x00000000,
+   0x11111111,
+};
+
 /* PUSH and POP keep the lower bits of SP, which they do not use.
  *
  *   mov r8, #0x02000000;  ldr sp, =0x02000102;  adr r0, t + 1;  bx r0
@@ -570,6 +600,8 @@ static const struct cpu_case cases[] = {
          0xe59fd00c, 0x605a605a),
    CASE("block transfers through SP", code_stack_any,     4, 0,
          0x100f0ef9, 0x7ad9aafa),
+   CASE("block transfers through SP that wrap", code_stack_wrap, 4, 0,
+         0xe724531f, 0xd1111141),
    CASE("PUSH and POP with an unaligned SP", code_stack_bits, 4, 0,
          0x02000106, 0x020000fa),
    CASE("palette stores under a fade", code_fade,          8, 2,

@@ -1413,16 +1413,28 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
   arm_block_memory_writeback_##writeback_type()                               \
 
 /* Finds the host address of a stack transfer to the address in reg_a2, for an
- * offset from IWRAM: the result is in reg_a1. Nearly always it is in IWRAM, at
- * 0x03000000-0x03007FFF. The rest is up to mips_stack_block, which gets the
- * registers (with bit 16 for a store) and the PC. */
+ * offset from IWRAM: the result is in reg_a1. Nearly always all of it is in
+ * IWRAM, at 0x03000000-0x03007FFF. The rest is up to mips_stack_block, which
+ * gets the registers (with bit 16 for a store) and the PC. */
 #define generate_stack_pointer(list)                                          \
 {                                                                             \
   u32 *is_iwram;                                                              \
-  mips_emit_srl(reg_temp, reg_a2, 15);                                        \
-  mips_emit_xori(reg_temp, reg_temp, 0x03000000 >> 15);                       \
-  is_iwram = (u32*)translation_ptr;                                           \
-  mips_emit_b(beq, reg_temp, reg_zero, 0);                                    \
+  u32 words = word_bit_count(((list) & 0xFFFF));                              \
+  if(words > 1)                                                               \
+  {                                                                           \
+    mips_emit_lui(reg_temp, 0x10000 - (0x03000000 >> 16));                    \
+    mips_emit_addu(reg_temp, reg_temp, reg_a2);                               \
+    mips_emit_sltiu(reg_temp, reg_temp, 0x8004 - (words * 4));                \
+    is_iwram = (u32*)translation_ptr;                                         \
+    mips_emit_b(bne, reg_temp, reg_zero, 0);                                  \
+  }                                                                           \
+  else                                                                        \
+  {                                                                           \
+    mips_emit_srl(reg_temp, reg_a2, 15);                                      \
+    mips_emit_xori(reg_temp, reg_temp, 0x03000000 >> 15);                     \
+    is_iwram = (u32*)translation_ptr;                                         \
+    mips_emit_b(beq, reg_temp, reg_zero, 0);                                  \
+  }                                                                           \
   mips_emit_andi(reg_a1, reg_a2, 0x7FFC);    /* Delay slot */                 \
   generate_load_imm(reg_a0, (list));                                          \
   generate_load_pc(reg_a1, pc);                                               \

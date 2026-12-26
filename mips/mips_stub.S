@@ -523,13 +523,20 @@ defsymbl(mips_stack_block)
 
   ori $2, $2, 0xFFFC
   and $5, $6, $2
+  addiu $2, $2, -0x3C             # 0x3FFC0: up to 16 words fit
+  sltu $1, $2, $5
+  bne $1, $0, 2f
   lui $1, 0x2
   jr $ra
   addu $5, $5, $1
 1:
-  jr $ra
   andi $5, $6, 0x7FFC
-2:
+  sltiu $1, $5, 0x7FC4            # up to 16 words fit
+  beq $1, $0, 2f
+  nop
+  jr $ra
+  nop
+2:                                # other memory, or it may wrap around
   sw $ra, REG_SAVE3($16)
   save_registers
   cfncall transfer_stack_block, 12

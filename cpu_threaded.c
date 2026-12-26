@@ -3501,10 +3501,11 @@ const u32 *function_cc read_block(u32 address, u32 last_offset)
   return block_words;
 }
 #elif defined(MIPS_ARCH)
-/* A block transfer through SP that is not to EWRAM nor IWRAM. The emitted code
- * goes on to transfer the registers, so it gets a buffer: with the words to
- * load, or if they are stored here already, for it to write to. It works with
- * the distance to IWRAM. list has the registers, and bit 16 for a store. */
+/* A block transfer through SP that is not to EWRAM nor IWRAM, or that may go
+ * past the end of them, where they start again. The emitted code goes on to
+ * transfer the registers, so it gets a buffer: with the words to load, or if
+ * they are stored here already, for it to write to. It works with the distance
+ * to IWRAM. list has the registers, and bit 16 for a store. */
 u32 function_cc transfer_stack_block(u32 list, u32 pc, u32 address)
 {
   u32 i, word = 0;
