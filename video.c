@@ -127,6 +127,11 @@ typedef enum
 #define BLND_MSK (SATR_MSK | SATG_MSK | SATB_MSK)
 #define OVF_MSK  (OVFR_MSK | OVFG_MSK | OVFB_MSK)
 
+/* A one in each channel. The hardware rounds: to add 8 of these before results
+ * are divided by 16 does so to the nearest value. */
+#define BLND_ONE ((SATR_MSK | SATG_MSK | SATB_MSK) & \
+                  ~((SATR_MSK | SATG_MSK | SATB_MSK) << 1))
+
 #define SPREAD_COLOR(c)  (((c) | ((c) << 16)) & BLND_MSK)
 
 typedef struct {
@@ -912,6 +917,12 @@ static const affine_render_function *const affine_renderers[4][2] = {
 
 /* Bitmap backgrounds */
 
+/* Modes 3 and 5 have colors in the bitmap, not indices. For effects, their
+ * pixels get an index that nothing else uses in those modes, as they have no
+ * backgrounds with a palette, and the colors are left here. */
+#define BITMAP_INDEX  1
+static u16 bitmap_line[240];
+
 /* Renders a bitmap honoring the pixel mode and any affine transformations.
  * There's optimized versions for bitmaps without scaling / rotation. Only mode
  * 4 has a palette, so there are no indices for the others. */
@@ -919,6 +930,8 @@ SPECIALIZE void render_bitmap(
   const pixmode mode, const int video_mode, const bm_rendmode rendmode,
   u32 start, u32 end, void *scanline, const t_palette *pal)
 {
+  const bool colors = (video_mode != 4 && mode != FULLCOLOR);
+
   /* Bitmap size (not screen!) */
   const u32 width  = (video_mode == 5) ? 160 : 240;
   const u32 height = (video_mode == 5) ? 128 : 160;
@@ -988,7 +1001,12 @@ SPECIALIZE void render_bitmap(
       write_bg_pixel(mode, 0, 1, scanline, 0, bitmap[pixel], px_attr, pal, 0);
     else {
       const u32 val = eswap16(((const u16*)bitmap)[pixel]);
-      PIX16(scanline, 0) = convert_palette(val);
+      if (colors) {
+        bitmap_line[start++] = convert_palette(val);
+        write_bg_pixel(mode, 0, 1, scanline, 0, BITMAP_INDEX, px_attr, pal, 0);
+      }
+      else
+        PIX16(scanline, 0) = convert_palette(val);
     }
     scanline = PIX_AT(mode, scanline, 1);
 
@@ -1030,8 +1048,12 @@ SPECIALIZE void render_bitmap_mosaic(
                      px_attr, pal, 0);
       else {
         const u32 val = eswap16(((const u16*)bitmap)[pixel]);
+        if (mode != FULLCOLOR)
+          write_bg_run(mode, 0, scanline, start, stop, BITMAP_INDEX,
+                       px_attr, pal, 0);
         for (; start < stop; start++)
-          PIX16(scanline, start) = convert_palette(val);
+          PIX16(mode == FULLCOLOR ? scanline : (void*)bitmap_line, start) =
+            convert_palette(val);
       }
     }
 
@@ -1071,6 +1093,8 @@ bitmap_layer_renderers(FULLCOLOR, 5)
 bitmap_layer_renderers(INDEX16, 4)
 bitmap_layer_renderers(INDEX32, 4)
 bitmap_layer_renderers(STACK32, 4)
+bitmap_layer_renderers(STACK32, 3)
+bitmap_layer_renderers(STACK32, 5)
 
 /* Object/Sprite rendering logic */
 
@@ -1718,11 +1742,15 @@ static void order_layers(u32 layer_flags, u32 vcnt)
   layer_count = count;
 }
 
-static u32 fade_color(u32 pixcol, u32 pa, u32 brightness)
+/* Brings a color closer to black or white, by brightness / 16 of the way. */
+static u32 fade_color(u32 pixcol, bool dark, u32 brightness)
 {
-  u32 pb = ((SPREAD_COLOR(pixcol) * (16 - brightness)) >> 4) & BLND_MSK;
-  pb = (pa + pb) & BLND_MSK;
-  return (pb >> 16) | pb;
+  const u32 color = SPREAD_COLOR(pixcol);
+  const u32 away = dark ? color : BLND_MSK - color;
+  const u32 round = BLND_ONE * (dark ? 7 : 8);
+  const u32 step = ((away * brightness + round) >> 4) & BLND_MSK;
+  const u32 faded = dark ? color - step : color + step;
+  return (faded >> 16) | faded;
 }
 
 static const u16 *fade_palette(bool dark, u32 brightness)
@@ -1732,7 +1760,6 @@ static const u16 *fade_palette(bool dark, u32 brightness)
 
   if (rebuild || (reg[PAL_UPDATED] | reg[PAL_UPDATED + 1] |
                   reg[PAL_UPDATED + 2] | reg[PAL_UPDATED + 3])) {
-    u32 pa = dark ? 0 : ((BLND_MSK * brightness) >> 4) & BLND_MSK; /* B/W */
     u8 *updated = (u8*)&reg[PAL_UPDATED];
     u32 group, i;
 
@@ -1741,7 +1768,7 @@ static const u16 *fade_palette(bool dark, u32 brightness)
         for (i = group * 32; i < group * 32 + 32; i++) {
           u32 pixcol = palette_ram_converted[i];
           palette_fade[i] = pixcol;
-          palette_fade[i + 512] = fade_color(pixcol, pa, brightness);
+          palette_fade[i + 512] = fade_color(pixcol, dark, brightness);
         }
         updated[group] = 0;
       }
@@ -1749,6 +1776,27 @@ static const u16 *fade_palette(bool dark, u32 brightness)
     palette_fade_key = key;
   }
   return palette_fade;
+}
+
+/* Blends two colors, by factors of up to 16. If they can add up to more than
+ * that then the result has to saturate. */
+SPECIALIZE u32 blend_colors(const int saturate,
+  u32 p1, u32 p2, u32 blend_a, u32 blend_b)
+{
+  u32 color = (SPREAD_COLOR(p1) * blend_a + SPREAD_COLOR(p2) * blend_b +
+               BLND_ONE * 8) >> 4;
+
+  /* If the overflow bit is set, saturate (set) all bits to one. */
+  if (saturate && (color & OVF_MSK)) {
+    if (color & OVFG_MSK)
+      color |= SATG_MSK;
+    if (color & OVFR_MSK)
+      color |= SATR_MSK;
+    if (color & OVFB_MSK)
+      color |= SATB_MSK;
+  }
+  color &= BLND_MSK;
+  return color | (color >> 16);
 }
 
 /* Blends the pixels that have all the bits in "blends". The others go through
@@ -1760,23 +1808,10 @@ SPECIALIZE void blend_pixels(const int fade, const int saturate,
   for (; x < end; x++) {
     u32 pixpair = src[x];
     u32 color;
-    if ((pixpair & blends) == blends) {
-      u32 p1 = palette_ram_converted[pixpair & 0x1FF];
-      u32 p2 = palette_ram_converted[(pixpair >> 16) & 0x1FF];
-      color = (SPREAD_COLOR(p1) * blend_a + SPREAD_COLOR(p2) * blend_b) >> 4;
-
-      /* If the overflow bit is set, saturate (set) all bits to one. */
-      if (saturate && (color & OVF_MSK)) {
-        if (color & OVFG_MSK)
-          color |= SATG_MSK;
-        if (color & OVFR_MSK)
-          color |= SATR_MSK;
-        if (color & OVFB_MSK)
-          color |= SATB_MSK;
-      }
-      color &= BLND_MSK;
-      color |= color >> 16;
-    }
+    if ((pixpair & blends) == blends)
+      color = blend_colors(saturate, palette_ram_converted[pixpair & 0x1FF],
+                           palette_ram_converted[(pixpair >> 16) & 0x1FF],
+                           blend_a, blend_b);
     else
       color = fade ? pal[pixpair & 0x3FF] :
                      palette_ram_converted[pixpair & 0x1FF];
@@ -1816,6 +1851,37 @@ static void merge_blend(u32 effect, u32 start, u32 end, u16 *dst,
   }
 }
 
+/* The color of an index, which can be of a bitmap with colors */
+SPECIALIZE u32 bitmap_mode_color(u32 index, u32 x)
+{
+  return (index == BITMAP_INDEX) ? bitmap_line[x] :
+                                   palette_ram_converted[index];
+}
+
+/* Applies any effect in modes 3 and 5, by the rules of merge_blend. */
+static void merge_bitmap(u32 effect, u32 x, u32 end, u16 *dst, const u32 *src)
+{
+  const u32 bldalpha = read_ioreg(REG_BLDALPHA);
+  const u32 blend_a = MIN(16, (bldalpha >> 0) & 0x1F);
+  const u32 blend_b = MIN(16, (bldalpha >> 8) & 0x1F);
+  const u32 blends = 0x04000000 | (effect == COL_EFFECT_BLEND ? 0x200 : 0x800);
+  const u32 fades = (effect >= COL_EFFECT_BRIGHT) ? 0x200 : 0;
+  const u32 brightness = MIN(16, read_ioreg(REG_BLDY) & 0x1F);
+  const bool dark = (effect == COL_EFFECT_DARK);
+
+  for (; x < end; x++) {
+    const u32 pixpair = src[x];
+    u32 color = bitmap_mode_color(pixpair & 0x1FF, x);
+    if ((pixpair & blends) == blends)
+      color = blend_colors(1, color,
+                           bitmap_mode_color((pixpair >> 16) & 0x1FF, x),
+                           blend_a, blend_b);
+    else if (pixpair & fades)
+      color = fade_color(color, dark, brightness);
+    dst[x] = color;
+  }
+}
+
 /* Applies brighten/darken effect to a bunch of color-indexed pixels. */
 static void merge_brightness(u32 effect, u32 x, u32 end, u16 *scanline)
 {
@@ -1829,17 +1895,16 @@ static void merge_brightness(u32 effect, u32 x, u32 end, u16 *scanline)
 
 /* Renders the backdrop color (ie. whenever no layer is active) applying
  * any effects that might still apply (usually darken/brighten). */
-static void render_backdrop(u32 start, u32 end, u16 *scanline)
+static void render_backdrop(
+  u32 start, u32 end, u16 *scanline, u32 enable_flags)
 {
   u32 bldcnt = read_ioreg(REG_BLDCNT);
   u32 pixcol = palette_ram_converted[0];
   u32 effect = (bldcnt >> 6) & 0x03;
 
-  if ((bldcnt & 0x20) && effect >= COL_EFFECT_BRIGHT) {
+  if ((bldcnt & enable_flags & 0x20) && effect >= COL_EFFECT_BRIGHT) {
     u32 brightness = MIN(16, read_ioreg(REG_BLDY) & 0x1F);
-    u32 pa = (effect == COL_EFFECT_DARK) ? 0 :
-             ((BLND_MSK * brightness) >> 4) & BLND_MSK;
-    pixcol = fade_color(pixcol, pa, brightness);
+    pixcol = fade_color(pixcol, effect == COL_EFFECT_DARK, brightness);
   }
 
   for (; start < end; start++)
@@ -1931,7 +1996,8 @@ SPECIALIZE void render_bitmap_layers(
         read_ioreg(REG_BG2PC)          ? ROTATED :
         read_ioreg(REG_BG2PA) == 0x100 ? BLIT : SCALED;
       const bitmap_render_function *rd =
-        (bgmode == STACK32 && !blends) ? bitmap_INDEX32_4 : renderers;
+        (renderers == bitmap_STACK32_4 && !blends) ? bitmap_INDEX32_4 :
+                                                     renderers;
 
       rd[mosaic ? 3 : rendmode](start, end, scanline, FULL_PALETTE);
     }
@@ -1963,6 +2029,16 @@ layers_renderer(indexed_u16, INDEX16,   INDEX16)
 layers_renderer(indexed_u32, INDEX32,   STACK32)
 layers_renderer(stacked,     STACK32,   STACK32)
 
+/* For all effects in modes 3 and 5 */
+static void bitmap_layers_colors(
+  u32 start, u32 end, void *scanline, u32 enable_flags)
+{
+  const u32 video_mode = read_ioreg(REG_DISPCNT) & 0x07;
+  render_bitmap_layers(STACK32, STACK32,
+                       video_mode == 3 ? bitmap_STACK32_3 : bitmap_STACK32_5,
+                       start, end, scanline, enable_flags);
+}
+
 static const layer_render_struct tile_mode_renderers = {
   tile_layers_fullcolor, tile_layers_indexed_u16,
   tile_layers_indexed_u32, tile_layers_stacked
@@ -1980,6 +2056,8 @@ static void render_w_effects(
   u32 start, u32 end, u16 *scanline, u32 enable_flags,
   const layer_render_struct *renderers)
 {
+  const u32 video_mode = read_ioreg(REG_DISPCNT) & 0x07;
+  const bool colors = (video_mode == 3 || video_mode == 5);
   const u32 bldcnt = read_ioreg(REG_BLDCNT);
   const bool obj_blend = obj_alpha_count[read_ioreg(REG_VCOUNT)] != 0;
   u32 effect = COL_EFFECT_NONE;
@@ -2001,7 +2079,7 @@ static void render_w_effects(
     /* If the factor is zero, it's the same as "regular" rendering. */
     if (!(read_ioreg(REG_BLDY) & 0x1F))
       effect = COL_EFFECT_NONE;
-    else if (!obj_blend) {
+    else if (!obj_blend && !colors) {
       renderers->indexed_u16(start, end, scanline, enable_flags);
       merge_brightness(effect, start, end, scanline);
       return;
@@ -2010,6 +2088,12 @@ static void render_w_effects(
 
   if (effect == COL_EFFECT_NONE && !obj_blend) {
     renderers->fullcolor(start, end, scanline, enable_flags);
+    return;
+  }
+
+  if (colors) {
+    bitmap_layers_colors(start, end, tmp_buf, enable_flags);
+    merge_bitmap(effect, start, end, scanline, tmp_buf);
     return;
   }
 
@@ -2029,22 +2113,19 @@ static void render_scanline_conditional(
 
   /* Check if any layer is actually active. */
   if (layer_count && (enable_flags & 0x1F)) {
-    /* Color effects currently only supported in indexed-color modes (tiled
-     * and mode 4) */
-    if (video_mode < 3)
-      render_w_effects(start, end, scanline, enable_flags,
-                       &tile_mode_renderers);
-    else if (video_mode == 4)
-      render_w_effects(start, end, scanline, enable_flags,
-                       &bitmap_mode_renderers);
+    const layer_render_struct *renderers =
+      video_mode < 3 ? &tile_mode_renderers : &bitmap_mode_renderers;
+
+    /* Most of the time there are no effects at all. */
+    if (!(read_ioreg(REG_BLDCNT) & 0x3F) &&
+        !obj_alpha_count[read_ioreg(REG_VCOUNT)])
+      renderers->fullcolor(start, end, scanline, enable_flags);
     else
-      /* TODO: Implement mode 3 & 5 color effects (at least partially, ie. ST
-       * objs) */
-      bitmap_mode_renderers.fullcolor(start, end, scanline, enable_flags);
+      render_w_effects(start, end, scanline, enable_flags, renderers);
   }
   else
     /* Render the backdrop color, since no layers are enabled/visible. */
-    render_backdrop(start, end, scanline);
+    render_backdrop(start, end, scanline, enable_flags);
 }
 
 /* If the window Y coordinates are out of the window range we can skip

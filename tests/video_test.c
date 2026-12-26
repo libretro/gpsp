@@ -219,12 +219,12 @@ static int obj_pixel(const u16 *attr, s32 x, s32 y)
  * the last one that counted: its priority and whether it has mosaic. */
 struct obj_seen
 {
-   u32 color, prio, mosaic;
+   u32 color, prio, mosaic, blend;
 };
 
 static struct obj_seen seen_obj(u32 x, u32 y)
 {
-   struct obj_seen seen = { 0, 0, 0 };
+   struct obj_seen seen = { 0, 0, 0, 0 };
    u32 bitmap = (read_ioreg(REG_DISPCNT) & 7) >= 3;
    u32 i;
 
@@ -244,11 +244,55 @@ static struct obj_seen seen_obj(u32 x, u32 y)
             (seen.color && prio >= seen.prio))
          continue;
       if (color > 0)
+      {
          seen.color = color;
+         seen.blend = ((a0 >> 10) & 3) == 1;
+      }
       seen.prio   = prio;
       seen.mosaic = !window && (a0 & 0x1000);
    }
    return seen;
+}
+
+/* Changes each channel of a color, from what it is in another one */
+static u32 mix(u32 c1, u32 c2, u32 a, u32 b, u32 effect)
+{
+   static const u32 masks[] = {
+      0x1F, GREEN_MASK, 0xFFFF & ~(0x1F | GREEN_MASK)
+   };
+   u32 i, out = 0;
+   for (i = 0; i < 3; i++)
+   {
+      u32 mask = (GREEN_MASK == 0x3E0) ? masks[i] & 0x7FFF : masks[i];
+      u32 low  = mask & (0 - mask);
+      u32 max  = mask / low;
+      u32 v    = (c1 & mask) / low;
+      if (effect == 2)
+         v += ((max - v) * b + 8) / 16;
+      else if (effect == 3)
+         v -= (v * b + 7) / 16;
+      else
+         v = (v * a + (c2 & mask) / low * b + 8) / 16;
+      out |= (v > max ? max : v) * low;
+   }
+   return out;
+}
+
+static u32 factor(u32 value)
+{
+   value &= 0x1F;
+   return value > 16 ? 16 : value;
+}
+
+/* The bits of WININ or WINOUT for a pixel: the layers, and bit 5 for effects */
+static u32 window_flags(u32 x, u32 y)
+{
+   u32 h = read_ioreg(REG_WIN0H), v = read_ioreg(REG_WIN0V);
+   if (!(read_ioreg(REG_DISPCNT) & 0x2000))
+      return 0x3F;
+   if (x >= (h >> 8) && x < (h & 0xFF) && y >= (v >> 8) && y < (v & 0xFF))
+      return read_ioreg(REG_WININ) & 0x3F;
+   return read_ioreg(REG_WINOUT) & 0x3F;
 }
 
 /* The colors of a line, with all layers */
@@ -258,31 +302,58 @@ static void model_line(u32 y, u16 *line)
    u32 dispcnt = read_ioreg(REG_DISPCNT);
    u32 bgs     = (dispcnt >> 8) & layers[dispcnt & 7];
    u32 mosh    = ((read_ioreg(REG_MOSAIC) >> 8) & 0xF) + 1;
-   struct obj_seen held = { 0, 0, 0 };
+   struct obj_seen held = { 0, 0, 0, 0 };
    u32 x, prio, i;
 
    for (x = 0; x < GBA_SCREEN_WIDTH; x++)
    {
       struct obj_seen obj = seen_obj(x, y);
-      s32 color = -1;
+      u32 bldcnt = read_ioreg(REG_BLDCNT), effect = (bldcnt >> 6) & 3;
+      u32 flags  = window_flags(x, y);
+      u32 color[2], target[2], count = 0;      /* The two that are on top */
 
       /* Mosaic applies to the line of objects, not to each of them */
       if (x % mosh == 0 || !obj.mosaic || !held.mosaic || obj.prio < held.prio)
          held = obj;
 
-      for (prio = 0; prio < 4 && color < 0; prio++)
+      for (prio = 0; prio < 4; prio++)
       {
-         if (held.color && held.prio == prio)
-            color = palette_ram_converted[held.color];
-         for (i = 0; i < 4 && color < 0; i++)
-            if ((bgs & (1 << i)) && (read_ioreg(REG_BGxCNT(i)) & 3) == prio)
-               color = layer_color(i, x, y);
+         if (held.color && held.prio == prio && (flags & 0x10) && count < 2)
+         {
+            color[count] = palette_ram_converted[held.color];
+            target[count++] = 4;
+         }
+         for (i = 0; i < 4 && count < 2; i++)
+            if ((bgs & flags & (1 << i)) &&
+                  (read_ioreg(REG_BGxCNT(i)) & 3) == prio)
+            {
+               s32 bg = layer_color(i, x, y);
+               if (bg >= 0)
+               {
+                  color[count] = bg;
+                  target[count++] = i;
+               }
+            }
       }
-      line[x] = (color < 0) ? palette_ram_converted[0] : color;
+      if (count < 2)
+      {
+         color[count] = palette_ram_converted[0];
+         target[count++] = 5;
+      }
+
+      /* An object that is semi-transparent blends whatever the effect is */
+      if (count == 2 && (bldcnt & (0x100 << target[1])) &&
+            ((target[0] == 4 && held.blend) ||
+             (effect == 1 && (flags & 0x20) && (bldcnt & (1 << target[0])))))
+         color[0] = mix(color[0], color[1], factor(read_ioreg(REG_BLDALPHA)),
+               factor(read_ioreg(REG_BLDALPHA) >> 8), 1);
+      else if (effect >= 2 && (flags & 0x20) && (bldcnt & (1 << target[0])))
+         color[0] = mix(color[0], 0, 0, factor(read_ioreg(REG_BLDY)), effect);
+      line[x] = color[0];
    }
 }
 
-static void random_scene(u32 mode, u32 objs)
+static void random_scene(u32 mode, u32 objs, int effects)
 {
    u32 i, off;
 
@@ -359,6 +430,13 @@ static void random_scene(u32 mode, u32 objs)
       default: write_ioreg(REG_BLDCNT, 0x3F00);                      break;
    }
 
+   if (effects)
+   {
+      write_ioreg(REG_BLDCNT,   rnd(0x4000));
+      write_ioreg(REG_BLDALPHA, rnd(0x2000) & 0x1F1F);
+      write_ioreg(REG_BLDY,     rnd(32));
+   }
+
    /* The same layers and effects in and out of a window */
    if (rnd(2))
    {
@@ -367,6 +445,15 @@ static void random_scene(u32 mode, u32 objs)
       write_ioreg(REG_WIN0V, rnd(0x10000));
       write_ioreg(REG_WININ, 0x3F3F);
       write_ioreg(REG_WINOUT, 0x3F3F);
+      if (effects)
+      {
+         /* Not the same, for a window that is the right way round */
+         u32 left = rnd(200), top = rnd(120);
+         write_ioreg(REG_WIN0H, (left << 8) | (left + 1 + rnd(40)));
+         write_ioreg(REG_WIN0V, (top << 8) | (top + 1 + rnd(40)));
+         write_ioreg(REG_WININ,  rnd(64));
+         write_ioreg(REG_WINOUT, rnd(64));
+      }
    }
 }
 
@@ -402,16 +489,22 @@ static int check_scene(const char *what, u32 scene)
 
 int main(void)
 {
-   static const struct { const char *name; u32 mode, objs; } tests[] = {
-      { "text backgrounds",             0,   0 },
-      { "text and affine backgrounds",  1,   0 },
-      { "affine backgrounds",           2,   0 },
-      { "bitmap, 240x160 colors",       3,   0 },
-      { "bitmap, 240x160 palette",      4,   0 },
-      { "bitmap, 160x128 colors",       5,   0 },
-      { "a few objects",                0,  12 },
-      { "many objects",                 0, 128 },
-      { "objects over a bitmap",        4,  64 }
+   static const struct { const char *name; u32 mode, objs; int fx; } tests[] = {
+      { "text backgrounds",             0,   0, 0 },
+      { "text and affine backgrounds",  1,   0, 0 },
+      { "affine backgrounds",           2,   0, 0 },
+      { "bitmap, 240x160 colors",       3,   0, 0 },
+      { "bitmap, 240x160 palette",      4,   0, 0 },
+      { "bitmap, 160x128 colors",       5,   0, 0 },
+      { "a few objects",                0,  12, 0 },
+      { "many objects",                 0, 128, 0 },
+      { "objects over a bitmap",        4,  64, 0 },
+      { "effects, mode 0",              0,  64, 1 },
+      { "effects, mode 1",              1,  32, 1 },
+      { "effects, mode 2",              2,  64, 1 },
+      { "effects, mode 3",              3,  64, 1 },
+      { "effects, mode 4",              4,  64, 1 },
+      { "effects, mode 5",              5,  64, 1 }
    };
    int failed = 0;
    u32 i, scene;
@@ -422,7 +515,7 @@ int main(void)
       int fails = 0;
       for (scene = 0; scene < SCENES; scene++)
       {
-         random_scene(tests[i].mode, tests[i].objs);
+         random_scene(tests[i].mode, tests[i].objs, tests[i].fx);
          if (check_scene(tests[i].name, scene) && ++fails == 3)
             break;
       }
