@@ -548,25 +548,25 @@ static const u8 gba_header_logo[156] = {
   reg[REG_CPSR] = (n_value & 0x80000000) | ((z_value == 0) << 30) |           \
    (c_flag << 29) | ((v_value >> 31) << 28) | (reg[REG_CPSR] & 0xFF)          \
 
-/* pc is the address of the instruction. When it is in the same 32KB as the
- * previous one and has no lower bits to clear nothing else has to be done. In a
- * block that has the cheat hook or the idle loop pc_base has the upper bit
- * inverted: the PC is never the same as the previous one then, and is compared
- * with them.
+/* pc is the address of the instruction, which is aligned: jumps clear the lower
+ * bits. When it is in the same 32KB as the previous one nothing else has to be
+ * done. In a block that has the cheat hook or the idle loop pc_base has the upper
+ * bit inverted: the PC is never the same as the previous one then, and is
+ * compared with them.
  *
  * reg[REG_PC] only has the PC where something reads it: the instructions that
  * have it as an operand, memory accesses that are not plain, and update_gba.
  *
  * The map only covers 0x00000000-0x0FFFFFFF: what is past that mirrors it. Code
  * that runs here for the dynarec ends when it gets to where that has blocks. */
-#define pc_moved(mask)                                                        \
-  (((pc ^ pc_base) & (0xFFFF8000 | (mask))) != 0)                             \
+#define pc_moved()                                                            \
+  (((pc ^ pc_base) >> 15) != 0)                                               \
 
 #define pc_in_block(address)                                                  \
   (((pc ^ (address)) >> 15) == 0)                                             \
 
-#define check_pc_region(mask)                                                 \
-  if(pc_moved(mask))                                                          \
+#define check_pc_region()                                                     \
+  if(pc_moved())                                                              \
   {                                                                           \
     if(!pc_in_block(pc_block))                                                \
     {                                                                         \
@@ -586,7 +586,6 @@ static const u8 gba_header_logo[156] = {
         pc_address_block = load_gamepak_page((pc >> 15) & 0x3FF);             \
       pc_code = (uintptr_t)pc_address_block - pc_block;                       \
     }                                                                         \
-    pc &= ~(mask);                                                            \
     reg[REG_PC] = pc;                                                         \
                                                                               \
     /* Process cheats if we are about to execute the cheat hook */            \
@@ -597,8 +596,8 @@ static const u8 gba_header_logo[156] = {
 /* The time to fetch the instruction at the PC, which is now the next one. After
  * a branch it is a non sequential and a sequential fetch. If it is in the same
  * block, and there is time left, it is executed next. */
-#define fetch_cycles(set, mask, wide, branch)                                 \
-  if(pc_moved(mask))                                                          \
+#define fetch_cycles(set, wide, branch)                                       \
+  if(pc_moved())                                                              \
   {                                                                           \
     if(branch)                                                                \
       cycles_remaining -= ws_cyc_nseq[(pc >> 24) & 0xF][wide];                \
@@ -621,7 +620,7 @@ static const u8 gba_header_logo[156] = {
 
 /* An instruction ends with a goto to arm_next or thumb_next if it did not
  * write the PC, or to arm_branch or thumb_branch with the target in pc. The rest
- * end at arm_done or thumb_done, which read it back. */
+ * end with a break, or at arm_done: these read it back. */
 #define arm_end_unless_pc(rd)                                                 \
   if(rd != REG_PC)                                                            \
     goto arm_next                                                             \
@@ -1837,11 +1836,11 @@ static u32 execute_arm_internal(u32 cycles, const bool uncached_only)
       goto thumb_loop;
 
 arm_loop:
-    pc = reg[REG_PC];
+    pc = reg[REG_PC] & ~0x03;
 
     do
     {
-       check_pc_region(0x03);
+       check_pc_region();
 
 arm_fetch:
        /* Execute ARM instruction */
@@ -2406,7 +2405,7 @@ arm_fetch:
                       reg[REG_CPSR] |= 0x20;
                       goto thumb_loop;
                    }
-                   pc = src;
+                   pc = src & ~0x03;
                    goto arm_branch;
                 }
                 else
@@ -3249,18 +3248,18 @@ arm_fetch:
        }
 
 arm_done:
-       pc = reg[REG_PC];
+       pc = reg[REG_PC] & ~0x03;
        goto arm_cycles;
 
 arm_branch:
-       fetch_cycles(arm, 0x03, 1, true);
+       fetch_cycles(arm, 1, true);
        continue;
 
 arm_next:
        pc += 4;
 
 arm_cycles:
-       fetch_cycles(arm, 0x03, 1, false);
+       fetch_cycles(arm, 1, false);
 
     } while(cycles_remaining > 0);
 
@@ -3273,11 +3272,11 @@ arm_cycles:
     continue;
 
 thumb_loop:
-    pc = reg[REG_PC];
+    pc = reg[REG_PC] & ~0x01;
 
     do
     {
-       check_pc_region(0x01);
+       check_pc_region();
 
 thumb_fetch:
        /* Execute THUMB instruction */
@@ -3695,7 +3694,7 @@ thumb_fetch:
              /* (high word) BL label */
              thumb_decode_branch();
              temp = (pc + 2) | 0x01;
-             pc = reg[REG_LR] + (offset * 2);
+             pc = (reg[REG_LR] + (offset * 2)) & ~0x01;
              reg[REG_LR] = temp;
              goto thumb_branch;
 
@@ -3704,18 +3703,18 @@ thumb_fetch:
              goto thumb_cycles;
        }
 
-       pc = reg[REG_PC];
+       pc = reg[REG_PC] & ~0x01;
        goto thumb_cycles;
 
 thumb_branch:
-       fetch_cycles(thumb, 0x01, 0, true);
+       fetch_cycles(thumb, 0, true);
        continue;
 
 thumb_next:
        pc += 2;
 
 thumb_cycles:
-       fetch_cycles(thumb, 0x01, 0, false);
+       fetch_cycles(thumb, 0, false);
 
     } while(cycles_remaining > 0);
 
