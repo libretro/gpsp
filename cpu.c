@@ -233,10 +233,10 @@ static const u8 gba_header_logo[156] = {
                      ((unsigned)src_b < (unsigned)src_a);                     \
 
 #define calculate_v_flag_sub(dest, src_a, src_b)                              \
-  v_value = ((src_a ^ src_b) & (~src_b ^ dest))
+  v_value = (((src_a) ^ (src_b)) & ((src_a) ^ (dest)))
 
 #define calculate_v_flag_add(dest, src_a, src_b)                              \
-  v_value = (~((src_a) ^ (src_b)) & ((src_a) ^ (dest)))
+  v_value = (((src_a) ^ (dest)) & ((src_b) ^ (dest)))
 
 #define calculate_reg_sh()                                                    \
   reg_sh = 0;                                                                 \
@@ -587,6 +587,7 @@ static const u8 gba_header_logo[156] = {
        * code it gets the one of the ROM that the address gives */            \
       if(!pc_address_block || ((pc >> 24) & 0xF) == 0x04)                     \
         pc_address_block = load_gamepak_page((pc >> 15) & 0x3FF);             \
+      pc_code = (uintptr_t)pc_address_block - pc_block;                       \
     }                                                                         \
     pc &= ~(mask);                                                            \
     reg[REG_PC] = pc;                                                         \
@@ -597,8 +598,9 @@ static const u8 gba_header_logo[156] = {
   }                                                                           \
 
 /* The time to fetch the instruction at the PC, which is now the next one. After
- * a branch it is a non sequential and a sequential fetch. */
-#define fetch_cycles(mask, wide, branch)                                      \
+ * a branch it is a non sequential and a sequential fetch. If it is in the same
+ * block, and there is time left, it is executed next. */
+#define fetch_cycles(set, mask, wide, branch)                                 \
   if(pc_moved(mask))                                                          \
   {                                                                           \
     if(branch)                                                                \
@@ -612,6 +614,8 @@ static const u8 gba_header_logo[156] = {
     if(branch)                                                                \
       cycles_remaining -= fetch_nseq[wide];                                   \
     cycles_remaining -= fetch_seq[wide];                                      \
+    if(cycles_remaining > 0)                                                  \
+      goto set##_fetch;                                                       \
   }                                                                           \
 
 /* Stores the PC, at an offset from the instruction */
@@ -1725,7 +1729,8 @@ static u32 execute_arm_internal(u32 cycles, const bool uncached_only)
   /* The 32KB block where the PC is, its memory and its wait states. It starts as
    * one where the PC is not. */
   u32 pc, pc_block = ~reg[REG_PC], pc_base = pc_block;
-  const u8 *pc_address_block = NULL;
+  const u8 *pc_address_block;
+  uintptr_t pc_code = 0;   /* The memory, less the address of the block */
   const u8 *fetch_seq = ws_cyc_seq[0], *fetch_nseq = ws_cyc_nseq[0];
   u32 update_ret, cpu_alert;
 
@@ -1761,9 +1766,10 @@ arm_loop:
     {
        check_pc_region(0x03);
 
+arm_fetch:
        /* Execute ARM instruction */
        using_instruction(arm);
-       opcode = readaddress32(pc_address_block, (pc & 0x7FFF));
+       opcode = readaddress32((const u8 *)(pc_code + pc), 0);
 
        if((opcode >> 28) != 0xE)
        {
@@ -3170,14 +3176,14 @@ arm_done:
        goto arm_cycles;
 
 arm_branch:
-       fetch_cycles(0x03, 1, true);
+       fetch_cycles(arm, 0x03, 1, true);
        continue;
 
 arm_next:
        pc += 4;
 
 arm_cycles:
-       fetch_cycles(0x03, 1, false);
+       fetch_cycles(arm, 0x03, 1, false);
 
     } while(cycles_remaining > 0);
 
@@ -3196,9 +3202,10 @@ thumb_loop:
     {
        check_pc_region(0x01);
 
+thumb_fetch:
        /* Execute THUMB instruction */
        using_instruction(thumb);
-       opcode = readaddress16(pc_address_block, (pc & 0x7FFF));
+       opcode = readaddress16((const u8 *)(pc_code + pc), 0);
 
        #ifdef TRACE_INSTRUCTIONS
        interp_trace_instruction(pc, 0);
@@ -3644,14 +3651,14 @@ thumb_loop:
        goto thumb_cycles;
 
 thumb_branch:
-       fetch_cycles(0x01, 0, true);
+       fetch_cycles(thumb, 0x01, 0, true);
        continue;
 
 thumb_next:
        pc += 2;
 
 thumb_cycles:
-       fetch_cycles(0x01, 0, false);
+       fetch_cycles(thumb, 0x01, 0, false);
 
     } while(cycles_remaining > 0);
 
