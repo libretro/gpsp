@@ -239,7 +239,6 @@ static const u8 gba_header_logo[156] = {
   v_value = (((src_a) ^ (dest)) & ((src_b) ^ (dest)))
 
 #define calculate_reg_sh()                                                    \
-  reg_sh = 0;                                                                 \
   switch((opcode >> 4) & 0x07)                                                \
   {                                                                           \
     /* LSL imm */                                                             \
@@ -328,7 +327,6 @@ static const u8 gba_header_logo[156] = {
   }                                                                           \
 
 #define calculate_reg_sh_flags()                                              \
-  reg_sh = 0;                                                                 \
   switch((opcode >> 4) & 0x07)                                                \
   {                                                                           \
     /* LSL imm */                                                             \
@@ -482,7 +480,6 @@ static const u8 gba_header_logo[156] = {
   }                                                                           \
 
 #define calculate_reg_offset()                                                \
-  reg_offset = 0;                                                             \
   switch((opcode >> 5) & 0x03)                                                \
   {                                                                           \
     /* LSL imm */                                                             \
@@ -684,19 +681,27 @@ static const u8 gba_header_logo[156] = {
       goto arm_done;                                                          \
 }                                                                             \
 
-/* Shifted by a register, the instruction reads the PC (as Rn or Rm) as its
-   address + 12 rather than + 8. */
+/* Most operands are not shifted (LSL #0). Shifted by a register, the instruction
+   reads the PC (as Rn or Rm) as its address + 12 rather than + 8. */
 #define arm_data_proc_flags_reg()                                             \
   arm_decode_data_proc_reg(opcode);                                           \
-  if(opcode & 0x10)                                                           \
-    set_pc(12);                                                               \
-  calculate_reg_sh_flags()                                                    \
+  reg_sh = reg[rm];                                                           \
+  if(opcode & 0xFF0)                                                          \
+  {                                                                           \
+    if(opcode & 0x10)                                                         \
+      set_pc(12);                                                             \
+    calculate_reg_sh_flags()                                                  \
+  }                                                                           \
 
 #define arm_data_proc_reg()                                                   \
   arm_decode_data_proc_reg(opcode);                                           \
-  if(opcode & 0x10)                                                           \
-    set_pc(12);                                                               \
-  calculate_reg_sh()                                                          \
+  reg_sh = reg[rm];                                                           \
+  if(opcode & 0xFF0)                                                          \
+  {                                                                           \
+    if(opcode & 0x10)                                                         \
+      set_pc(12);                                                             \
+    calculate_reg_sh()                                                        \
+  }                                                                           \
 
 #define arm_data_proc_flags_imm()                                             \
   arm_decode_data_proc_imm(opcode)                                            \
@@ -884,7 +889,11 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
 
 #define arm_data_trans_reg()                                                  \
   arm_decode_data_trans_reg();                                                \
-  calculate_reg_offset()                                                      \
+  reg_offset = reg[rm];                                                       \
+  if(opcode & 0xFE0)                                                          \
+  {                                                                           \
+    calculate_reg_offset()                                                    \
+  }                                                                           \
 
 #define arm_data_trans_imm()                                                  \
   arm_decode_data_trans_imm()                                                 \
@@ -1769,6 +1778,15 @@ u16 io_registers[512];
 
 #define case_16(n)                                                            \
   case_8(n): case_8((n) + 8)                                                  \
+
+/* THUMB instructions by their upper eight bits. There are ten in the index, which
+ * the ALU operations need. */
+#define thumb_case(n)                                                         \
+  case ((n) * 4) + 0: case ((n) * 4) + 1:                                     \
+  case ((n) * 4) + 2: case ((n) * 4) + 3                                      \
+
+#define thumb_case_8(n)                                                       \
+  case_16((n) * 4): case_16(((n) * 4) + 16)                                   \
 
 #define cond_hi()  (c_flag && z_value != 0)
 #define cond_ge()  ((s32)(n_value ^ v_value) >= 0)
@@ -3270,173 +3288,153 @@ thumb_fetch:
        interp_trace_instruction(pc, 0);
        #endif
 
-       switch((opcode >> 8) & 0xFF)
+       switch((opcode >> 6) & 0x3FF)
        {
-          case_8(0x00):
+          thumb_case_8(0x00):
              /* LSL rd, rs, offset */
              thumb_shift(shift, lsl, imm);
              break;
 
-          case_8(0x08):
+          thumb_case_8(0x08):
              /* LSR rd, rs, offset */
              thumb_shift(shift, lsr, imm);
              break;
 
-          case_8(0x10):
+          thumb_case_8(0x10):
              /* ASR rd, rs, offset */
              thumb_shift(shift, asr, imm);
              break;
 
-          case 0x18:
-          case 0x19:
+          thumb_case(0x18):
+          thumb_case(0x19):
              /* ADD rd, rs, rn */
              thumb_add(add_sub, rd, reg[rs], reg[rn], 0);
              break;
 
-          case 0x1A:
-          case 0x1B:
+          thumb_case(0x1A):
+          thumb_case(0x1B):
              /* SUB rd, rs, rn */
              thumb_sub(add_sub, rd, reg[rs], reg[rn], 1);
              break;
 
-          case 0x1C:
-          case 0x1D:
+          thumb_case(0x1C):
+          thumb_case(0x1D):
              /* ADD rd, rs, imm */
              thumb_add(add_sub_imm, rd, reg[rs], imm, 0);
              break;
 
-          case 0x1E:
-          case 0x1F:
+          thumb_case(0x1E):
+          thumb_case(0x1F):
              /* SUB rd, rs, imm */
              thumb_sub(add_sub_imm, rd, reg[rs], imm, 1);
              break;
 
-          case_8(0x20):
+          thumb_case_8(0x20):
              /* MOV r0..7, imm */
              thumb_logic(imm, ((opcode >> 8) & 7), imm);
              break;
 
-          case_8(0x28):
+          thumb_case_8(0x28):
              /* CMP r0..7, imm */
              thumb_test_sub(imm, reg[(opcode >> 8) & 7], imm);
              break;
 
-          case_8(0x30):
+          thumb_case_8(0x30):
              /* ADD r0..7, imm */
              thumb_add(imm, ((opcode >> 8) & 7), reg[(opcode >> 8) & 7], imm, 0);
              break;
 
-          case_8(0x38):
+          thumb_case_8(0x38):
              /* SUB r0..7, imm */
              thumb_sub(imm, ((opcode >> 8) & 7), reg[(opcode >> 8) & 7], imm, 1);
              break;
 
-          case 0x40:
-             switch((opcode >> 6) & 0x03)
-             {
-                case 0x00:
-                   /* AND rd, rs */
-                   thumb_logic(alu_op, rd, reg[rd] & reg[rs]);
-                   break;
-
-                case 0x01:
-                   /* EOR rd, rs */
-                   thumb_logic(alu_op, rd, reg[rd] ^ reg[rs]);
-                   break;
-
-                case 0x02:
-                   /* LSL rd, rs */
-                   thumb_shift(alu_op, lsl, reg);
-                   break;
-
-                case 0x03:
-                   /* LSR rd, rs */
-                   thumb_shift(alu_op, lsr, reg);
-                   break;
-             }
+          case 0x100:
+             /* AND rd, rs */
+             thumb_logic(alu_op, rd, reg[rd] & reg[rs]);
              break;
 
-          case 0x41:
-             switch((opcode >> 6) & 0x03)
-             {
-                case 0x00:
-                   /* ASR rd, rs */
-                   thumb_shift(alu_op, asr, reg);
-                   break;
-
-                case 0x01:
-                   /* ADC rd, rs */
-                   thumb_add(alu_op, rd, reg[rd], reg[rs], c_flag);
-                   break;
-
-                case 0x02:
-                   /* SBC rd, rs */
-                   thumb_sub(alu_op, rd, reg[rd], reg[rs], c_flag);
-                   break;
-
-                case 0x03:
-                   /* ROR rd, rs */
-                   thumb_shift(alu_op, ror, reg);
-                   break;
-             }
+          case 0x101:
+             /* EOR rd, rs */
+             thumb_logic(alu_op, rd, reg[rd] ^ reg[rs]);
              break;
 
-          case 0x42:
-             switch((opcode >> 6) & 0x03)
-             {
-                case 0x00:
-                   /* TST rd, rs */
-                   thumb_test_logic(alu_op, reg[rd] & reg[rs]);
-                   break;
-
-                case 0x01:
-                   /* NEG rd, rs */
-                   thumb_sub(alu_op, rd, 0, reg[rs], 1);
-                   break;
-
-                case 0x02:
-                   /* CMP rd, rs */
-                   thumb_test_sub(alu_op, reg[rd], reg[rs]);
-                   break;
-
-                case 0x03:
-                   /* CMN rd, rs */
-                   thumb_test_add(alu_op, reg[rd], reg[rs]);
-                   break;
-             }
+          case 0x102:
+             /* LSL rd, rs */
+             thumb_shift(alu_op, lsl, reg);
              break;
 
-          case 0x43:
-             switch((opcode >> 6) & 0x03)
-             {
-                case 0x00:
-                   /* ORR rd, rs */
-                   thumb_logic(alu_op, rd, reg[rd] | reg[rs]);
-                   break;
-
-                case 0x01:
-                   /* MUL rd, rs */
-                   thumb_logic(alu_op, rd, reg[rd] * reg[rs]);
-                   break;
-
-                case 0x02:
-                   /* BIC rd, rs */
-                   thumb_logic(alu_op, rd, reg[rd] & (~reg[rs]));
-                   break;
-
-                case 0x03:
-                   /* MVN rd, rs */
-                   thumb_logic(alu_op, rd, ~reg[rs]);
-                   break;
-             }
+          case 0x103:
+             /* LSR rd, rs */
+             thumb_shift(alu_op, lsr, reg);
              break;
 
-          case 0x44:
+          case 0x104:
+             /* ASR rd, rs */
+             thumb_shift(alu_op, asr, reg);
+             break;
+
+          case 0x105:
+             /* ADC rd, rs */
+             thumb_add(alu_op, rd, reg[rd], reg[rs], c_flag);
+             break;
+
+          case 0x106:
+             /* SBC rd, rs */
+             thumb_sub(alu_op, rd, reg[rd], reg[rs], c_flag);
+             break;
+
+          case 0x107:
+             /* ROR rd, rs */
+             thumb_shift(alu_op, ror, reg);
+             break;
+
+          case 0x108:
+             /* TST rd, rs */
+             thumb_test_logic(alu_op, reg[rd] & reg[rs]);
+             break;
+
+          case 0x109:
+             /* NEG rd, rs */
+             thumb_sub(alu_op, rd, 0, reg[rs], 1);
+             break;
+
+          case 0x10A:
+             /* CMP rd, rs */
+             thumb_test_sub(alu_op, reg[rd], reg[rs]);
+             break;
+
+          case 0x10B:
+             /* CMN rd, rs */
+             thumb_test_add(alu_op, reg[rd], reg[rs]);
+             break;
+
+          case 0x10C:
+             /* ORR rd, rs */
+             thumb_logic(alu_op, rd, reg[rd] | reg[rs]);
+             break;
+
+          case 0x10D:
+             /* MUL rd, rs */
+             thumb_logic(alu_op, rd, reg[rd] * reg[rs]);
+             break;
+
+          case 0x10E:
+             /* BIC rd, rs */
+             thumb_logic(alu_op, rd, reg[rd] & (~reg[rs]));
+             break;
+
+          case 0x10F:
+             /* MVN rd, rs */
+             thumb_logic(alu_op, rd, ~reg[rs]);
+             break;
+
+          thumb_case(0x44):
              /* ADD rd, rs */
              thumb_hireg_op(reg[rd] + reg[rs]);
              break;
 
-          case 0x45:
+          thumb_case(0x45):
              /* CMP rd, rs */
              {
                 set_pc(4);
@@ -3448,12 +3446,12 @@ thumb_fetch:
              }
              goto thumb_next;
 
-          case 0x46:
+          thumb_case(0x46):
              /* MOV rd, rs */
              thumb_hireg_op(reg[rs]);
              break;
 
-          case 0x47:
+          thumb_case(0x47):
              /* BX rs */
              {
                 thumb_decode_hireg_op();
@@ -3473,113 +3471,113 @@ thumb_fetch:
              }
              break;
 
-          case_8(0x48):
+          thumb_case_8(0x48):
              /* LDR r0..7, [pc + imm] */
              thumb_access_memory(load, imm, (pc & ~2) + (imm * 4) + 4, reg[(opcode >> 8) & 7], u32);
              break;
 
-          case 0x50:
-          case 0x51:
+          thumb_case(0x50):
+          thumb_case(0x51):
              /* STR rd, [rb + ro] */
              thumb_access_memory(store, mem_reg, reg[rb] + reg[ro], reg[rd], u32);
              break;
 
-          case 0x52:
-          case 0x53:
+          thumb_case(0x52):
+          thumb_case(0x53):
              /* STRH rd, [rb + ro] */
              thumb_access_memory(store, mem_reg, reg[rb] + reg[ro], reg[rd], u16);
              break;
 
-          case 0x54:
-          case 0x55:
+          thumb_case(0x54):
+          thumb_case(0x55):
              /* STRB rd, [rb + ro] */
              thumb_access_memory(store, mem_reg, reg[rb] + reg[ro], reg[rd], u8);
              break;
 
-          case 0x56:
-          case 0x57:
+          thumb_case(0x56):
+          thumb_case(0x57):
              /* LDSB rd, [rb + ro] */
              thumb_access_memory(load, mem_reg, reg[rb] + reg[ro], reg[rd], s8);
              break;
 
-          case 0x58:
-          case 0x59:
+          thumb_case(0x58):
+          thumb_case(0x59):
              /* LDR rd, [rb + ro] */
              thumb_access_memory(load, mem_reg, reg[rb] + reg[ro], reg[rd], u32);
              break;
 
-          case 0x5A:
-          case 0x5B:
+          thumb_case(0x5A):
+          thumb_case(0x5B):
              /* LDRH rd, [rb + ro] */
              thumb_access_memory(load, mem_reg, reg[rb] + reg[ro], reg[rd], u16);
              break;
 
-          case 0x5C:
-          case 0x5D:
+          thumb_case(0x5C):
+          thumb_case(0x5D):
              /* LDRB rd, [rb + ro] */
              thumb_access_memory(load, mem_reg, reg[rb] + reg[ro], reg[rd], u8);
              break;
 
-          case 0x5E:
-          case 0x5F:
+          thumb_case(0x5E):
+          thumb_case(0x5F):
              /* LDSH rd, [rb + ro] */
              thumb_access_memory(load, mem_reg, reg[rb] + reg[ro], reg[rd], s16);
              break;
 
-          case_8(0x60):
+          thumb_case_8(0x60):
              /* STR rd, [rb + imm] */
              thumb_access_memory(store, mem_imm, reg[rb] + (imm * 4), reg[rd], u32);
              break;
 
-          case_8(0x68):
+          thumb_case_8(0x68):
              /* LDR rd, [rb + imm] */
              thumb_access_memory(load, mem_imm, reg[rb] + (imm * 4), reg[rd], u32);
              break;
 
-          case_8(0x70):
+          thumb_case_8(0x70):
              /* STRB rd, [rb + imm] */
              thumb_access_memory(store, mem_imm, reg[rb] + imm, reg[rd], u8);
              break;
 
-          case_8(0x78):
+          thumb_case_8(0x78):
              /* LDRB rd, [rb + imm] */
              thumb_access_memory(load, mem_imm, reg[rb] + imm, reg[rd], u8);
              break;
 
-          case_8(0x80):
+          thumb_case_8(0x80):
              /* STRH rd, [rb + imm] */
              thumb_access_memory(store, mem_imm, reg[rb] + (imm * 2), reg[rd], u16);
              break;
 
-          case_8(0x88):
+          thumb_case_8(0x88):
              /* LDRH rd, [rb + imm] */
              thumb_access_memory(load, mem_imm, reg[rb] + (imm * 2), reg[rd], u16);
              break;
 
-          case_8(0x90):
+          thumb_case_8(0x90):
              /* STR r0..7, [sp + imm] */
              thumb_access_memory(store, imm, reg[REG_SP] + (imm * 4), reg[(opcode >> 8) & 7], u32);
              break;
 
-          case_8(0x98):
+          thumb_case_8(0x98):
              /* LDR r0..7, [sp + imm] */
              thumb_access_memory(load, imm, reg[REG_SP] + (imm * 4), reg[(opcode >> 8) & 7], u32);
              break;
 
-          case_8(0xA0):
+          thumb_case_8(0xA0):
              /* ADD r0..7, pc, +imm */
              thumb_add_noflags(imm, ((opcode >> 8) & 7), (pc & ~2) + 4, (imm * 4));
              break;
 
-          case_8(0xA8):
+          thumb_case_8(0xA8):
              /* ADD r0..7, sp, +imm */
              thumb_add_noflags(imm, ((opcode >> 8) & 7), reg[REG_SP], (imm * 4));
              break;
 
-          case 0xB0:
-          case 0xB1:
-          case 0xB2:
-          case 0xB3:
+          thumb_case(0xB0):
+          thumb_case(0xB1):
+          thumb_case(0xB2):
+          thumb_case(0xB3):
              if((opcode >> 7) & 0x01)
              {
                 /* ADD sp, -imm */
@@ -3592,8 +3590,8 @@ thumb_fetch:
              }
              break;
 
-          case 0xB4:  /* PUSH rlist */
-          case 0xB5:  /* PUSH rlist, lr */
+          thumb_case(0xB4):  /* PUSH rlist */
+          thumb_case(0xB5):  /* PUSH rlist, lr */
              set_pc(0);
              temp = exec_thumb_block_store(REG_SP, opcode & 0xFF,
               opcode & 0x100, 0);
@@ -3602,15 +3600,15 @@ thumb_fetch:
              check_alert_store(thumb);
              break;
 
-          case 0xBC:  /* POP rlist */
-          case 0xBD:  /* POP rlist, pc */
+          thumb_case(0xBC):  /* POP rlist */
+          thumb_case(0xBD):  /* POP rlist, pc */
              set_pc(0);
              temp = exec_thumb_block_load(REG_SP, opcode & 0xFF,
               opcode & 0x100);
              cycles_remaining -= temp >> 8;
              break;
 
-          case_8(0xC0):    /* STMIA r0..7!, rlist */
+          thumb_case_8(0xC0):    /* STMIA r0..7!, rlist */
              set_pc(0);
              temp = exec_thumb_block_store((opcode >> 8) & 7, opcode & 0xFF,
               0, 1);
@@ -3619,56 +3617,56 @@ thumb_fetch:
              check_alert_store(thumb);
              break;
 
-          case_8(0xC8):    /* LDMIA r0..7!, rlist */
+          thumb_case_8(0xC8):    /* LDMIA r0..7!, rlist */
              set_pc(0);
              temp = exec_thumb_block_load((opcode >> 8) & 7, opcode & 0xFF, 0);
              cycles_remaining -= temp >> 8;
              break;
 
-          case 0xD0:   /* BEQ label */
+          thumb_case(0xD0):   /* BEQ label */
              thumb_conditional_branch(z_value == 0);
              break;
-          case 0xD1:   /* BNE label */
+          thumb_case(0xD1):   /* BNE label */
              thumb_conditional_branch(z_value != 0);
              break;
-          case 0xD2:   /* BCS label */
+          thumb_case(0xD2):   /* BCS label */
              thumb_conditional_branch(c_flag);
              break;
-          case 0xD3:   /* BCC label */
+          thumb_case(0xD3):   /* BCC label */
              thumb_conditional_branch(!c_flag);
              break;
-          case 0xD4:   /* BMI label */
+          thumb_case(0xD4):   /* BMI label */
              thumb_conditional_branch((s32)n_value < 0);
              break;
-          case 0xD5:   /* BPL label */
+          thumb_case(0xD5):   /* BPL label */
              thumb_conditional_branch((s32)n_value >= 0);
              break;
-          case 0xD6:   /* BVS label */
+          thumb_case(0xD6):   /* BVS label */
              thumb_conditional_branch((s32)v_value < 0);
              break;
-          case 0xD7:   /* BVC label */
+          thumb_case(0xD7):   /* BVC label */
              thumb_conditional_branch((s32)v_value >= 0);
              break;
-          case 0xD8:   /* BHI label */
+          thumb_case(0xD8):   /* BHI label */
              thumb_conditional_branch(cond_hi());
              break;
-          case 0xD9:   /* BLS label */
+          thumb_case(0xD9):   /* BLS label */
              thumb_conditional_branch(!cond_hi());
              break;
-          case 0xDA:   /* BGE label */
+          thumb_case(0xDA):   /* BGE label */
              thumb_conditional_branch(cond_ge());
              break;
-          case 0xDB:   /* BLT label */
+          thumb_case(0xDB):   /* BLT label */
              thumb_conditional_branch(!cond_ge());
              break;
-          case 0xDC:   /* BGT label */
+          thumb_case(0xDC):   /* BGT label */
              thumb_conditional_branch(cond_gt());
              break;
-          case 0xDD:   /* BLE label */
+          thumb_case(0xDD):   /* BLE label */
              thumb_conditional_branch(!cond_gt());
              break;
 
-          case 0xDF:
+          thumb_case(0xDF):
              collapse_flags();
              REG_MODE(MODE_SUPERVISOR)[6] = pc + 2;
              REG_SPSR(MODE_SUPERVISOR) = reg[REG_CPSR];
@@ -3680,20 +3678,20 @@ thumb_fetch:
              goto arm_loop;
              break;
 
-          case_8(0xE0):
+          thumb_case_8(0xE0):
              /* B label */
              thumb_decode_branch();
              br_offset = ((s32)(offset << 21) >> 20) + 4;
              pc += br_offset;
              goto thumb_branch;
 
-          case_8(0xF0):
+          thumb_case_8(0xF0):
              /* (low word) BL label */
              thumb_decode_branch();
              reg[REG_LR] = pc + 4 + ((s32)(offset << 21) >> 9);
              goto thumb_next;
 
-          case_8(0xF8):
+          thumb_case_8(0xF8):
              /* (high word) BL label */
              thumb_decode_branch();
              temp = (pc + 2) | 0x01;
