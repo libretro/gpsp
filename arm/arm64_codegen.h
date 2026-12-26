@@ -29,6 +29,7 @@ typedef enum
   aa64_opcode_b2         = 0x15,
   aa64_opcode_tbz        = 0x16,
   aa64_opcode_tbnz       = 0x17,
+  aa64_opcode_memp   = 0x09,
   aa64_opcode_memi       = 0x19,
   aa64_opcode_misc       = 0x1A,
   aa64_opcode_mul4       = 0x1B,
@@ -76,6 +77,11 @@ typedef enum
 #define aa64_emit_str(rv, rb, offset)                                         \
   aa64_emit_inst(memi, 5, rv, rb, (0 << 22) | ((offset) << 10))               \
 
+/* Loads two registers from consecutive words */
+#define aa64_emit_ldp(rv1, rv2, rb, offset)                                   \
+  aa64_emit_inst(memp, 1, rv1, rb,                                            \
+                 (1 << 22) | ((offset) << 15) | ((rv2) << 10))                \
+
 #define aa64_emit_addshift(rd, rs, rm, st, sa)                                \
   aa64_emit_inst(addsub, 0, rd, rs, ((rm) << 16) | ((st)<<22) | ((sa)<<10))   \
 
@@ -84,6 +90,9 @@ typedef enum
 
 #define aa64_emit_addi(rd, rs, imm)                                           \
   aa64_emit_inst(addsubi, 0, rd, rs, (imm) << 10)                             \
+
+#define aa64_emit_addi64(rd, rs, imm)                                         \
+  aa64_emit_inst(addsubi, 4, rd, rs, (imm) << 10)                             \
 
 #define aa64_emit_addi12(rd, rs, imm)                                         \
   aa64_emit_inst(addsubi, 0, rd, rs, ((imm) << 10) | (1 << 22))               \
@@ -96,6 +105,9 @@ typedef enum
 
 #define aa64_emit_subi12(rd, rs, imm)                                         \
   aa64_emit_inst(addsubi, 2, rd, rs, ((imm) << 10) | (1 << 22))               \
+
+#define aa64_emit_subi12_64(rd, rs, imm)                                      \
+  aa64_emit_inst(addsubi, 6, rd, rs, ((imm) << 10) | (1 << 22))               \
 
 #define aa64_emit_subis(rd, rs, imm)                                          \
   aa64_emit_inst(addsubi, 3, rd, rs, (imm) << 10)                             \
@@ -207,6 +219,9 @@ typedef enum
 
 #define aa64_emit_add(rd, rs, rm)                                             \
   aa64_emit_inst(addsub, 0, rd, rs, ((rm) << 16))                             \
+
+#define aa64_emit_add64(rd, rs, rm)                                           \
+  aa64_emit_inst(addsub, 4, rd, rs, ((rm) << 16))                             \
 
 #define aa64_emit_sub(rd, rs, rm)                                             \
   aa64_emit_inst(addsub, 2, rd, rs, ((rm) << 16))                             \

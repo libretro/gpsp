@@ -509,6 +509,37 @@ defsymbl(mips_execute_block_user)
   jr $ra
   nop
 
+# Finds where a block transfer through SP goes (see generate_stack_pointer)
+# $4: registers, and bit 16 for a store
+# $5: pc
+# $6: address
+# returns in $5 the distance of its host address from iwram+0x8000
+
+defsymbl(mips_stack_block)
+  srl $1, $6, 24
+  addiu $2, $1, -3
+  beq $2, $0, 1f                  # a mirror of IWRAM
+  addiu $2, $1, -2
+  bne $2, $0, 2f
+  lui $2, 0x3                     # EWRAM, which is 128KB after it
+
+  ori $2, $2, 0xFFFC
+  and $5, $6, $2
+  lui $1, 0x2
+  jr $ra
+  addu $5, $5, $1
+1:
+  jr $ra
+  andi $5, $6, 0x7FFC
+2:
+  sw $ra, REG_SAVE3($16)
+  save_registers
+  cfncall transfer_stack_block, 12
+  lw $ra, REG_SAVE3($16)
+  restore_registers
+  jr $ra
+  addu $5, $2, $0
+
 # $4: pc to restore to
 # returns in $4
 
@@ -649,8 +680,7 @@ defsymbl(execute_arm_translate_internal)
 .bss
 .align 6
 
-# Ensure iwram+0x8000 and ewram addresses have identical 31..16 bits
-# We place them at 128KB offset to ensure so.
+# mips_stack_block needs ewram to be 128KB after iwram+0x8000
 defsymbl(iwram)
   .space 0x10000
 defsymbl(vram)
@@ -707,6 +737,7 @@ fnptrs:
   .long check_and_raise_interrupts     # 9
   .long execute_arm_vram               # 10
   .long execute_arm_block_user         # 11
+  .long transfer_stack_block           # 12
 defobj(ibtc_table)
   .space 0x2000   # 1024 entries of {key, host address}
 

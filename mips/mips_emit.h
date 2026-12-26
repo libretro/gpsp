@@ -64,6 +64,7 @@ void mips_cheat_hook(void);
 
 u32 execute_spsr_restore(u32 address);
 void mips_execute_block_user(u32 opcode, u32 pc);
+void mips_stack_block(u32 list, u32 pc, u32 address);
 void execute_store_cpsr(u32 new_cpsr, u32 store_mask);
 void execute_store_spsr(u32 new_spsr, u32 store_mask);
 
@@ -279,14 +280,11 @@ u32 arm_to_mips_reg[] =
   mips_emit_j(mips_absolute_offset(mips_indirect_branch_##type));             \
   mips_emit_nop()                                                             \
 
-#define block_prologue_size   16
+#define block_prologue_size   8
 
 #define generate_block_prologue()                                             \
   update_trampoline = translation_ptr;                                        \
   mips_emit_j(mips_absolute_offset(mips_update_gba));                         \
-  mips_emit_nop();                                                            \
-  spaccess_trampoline = translation_ptr;                                      \
-  mips_emit_j(mips_absolute_offset(&rom_translation_cache[EWRAM_SPM_OFF]));   \
   mips_emit_nop();                                                            \
   generate_load_imm(reg_pc, stored_pc)                                        \
 
@@ -579,7 +577,6 @@ u32 arm_to_mips_reg[] =
 #define generate_block_extra_vars()                                           \
   u32 stored_pc = pc;                                                         \
   u8 *update_trampoline;                                                      \
-  u8 *spaccess_trampoline;                                                    \
 
 #define generate_block_extra_vars_arm()                                       \
   generate_block_extra_vars();                                                \
@@ -1371,7 +1368,7 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
 #define arm_block_memory_sp_store()                                           \
 {                                                                             \
   u32 store_reg = i;                                                          \
-  check_load_reg_pc(arm_reg_a0, store_reg, 8);                                \
+  check_load_reg_pc(arm_reg_a0, store_reg, 12);                               \
   mips_emit_sw(arm_to_mips_reg[store_reg], reg_a1, offset);                   \
 }                                                                             \
 
@@ -1416,6 +1413,39 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
 #define arm_block_memory_writeback_post_store(writeback_type)                 \
   arm_block_memory_writeback_##writeback_type()                               \
 
+/* Finds the host address of a stack transfer to the address in reg_a2, for an
+ * offset from IWRAM: the result is in reg_a1. Nearly always it is in IWRAM, at
+ * 0x03000000-0x03007FFF. The rest is up to mips_stack_block, which gets the
+ * registers (with bit 16 for a store) and the PC. */
+#define generate_stack_pointer(list)                                          \
+{                                                                             \
+  u32 *is_iwram;                                                              \
+  mips_emit_srl(reg_temp, reg_a2, 15);                                        \
+  mips_emit_xori(reg_temp, reg_temp, 0x03000000 >> 15);                       \
+  is_iwram = (u32*)translation_ptr;                                           \
+  mips_emit_b(beq, reg_temp, reg_zero, 0);                                    \
+  mips_emit_andi(reg_a1, reg_a2, 0x7FFC);    /* Delay slot */                 \
+  generate_load_imm(reg_a0, (list));                                          \
+  generate_load_pc(reg_a1, pc);                                               \
+  generate_function_call(mips_stack_block);                                   \
+  *is_iwram |= ((u32*)translation_ptr - is_iwram - 1) & 0xFFFF;               \
+  mips_emit_lui(reg_a0, ((u32)(iwram + 0x8000 + 0x8000) >> 16));              \
+  mips_emit_addu(reg_a1, reg_a1, reg_a0);                                     \
+}                                                                             \
+
+#define generate_stack_pointer_load(list)                                     \
+  generate_stack_pointer((list))                                              \
+
+#define generate_stack_pointer_store(list)                                    \
+  generate_stack_pointer((list) | 0x10000)                                    \
+
+/* The registers of a Thumb stack transfer */
+#define thumb_stack_list_no()       reg_list
+#define thumb_stack_list_up()       reg_list
+#define thumb_stack_list_down()     reg_list
+#define thumb_stack_list_pop_pc()   (reg_list | 0x8000)
+#define thumb_stack_list_push_lr()  (reg_list | 0x4000)
+
 #define arm_block_memory(access_type, offset_type, writeback_type, s_bit)     \
 {                                                                             \
   arm_decode_block_trans();                                                   \
@@ -1428,16 +1458,7 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
                                                                               \
   if(rn == REG_SP)                                                            \
   {                                                                           \
-    /* Assume IWRAM, the most common path by far */                           \
-    mips_emit_andi(reg_a1, reg_a2, 0x7FFC);                                   \
-    /* Check the 23rd bit to differenciate IW/EW RAMs */                      \
-    mips_emit_srl(reg_temp, reg_a2, 24);                                      \
-    mips_emit_sll(reg_temp, reg_temp, 31);                                    \
-    mips_emit_bgezal(reg_temp,                                                \
-                mips_relative_offset(translation_ptr, spaccess_trampoline));  \
-    /* Delay slot, will be overwritten anyway */                              \
-    mips_emit_lui(reg_a0, ((u32)(iwram + 0x8000 + 0x8000) >> 16));            \
-    mips_emit_addu(reg_a1, reg_a1, reg_a0);                                   \
+    generate_stack_pointer_##access_type(reg_list);                           \
     offset = (u32)(iwram + 0x8000) & 0xFFFF;                                  \
                                                                               \
     for(i = 0; i < 16; i++)                                                   \
@@ -1769,16 +1790,7 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
                                                                               \
   if(base_reg == REG_SP)                                                      \
   {                                                                           \
-    /* Assume IWRAM, the most common path by far */                           \
-    mips_emit_andi(reg_a1, reg_a2, 0x7FFC);                                   \
-    /* Check the 23rd bit to differenciate IW/EW RAMs */                      \
-    mips_emit_srl(reg_temp, reg_a2, 24);                                      \
-    mips_emit_sll(reg_temp, reg_temp, 31);                                    \
-    mips_emit_bgezal(reg_temp,                                                \
-                mips_relative_offset(translation_ptr, spaccess_trampoline));  \
-    /* Delay slot, will be overwritten anyway */                              \
-    mips_emit_lui(reg_a0, ((u32)(iwram + 0x8000 + 0x8000) >> 16));            \
-    mips_emit_addu(reg_a1, reg_a1, reg_a0);                                   \
+    generate_stack_pointer_##access_type(thumb_stack_list_##post_op());       \
     offset = (u32)(iwram + 0x8000) & 0xFFFF;                                  \
                                                                               \
     for(i = 0; i < 8; i++)                                                    \
@@ -2133,7 +2145,6 @@ static void emit_mem_access_loadop(
 
 #define SMC_WRITE_OFF    (10*16*4)   /* 10 handlers (16 insts) */
 #define IOEPILOGUE_OFF   (SMC_WRITE_OFF + 4*2)   /* Trampolines are two insts */
-#define EWRAM_SPM_OFF    (IOEPILOGUE_OFF + 4*2)
 
 // Describes a "plain" memory are, that is, an area that is just accessed
 // as normal memory (with some caveats tho).
@@ -2869,12 +2880,6 @@ void init_emitter(bool must_swap) {
 
   mips_emit_j(((u32)&write_io_epilogue) >> 2);
   mips_emit_nop();
-
-  // Special trampoline for SP-relative ldm/stm (to EWRAM)
-  generate_load_imm(reg_a1, 0x3FFFC);
-  mips_emit_and(reg_a1, reg_a1, reg_a2);
-  mips_emit_lui(reg_a0, ((u32)(ewram + 0x8000) >> 16));
-  generate_function_return_swap_delay();
 
   // Generate the openload handlers (for accesses to unmapped mem)
   emit_openload_stub(0, false, 0, &translation_ptr);  // ld u8

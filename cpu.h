@@ -143,6 +143,8 @@ bool cpu_read_savestate(const u8 *src);
 
 u8 function_cc *block_lookup_address_arm(u32 pc);
 u8 function_cc *block_lookup_address_thumb(u32 pc);
+const u32 *function_cc read_block(u32 address, u32 last_offset);
+u32 function_cc transfer_stack_block(u32 list, u32 pc, u32 address);
 bool translate_block_arm(u32 pc, bool ram_region);
 bool translate_block_thumb(u32 pc, bool ram_region);
 

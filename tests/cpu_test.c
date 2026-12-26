@@ -269,6 +269,57 @@ static const u32 code_block_open[] = {
    0x04000010,
 };
 
+/* The same through SP, which dynarecs expect to point to a stack: above the
+ * address space in ARM state, and from a write-only I/O register in Thumb.
+ *
+ *   mov r8, #0x02000000;  mov sp, #0x10000000
+ *   ldmia sp!, {r0, r1};  str r1, [r8]
+ *   ldr sp, =0x04000010;  adr r0, t + 1;  bx r0
+ * .thumb
+ * t: pop {r1, r2};  mov r3, r8;  str r2, [r3, #4]
+ * 1: b 1b */
+static const u32 code_stack_open[] = {
+   0xe3a08402, 0xe3a0d201, 0xe8bd0003, 0xe5881000, 0xe59fd00c, 0xe28f0001,
+   0xe12fff10, 0x4643bc06, 0xe7fe605a, 0x04000010,
+};
+
+/* Block transfers through SP to all kinds of memory: IWRAM and EWRAM, mirrors
+ * of them, VRAM, the palette and OAM. Word 0 mixes what they load and where SP
+ * ends. Word 1 has a PC that was stored, and words loaded from the ROM.
+ *
+ *   mov r8, #0x02000000;  mov r9, #0;  mov r10, #0;  adr r11, tbl
+ * 1: ldr sp, [r11], #4;  cmp sp, #0;  beq 3f
+ *   ldr r0, =0x11111111;  add r1, r0, r10;  add r2, r1, #0x30
+ *   stmia sp!, {r0-r2};  stmdb sp!, {r1, r2}
+ *   mov r4, #0;  mov r5, #0;  mov r6, #0
+ *   ldmda sp, {r4-r6}
+ *   add r9, r4, r9, ror #5;  add r9, r5, r9, ror #5;  add r9, r6, r9, ror #5
+ *   ldmib sp, {r4};  add r9, r4, r9, ror #5
+ *   sub r0, sp, #4;  ldr r4, [r0];  add r9, r4, r9, ror #5
+ *   add r9, sp, r9, ror #5;  add r10, r10, #0x700;  b 1b
+ * 3: str r9, [r8]
+ *   ldr sp, =0x03007F00;  stmdb sp!, {r8, pc}
+ * 4: ldr r0, [sp, #4];  adr r1, 4b;  sub r0, r0, r1
+ *   adr r1, code;  ldr r2, =0x06000400;  mov sp, r1
+ *   ldmia sp!, {r4-r7}
+ *   add r0, r0, r4, ror #7;  add r0, r0, r7, ror #3;  str r0, [r8, #4]
+ * 2: b 2b
+ * code: .word 0x12345678, 0x9ABCDEF0, 0x0F1E2D3C, 0x55AA1234
+ * tbl: .word 0x03003000, 0x02001000, 0x03FF7E00, 0x02FC0100, 0x06000200
+ *      .word 0x06014000, 0x05000040, 0x07000080, 0 */
+static const u32 code_stack_any[] = {
+   0xe3a08402, 0xe3a09000, 0xe3a0a000, 0xe28fb0a0, 0xe49bd004, 0xe35d0000,
+   0x0a000013, 0xe59f00b4, 0xe080100a, 0xe2812030, 0xe8ad0007, 0xe92d0006,
+   0xe3a04000, 0xe3a05000, 0xe3a06000, 0xe81d0070, 0xe08492e9, 0xe08592e9,
+   0xe08692e9, 0xe99d0010, 0xe08492e9, 0xe24d0004, 0xe5904000, 0xe08492e9,
+   0xe08d92e9, 0xe28aac07, 0xeaffffe8, 0xe5889000, 0xe59fd064, 0xe92d8100,
+   0xe59d0004, 0xe24f100c, 0xe0400001, 0xe28f1018, 0xe59f2050, 0xe1a0d001,
+   0xe8bd00f0, 0xe08003e4, 0xe08001e7, 0xe5880004, 0xeafffffe, 0x12345678,
+   0x9abcdef0, 0x0f1e2d3c, 0x55aa1234, 0x03003000, 0x02001000, 0x03ff7e00,
+   0x02fc0100, 0x06000200, 0x06014000, 0x05000040, 0x07000080, 0x00000000,
+   0x11111111, 0x03007f00, 0x06000400,
+};
+
 /* PUSH and POP keep the lower bits of SP, which they do not use.
  *
  *   mov r8, #0x02000000;  ldr sp, =0x02000102;  adr r0, t + 1;  bx r0
@@ -517,6 +568,10 @@ static const struct cpu_case cases[] = {
          0x77773344, 0x11223344 ^ 0x44112233),
    CASE("open bus block loads",       code_block_open,    4, 0,
          0xe8940003, 0xeafffffe),
+   CASE("open bus loads through SP",  code_stack_open,    4, 0,
+         0xe59fd00c, 0x605a605a),
+   CASE("block transfers through SP", code_stack_any,     4, 0,
+         0x100f0ef9, 0x7ad9aafa),
    CASE("PUSH and POP with an unaligned SP", code_stack_bits, 4, 0,
          0x02000106, 0x020000fa),
    CASE("palette stores under a fade", code_fade,          8, 2,

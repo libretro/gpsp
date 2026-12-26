@@ -257,6 +257,12 @@ typedef struct
     arm_block_memory(access_type, offset_type, writeback_type, yes);          \
   }                                                                           \
 
+#if defined(ARM64_ARCH) || defined(MIPS_ARCH)
+/* For the block loads that emitted code can not do by itself, as the words have
+ * to be read one by one. They are left here for it. */
+static u32 block_words[16];
+#endif
+
 /* Include the right emitter headers */
 #if defined(MIPS_ARCH)
   #include "mips/mips_emit.h"
@@ -3498,6 +3504,39 @@ void init_bios_hooks(void)
   bios_swi_entrypoint = block_lookup_address_arm(0x8);
   rom_cache_watermark = (u32)(rom_translation_ptr - rom_translation_cache);
 }
+
+#if defined(ARM64_ARCH)
+/* Reads the words of a block. The address is aligned, and the PC is set. */
+const u32 *function_cc read_block(u32 address, u32 last_offset)
+{
+  u32 i;
+  for (i = 0; i <= last_offset / 4; i++)
+    block_words[i] = read_memory32(address + i * 4);
+  return block_words;
+}
+#elif defined(MIPS_ARCH)
+/* A block transfer through SP that is not to EWRAM nor IWRAM. The emitted code
+ * goes on to transfer the registers, so it gets a buffer: with the words to
+ * load, or if they are stored here already, for it to write to. It works with
+ * the distance to IWRAM. list has the registers, and bit 16 for a store. */
+u32 function_cc transfer_stack_block(u32 list, u32 pc, u32 address)
+{
+  u32 i, word = 0;
+
+  address &= ~3U;
+  reg[REG_PC] = pc;
+  for (i = 0; i < 16; i++) {
+    if (!((list >> i) & 1))
+      continue;
+    if (list & 0x10000)
+      write_memory32(address, i == REG_PC ? pc + 12 : reg[i]);
+    else
+      block_words[word++] = read_memory32(address);
+    address += 4;
+  }
+  return (u32)block_words - (u32)&iwram[0x8000];
+}
+#endif
 
 void flush_translation_cache_ram(void)
 {

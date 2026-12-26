@@ -54,7 +54,8 @@ void execute_store_cpsr(u32 new_cpsr, u32 store_mask);
 void execute_store_spsr(u32 new_spsr, u32 store_mask);
 
 void execute_aligned_store32(u32 addr, u32 data);
-u32 execute_aligned_load32(u32 addr);
+u32 execute_aligned_load32(u32 addr, u32 pc);
+void a64_block_load(u32 addr, u32 pc, u32 last_offset);
 
 typedef enum
 {
@@ -1393,20 +1394,73 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address, u32 store_mask)
 #define word_bit_count(word)                                                  \
   (bit_count[word >> 8] + bit_count[word & 0xFF])                             \
 
-#define arm_block_memory_load()                                               \
-  generate_function_call(execute_aligned_load32);                             \
-  generate_store_reg(reg_res, i)                                              \
+/* Loads the registers of a block transfer, from the address in reg_save0. The
+ * PC, if it is in the list, goes to reg_a0.
+ *
+ * They are loaded from a host pointer. For a stack, which is in IWRAM nearly
+ * always, that is worked out here; a64_block_load does it for the rest, and
+ * reads words that need a handler to a buffer. */
+static u8 *emit_block_load(u8 *translation_ptr, u32 rn, u32 reg_list,
+  u32 pc, u32 stored_pc)
+{
+  const u32 last_offset =
+    (bit_count[reg_list >> 8] + bit_count[reg_list & 0xFF] - 1) * 4;
+  u32 *is_iwram = NULL, *loaded = NULL;
+  u32 i, prev = 16, offset = 0;
 
-/* The aligned load handlers take the PC from memory when a load leaves
-   mapped memory. Loads through the stack pointer skip it. */
-#define block_memory_pc_load(base)                                            \
-  if((base) != REG_SP)                                                        \
-  {                                                                           \
-    generate_load_pc(reg_a1, (pc));                                           \
-    aa64_emit_str(reg_a1, reg_base, REG_PC);                                  \
-  }                                                                           \
+  if (!reg_list)
+    return translation_ptr;
 
-#define block_memory_pc_store(base)                                           \
+  if (rn == REG_SP) {
+    /* Everything within 0x03000000-0x03007FFF, mirrors take the other way */
+    aa64_emit_eori(reg_temp, reg_save0, 8, 1);          /* ^ 0x03000000 */
+    aa64_emit_addi64(reg_temp2, reg_temp, last_offset);
+    aa64_emit_lsr64(reg_temp2, reg_temp2, 15);
+    is_iwram = (u32*)translation_ptr;
+    aa64_emit_cbz(reg_temp2, 0);
+  }
+
+  aa64_emit_andi(reg_a0, reg_save0, 30, 29);            /* clear 2 LSB */
+  generate_load_pc(reg_a1, pc);
+  if (rn != REG_SP && !last_offset) {
+    /* A single word */
+    generate_function_call(execute_aligned_load32);
+    for (i = 0; !((reg_list >> i) & 1); i++);
+    if (i != REG_PC)
+      generate_store_reg(reg_res, i);
+    return translation_ptr;
+  }
+  aa64_emit_movlo(reg_a2, last_offset);
+  generate_function_call(a64_block_load);
+
+  if (rn == REG_SP) {
+    const u32 iwram_offset = (u32)((u8*)reg - &iwram[0x8000]);
+    loaded = (u32*)translation_ptr;
+    aa64_emit_branch(0);
+    *is_iwram |= ((u32*)translation_ptr - is_iwram) << 5;
+    aa64_emit_subi12_64(reg_temp2, reg_base, iwram_offset >> 12);
+    aa64_emit_andi(reg_temp, reg_temp, 30, 12);         /* & 0x7FFC */
+    aa64_emit_add64(reg_temp, reg_temp, reg_temp2);
+    aa64_emit_branch_patch(loaded, (u32*)translation_ptr - loaded);
+  }
+
+  /* By pairs */
+  for (i = 0; i < 16; i++) {
+    if (!((reg_list >> i) & 1))
+      continue;
+    if (prev == 16)
+      prev = i;
+    else {
+      aa64_emit_ldp(arm_to_a64_reg[prev], arm_to_a64_reg[i], reg_temp, offset);
+      offset += 2;
+      prev = 16;
+    }
+  }
+  if (prev != 16)
+    aa64_emit_ldr(arm_to_a64_reg[prev], reg_temp, offset);
+
+  return translation_ptr;
+}
 
 #define arm_block_memory_store()                                              \
   generate_load_reg_pc(reg_a1, i, 8);                                         \
@@ -1417,9 +1471,6 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address, u32 store_mask)
   generate_load_imm(reg_a0, opcode);                                          \
   generate_load_pc(reg_a1, pc);                                               \
   generate_function_call(a64_execute_block_user)                              \
-
-#define arm_block_memory_final_load(writeback_type)                           \
-  arm_block_memory_load()                                                     \
 
 /* (The last register stored can be the PC: it stores the STM's address + 12,
    as the ARM32 and x86 dynarecs do.) */
@@ -1469,41 +1520,46 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address, u32 store_mask)
 #define arm_block_memory_writeback_post_store(writeback_type)                 \
   arm_block_memory_writeback_##writeback_type()                               \
 
+#define arm_block_memory_regs_load(writeback_type)                            \
+  translation_ptr = emit_block_load(translation_ptr, rn, reg_list,            \
+                                    pc, stored_pc);                           \
+  cycle_count += word_bit_count(reg_list)                                     \
+
+#define arm_block_memory_regs_store(writeback_type)                           \
+{                                                                             \
+  u32 offset = 0;                                                             \
+  u32 i;                                                                      \
+  aa64_emit_andi(reg_save0, reg_save0, 30, 29);  /* clear 2 LSB */            \
+                                                                              \
+  for(i = 0; i < 16; i++)                                                     \
+  {                                                                           \
+    if((reg_list >> i) & 0x01)                                                \
+    {                                                                         \
+      cycle_count++;                                                          \
+      aa64_emit_addi(reg_a0, reg_save0, offset);                              \
+      if(reg_list & ~((2 << i) - 1))                                          \
+      {                                                                       \
+        arm_block_memory_store();                                             \
+        offset += 4;                                                          \
+      }                                                                       \
+      else                                                                    \
+      {                                                                       \
+        arm_block_memory_final_store(writeback_type);                         \
+        break;                                                                \
+      }                                                                       \
+    }                                                                         \
+  }                                                                           \
+}                                                                             \
+
 #define arm_block_memory(access_type, offset_type, writeback_type, s_bit)     \
 {                                                                             \
   arm_decode_block_trans();                                                   \
-  u32 i;                                                                      \
-  u32 offset = 0;                                                             \
   u32 base_reg = arm_to_a64_reg[rn];                                          \
                                                                               \
   arm_block_memory_offset_##offset_type();                                    \
   arm_block_memory_writeback_pre_##access_type(writeback_type);               \
-  block_memory_pc_##access_type(rn);                                          \
-                                                                              \
-  {                                                                           \
-    aa64_emit_andi(reg_save0, reg_save0, 30, 29);  /* clear 2 LSB */          \
-                                                                              \
-    for(i = 0; i < 16; i++)                                                   \
-    {                                                                         \
-      if((reg_list >> i) & 0x01)                                              \
-      {                                                                       \
-        cycle_count++;                                                        \
-        aa64_emit_addi(reg_a0, reg_save0, offset);                            \
-        if(reg_list & ~((2 << i) - 1))                                        \
-        {                                                                     \
-          arm_block_memory_##access_type();                                   \
-          offset += 4;                                                        \
-        }                                                                     \
-        else                                                                  \
-        {                                                                     \
-          arm_block_memory_final_##access_type(writeback_type);               \
-          break;                                                              \
-        }                                                                     \
-      }                                                                       \
-    }                                                                         \
-                                                                              \
-    arm_block_memory_adjust_pc_##access_type();                               \
-  }                                                                           \
+  arm_block_memory_regs_##access_type(writeback_type);                        \
+  arm_block_memory_adjust_pc_##access_type();                                 \
 }                                                                             \
 
 
@@ -1714,36 +1770,26 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address, u32 store_mask)
 
 #define thumb_block_address_postadjust_push_lr(base_reg)                      \
 
-#define thumb_block_memory_load()                                             \
-  generate_function_call(execute_aligned_load32);                             \
-  generate_store_reg(reg_res, i)                                              \
-
 #define thumb_block_memory_store()                                            \
   generate_load_reg(reg_a1, i)                                                \
   generate_function_call(execute_aligned_store32);                            \
-
-#define thumb_block_memory_final_load()                                       \
-  thumb_block_memory_load()                                                   \
 
 #define thumb_block_memory_final_store()                                      \
   generate_load_pc(reg_a2, (pc + 2));                                         \
   generate_load_reg(reg_a1, i)                                                \
   generate_function_call(execute_store_u32);                                  \
 
-#define thumb_block_memory_final_no(access_type)                              \
-  thumb_block_memory_final_##access_type()                                    \
+#define thumb_block_memory_final_no()                                         \
+  thumb_block_memory_final_store()                                            \
 
-#define thumb_block_memory_final_up(access_type)                              \
-  thumb_block_memory_final_##access_type()                                    \
+#define thumb_block_memory_final_up()                                         \
+  thumb_block_memory_final_store()                                            \
 
-#define thumb_block_memory_final_down(access_type)                            \
-  thumb_block_memory_final_##access_type()                                    \
+#define thumb_block_memory_final_down()                                       \
+  thumb_block_memory_final_store()                                            \
 
-#define thumb_block_memory_final_push_lr(access_type)                         \
-  thumb_block_memory_##access_type()                                          \
-
-#define thumb_block_memory_final_pop_pc(access_type)                          \
-  thumb_block_memory_##access_type()                                          \
+#define thumb_block_memory_final_push_lr()                                    \
+  thumb_block_memory_store()                                                  \
 
 #define thumb_block_memory_extra_no()                                         \
 
@@ -1756,46 +1802,63 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address, u32 store_mask)
   generate_load_reg(reg_a1, REG_LR)                                           \
   generate_function_call(execute_aligned_store32);                            \
 
-#define thumb_block_memory_extra_pop_pc()                                     \
-  aa64_emit_addi(reg_a0, reg_save0, (bit_count[reg_list] * 4));               \
-  generate_function_call(execute_aligned_load32);                             \
+#define thumb_block_memory_regs_load(post_op, arm_base_reg)                   \
+  thumb_block_memory_list_##post_op();                                        \
+  translation_ptr = emit_block_load(translation_ptr, arm_base_reg, reg_list,  \
+                                    pc, stored_pc);                           \
+  cycle_count += bit_count[reg_list & 0xFF];                                  \
+  thumb_block_memory_end_##post_op()                                          \
+
+#define thumb_block_memory_list_no()                                          \
+
+#define thumb_block_memory_list_up()                                          \
+
+#define thumb_block_memory_list_pop_pc()                                      \
+  reg_list |= 0x8000                                                          \
+
+#define thumb_block_memory_end_no()                                           \
+
+#define thumb_block_memory_end_up()                                           \
+
+#define thumb_block_memory_end_pop_pc()                                       \
   generate_indirect_branch_cycle_update(thumb)                                \
+
+#define thumb_block_memory_regs_store(post_op, arm_base_reg)                  \
+{                                                                             \
+  u32 offset = 0;                                                             \
+  u32 i;                                                                      \
+  aa64_emit_andi(reg_save0, reg_save0, 30, 29);  /* clear 2 LSB */            \
+                                                                              \
+  for(i = 0; i < 8; i++)                                                      \
+  {                                                                           \
+    if((reg_list >> i) & 0x01)                                                \
+    {                                                                         \
+      cycle_count++;                                                          \
+      aa64_emit_addi(reg_a0, reg_save0, offset);                              \
+      if(reg_list & ~((2 << i) - 1))                                          \
+      {                                                                       \
+        thumb_block_memory_store();                                           \
+        offset += 4;                                                          \
+      }                                                                       \
+      else                                                                    \
+      {                                                                       \
+        thumb_block_memory_final_##post_op();                                 \
+        break;                                                                \
+      }                                                                       \
+    }                                                                         \
+  }                                                                           \
+                                                                              \
+  thumb_block_memory_extra_##post_op();                                       \
+}                                                                             \
 
 #define thumb_block_memory(access_type, pre_op, post_op, arm_base_reg)        \
 {                                                                             \
   thumb_decode_rlist();                                                       \
-  u32 i;                                                                      \
-  u32 offset = 0;                                                             \
   u32 base_reg = arm_to_a64_reg[arm_base_reg];                                \
                                                                               \
   thumb_block_address_preadjust_##pre_op(base_reg);                           \
   thumb_block_address_postadjust_##post_op(base_reg);                         \
-  block_memory_pc_##access_type(arm_base_reg);                                \
-                                                                              \
-  {                                                                           \
-    aa64_emit_andi(reg_save0, reg_save0, 30, 29);  /* clear 2 LSB */          \
-                                                                              \
-    for(i = 0; i < 8; i++)                                                    \
-    {                                                                         \
-      if((reg_list >> i) & 0x01)                                              \
-      {                                                                       \
-        cycle_count++;                                                        \
-        aa64_emit_addi(reg_a0, reg_save0, offset);                            \
-        if(reg_list & ~((2 << i) - 1))                                        \
-        {                                                                     \
-          thumb_block_memory_##access_type();                                 \
-          offset += 4;                                                        \
-        }                                                                     \
-        else                                                                  \
-        {                                                                     \
-          thumb_block_memory_final_##post_op(access_type);                    \
-          break;                                                              \
-        }                                                                     \
-      }                                                                       \
-    }                                                                         \
-                                                                              \
-    thumb_block_memory_extra_##post_op();                                     \
-  }                                                                           \
+  thumb_block_memory_regs_##access_type(post_op, arm_base_reg);               \
 }
 
 #define generate_branch_filler(condition_code, writeback_location)            \

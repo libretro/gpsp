@@ -573,7 +573,9 @@ ld_slow_##load_type:                      /* Slow C path                   */;\
   .quad ld_slow_##aload_type              /* 0x0E: backup                  */;\
   .quad ld_slow_##aload_type              /* 0x0F: ignore                  */;\
 
-// Aligned load is a bit special
+// For the single word of a block load. Input:
+// w0: address (aligned)
+// w1: PC value
 defsymbl(execute_aligned_load32)
   tst w0, #(0xf0000000)
   lsr w3, w0, #24
@@ -581,14 +583,15 @@ defsymbl(execute_aligned_load32)
   add x4, reg_base, (MEM_TBL_OFF + 5*136)
   ldr x3, [x4, x3, lsl #3]
   br x3
-ld_slow_aligned_u32:                      // Slow C path for multiple loads
+ld_slow_aligned_u32:                      // Slow C path
+  str w1, [reg_base, #REG_PC]             // write out PC
   str lr, [reg_base, #REG_SAVE]           // Save LR
   store_registers()
   bl read_memory32
   ldr lr, [reg_base, #REG_SAVE]
   load_registers()
   ret
-ld_ioram_aligned_u32:                     // As ld_ioram_u32, PC in memory
+ld_ioram_aligned_u32:                     // As ld_ioram_u32
   tst w0, #0x00fffff0
   b.ne 8f
   and w0, w0, #(0x3ff)
@@ -605,14 +608,49 @@ ld_ioram_aligned_u32:                     // As ld_ioram_u32, PC in memory
   ldr w0, [x3, x0]
   ret
 ld_bios_aligned_u32:
-  ldr w3, [reg_base, #REG_PC]             // Are we running the BIOS
-  lsr w3, w3, #24
+  lsr w3, w1, #24                         // Are we running the BIOS
   cbnz w3, ld_slow_aligned_u32
   and w0, w0, #(0x7fff)                   // BIOS only 16 KB
   add x3, reg_base, #(RDMAP_OFF)
   ldr x3, [x3]
   ldr w0, [x3, x0]
   ret
+
+
+// Finds where the words of a block load are. Input:
+// w0: address (aligned)
+// w1: PC value
+// w2: offset from the first word to the last one
+// Returns a pointer to the first one in x3, and does not change GBA registers.
+
+defsymbl(a64_block_load)
+  lsr w3, w0, #24
+  add x4, x0, x2
+  sub w3, w3, #2                          // Regions 2 to 12, but not 4 (I/O)
+  eor x4, x4, x0                          // All in the same 32KB page
+  cmp w3, #10
+  ccmp w3, #2, #4, ls
+  b.eq 1f
+  lsr x4, x4, #15
+  lsr w3, w0, #15
+  cbnz x4, 1f
+  add x4, reg_base, #(RDMAP_OFF)
+  ldr x4, [x4, x3, lsl #3]                // x4 = page
+  and w3, w0, #(0x7fff)
+  cbz x4, 1f                              // not mapped, go slow
+  add x3, x4, x3
+  ret
+1:
+  str w1, [reg_base, #REG_PC]             // write out PC
+  str lr, [reg_base, #REG_SAVE]
+  store_registers()
+  mov w1, w2
+  bl read_block
+  mov x3, x0
+  ldr lr, [reg_base, #REG_SAVE]
+  load_registers()
+  ret
+.size a64_block_load, .-a64_block_load
 
 
 execute_load_builder( u8,  ldrb, 0, 0, read_memory8)
