@@ -2094,9 +2094,9 @@ static void trace_instruction(u32 pc, u32 mode)
   u8 *block_skip;                                                             \
                                                                               \
   thumb_generate_load_reg(reg_s0, base_reg);                                  \
-  ARM_BIC_REG_IMM(0, reg_s0, reg_s0, 0x03, 0);                                \
   thumb_block_address_preadjust_##pre_op();                                   \
   thumb_block_address_postadjust_##post_op(base_reg);                         \
+  ARM_BIC_REG_IMM(0, reg_s0, reg_s0, 0x03, 0);                                \
   if(block_words >= 2)                                                        \
   {                                                                           \
     cycle_count += bit_count[reg_list];                                       \

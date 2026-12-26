@@ -1912,7 +1912,8 @@ u32 execute_store_cpsr_body()
 
 #define thumb_block_address_postadjust_up(base_reg)                           \
   generate_add_imm(a0, (bit_count[reg_list] * 4));                            \
-  generate_store_reg(a0, base_reg)                                            \
+  generate_store_reg(a0, base_reg);                                           \
+  generate_sub_imm(a0, (bit_count[reg_list] * 4))                             \
 
 #define thumb_block_address_postadjust_down(base_reg)                         \
   generate_sub_imm(a0, (bit_count[reg_list] * 4));                            \
@@ -1920,7 +1921,8 @@ u32 execute_store_cpsr_body()
 
 #define thumb_block_address_postadjust_pop_pc(base_reg)                       \
   generate_add_imm(a0, ((bit_count[reg_list] + 1) * 4));                      \
-  generate_store_reg(a0, base_reg)                                            \
+  generate_store_reg(a0, base_reg);                                           \
+  generate_sub_imm(a0, ((bit_count[reg_list] + 1) * 4))                       \
 
 #define thumb_block_address_postadjust_push_lr(base_reg)                      \
   generate_store_reg(a0, base_reg)                                            \
@@ -1984,18 +1986,21 @@ u32 execute_store_cpsr_body()
   u32 offset = 0;                                                             \
                                                                               \
   generate_load_reg(a0, base_reg);                                            \
-  generate_and_imm(a0, ~0x03);                                                \
   thumb_block_address_preadjust_##pre_op();                                   \
-  generate_store_reg(a0, REG_SAVE3);                                          \
   thumb_block_address_postadjust_##post_op(base_reg);                         \
+  generate_and_imm(a0, ~0x03);                                                \
+  generate_store_reg(a0, REG_SAVE3);                                          \
                                                                               \
   for(i = 0; i < 8; i++)                                                      \
   {                                                                           \
     if((reg_list >> i) & 0x01)                                                \
     {                                                                         \
       cycle_count++;                                                          \
-      generate_load_reg(a0, REG_SAVE3);                                       \
-      generate_add_imm(a0, offset)                                            \
+      if(offset)  /* The address of the first one is in a0 */                 \
+      {                                                                       \
+        generate_load_reg(a0, REG_SAVE3);                                     \
+        generate_add_imm(a0, offset)                                          \
+      }                                                                       \
       if(reg_list & ~((2 << i) - 1))                                          \
       {                                                                       \
         thumb_block_memory_##access_type();                                   \

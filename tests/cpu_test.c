@@ -269,6 +269,18 @@ static const u32 code_block_open[] = {
    0x04000010,
 };
 
+/* PUSH and POP keep the lower bits of SP, which they do not use.
+ *
+ *   mov r8, #0x02000000;  ldr sp, =0x02000102;  adr r0, t + 1;  bx r0
+ * .thumb
+ * t: pop {r1};  mov r3, r8;  mov r2, sp;  str r2, [r3]
+ *   push {r1};  push {r1, lr};  mov r2, sp;  str r2, [r3, #4]
+ * 1: b 1b */
+static const u32 code_stack_bits[] = {
+   0xe3a08402, 0xe59fd018, 0xe28f0001, 0xe12fff10, 0x4643bc02, 0x601a466a,
+   0xb502b402, 0x605a466a, 0x46c0e7fe, 0x02000102,
+};
+
 /* A brightened layer shows a palette store on the very next line: the
  * screen is filled with color 1 at half brightness, turned green on line
  * 50 with a 16 bit store and back to red after the last line with a 32
@@ -505,6 +517,8 @@ static const struct cpu_case cases[] = {
          0x77773344, 0x11223344 ^ 0x44112233),
    CASE("open bus block loads",       code_block_open,    4, 0,
          0xe8940003, 0xeafffffe),
+   CASE("PUSH and POP with an unaligned SP", code_stack_bits, 4, 0,
+         0x02000106, 0x020000fa),
    CASE("palette stores under a fade", code_fade,          8, 2,
          0xf3ef, 0x7fcf),
    CASE("block transfers",            code_block,         4, 0,
