@@ -978,10 +978,12 @@ static INLINE bool io_read_requires_handler(u32 address)
   }                                                                           \
 }                                                                             \
 
-/* Work RAM is in the memory map as it is, and a store to it has no effect other
- * than that. The rest is up to write_memory*, which can depend on the PC. */
-#define address_is_ram(address)                                               \
-  (((address) >> 25) == (0x02000000 >> 25))                                   \
+/* Work RAM and VRAM are in the memory map as they are, and a store to them has no
+ * effect other than that. But bytes are not stored as such to VRAM. The rest is
+ * up to write_memory*, which can depend on the PC. */
+#define address_is_ram(size, address)                                         \
+  (((address) >> 25) == (0x02000000 >> 25) ||                                 \
+   (size != 8 && ((address) >> 24) == 0x06))                                  \
 
 #define ram_pointer(address)                                                  \
   ((u8 *)memory_map_read[(address) >> 15] + ((address) & 0x7FFF))             \
@@ -989,7 +991,7 @@ static INLINE bool io_read_requires_handler(u32 address)
 #define fast_write_memory(size, type, addr, value, step)                      \
 {                                                                             \
   const u32 _address = (addr) & ~(aligned_address_mask##size & 0x03);         \
-  if(address_is_ram(_address))                                                \
+  if(address_is_ram(size, _address))                                          \
   {                                                                           \
     cycles_remaining -= ws_cyc_nseq[_address >> 24][(size - 8) / 16];         \
     STATS_MEMORY_ACCESS(write, type, _address >> 24);                         \
@@ -1140,10 +1142,10 @@ static INLINE const u32 *block_load_ptr(u32 address, u32 size)
   return map ? (const u32 *)(map + (address & 0x7FFF)) : NULL;
 }
 
-/* The same for a store: only work RAM */
+/* The same for a store: only work RAM and VRAM */
 static INLINE u32 *block_store_ptr(u32 address, u32 size)
 {
-  if(!address_is_ram(address) || (address & 0x7FFF) + size > 0x8000)
+  if(!address_is_ram(32, address) || (address & 0x7FFF) + size > 0x8000)
     return NULL;
   return (u32 *)ram_pointer(address);
 }
