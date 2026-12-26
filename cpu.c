@@ -1128,6 +1128,26 @@ static INLINE bool io_read_requires_handler(u32 address)
 #define arm_block_size(reg_list)                                              \
   ((bit_count[(reg_list) >> 8] + bit_count[(reg_list) & 0xFF]) * 4)           \
 
+/* The first register of a list that is not empty */
+#if defined(__GNUC__)
+#define first_register(reg_list) ((u32)__builtin_ctz(reg_list))
+#elif defined(_MSC_VER) && _MSC_VER >= 1400 &&                                \
+      (defined(_M_IX86) || defined(_M_X64))
+#include <intrin.h>
+static INLINE u32 first_register(u32 reg_list)
+{
+  unsigned long index;
+  _BitScanForward(&index, reg_list);
+  return (u32)index;
+}
+#else
+static INLINE u32 first_register(u32 reg_list)
+{
+  const u32 lower = (reg_list & (0 - reg_list)) - 1;
+  return bit_count[(lower >> 8) & 0xFF] + bit_count[lower & 0xFF];
+}
+#endif
+
 /* The memory of the words of a block, when they are in the same 32KB page and
  * nothing but the memory map is needed to read them. */
 static INLINE const u32 *block_load_ptr(u32 address, u32 size)
@@ -1180,16 +1200,11 @@ static u32 exec_arm_block_load(u32 opcode)
   src = block_load_ptr(address, size);
   if(src)
   {
-    u32 *dest = reg;
-
     cycles_remaining -= (size / 4) * ws_cyc_seq[address >> 24][1];
-    for(; reg_list; dest++, reg_list >>= 1)
+    for(; reg_list; reg_list &= reg_list - 1)
     {
-      if(reg_list & 0x01)
-      {
-        STATS_MEMORY_ACCESS(read, u32, address >> 24);
-        *dest = eswap32(*src++);
-      }
+      STATS_MEMORY_ACCESS(read, u32, address >> 24);
+      reg[first_register(reg_list)] = eswap32(*src++);
     }
   }
   else
@@ -1241,13 +1256,10 @@ static u32 exec_arm_block_store(u32 opcode)
   if(dest)
   {
     cycles_remaining -= (size / 4) * ws_cyc_seq[address >> 24][1];
-    for(i = 0; reg_list; i++, reg_list >>= 1)
+    for(; reg_list; reg_list &= reg_list - 1)
     {
-      if(reg_list & 0x01)
-      {
-        STATS_MEMORY_ACCESS(write, u32, address >> 24);
-        *dest++ = eswap32(reg[i]);
-      }
+      STATS_MEMORY_ACCESS(write, u32, address >> 24);
+      *dest++ = eswap32(reg[first_register(reg_list)]);
     }
     if(opcode & 0x8000)
       dest[-1] = eswap32(reg[REG_PC] + 8);
@@ -1306,16 +1318,11 @@ static u32 exec_thumb_block_load(u32 rn, u32 reg_list, u32 extra)
   src = block_load_ptr(address, size);
   if(src)
   {
-    u32 *dest = reg;
-
     cycles_remaining -= (size / 4) * ws_cyc_seq[address >> 24][1];
-    for(; reg_list; dest++, reg_list >>= 1)
+    for(; reg_list; reg_list &= reg_list - 1)
     {
-      if(reg_list & 0x01)
-      {
-        STATS_MEMORY_ACCESS(read, u32, address >> 24);
-        *dest = eswap32(*src++);
-      }
+      STATS_MEMORY_ACCESS(read, u32, address >> 24);
+      reg[first_register(reg_list)] = eswap32(*src++);
     }
     if(extra)
       reg[REG_PC] = eswap32(*src) & ~0x01;
@@ -1364,13 +1371,10 @@ static u32 exec_thumb_block_store(u32 rn, u32 reg_list, u32 extra, u32 up)
   if(dest)
   {
     cycles_remaining -= (size / 4) * ws_cyc_seq[address >> 24][1];
-    for(i = 0; reg_list; i++, reg_list >>= 1)
+    for(; reg_list; reg_list &= reg_list - 1)
     {
-      if(reg_list & 0x01)
-      {
-        STATS_MEMORY_ACCESS(write, u32, address >> 24);
-        *dest++ = eswap32(reg[i]);
-      }
+      STATS_MEMORY_ACCESS(write, u32, address >> 24);
+      *dest++ = eswap32(reg[first_register(reg_list)]);
     }
     if(extra)
       *dest = eswap32(reg[REG_LR]);
