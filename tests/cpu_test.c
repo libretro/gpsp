@@ -572,6 +572,13 @@ static const u32 code_no_memory[] = {
    0x112fff10, 0xe5882000, 0xeafffffe,
 };
 
+/* The same with the I/O registers (eor r0, r0, #0x0C000000), which are smaller
+ * than the 32KB pages that code is fetched from. */
+static const u32 code_io_memory[] = {
+   0xe3a08402, 0xe3a02000, 0xe24f0004, 0xe2822001, 0xe3520b02, 0xe220040c,
+   0x112fff10, 0xe5882000, 0xeafffffe,
+};
+
 struct cpu_case
 {
    const char *name;
@@ -635,6 +642,7 @@ static const struct cpu_case cases[] = {
    CASE("unaligned load into the PC", code_load_pc,   4, 0, 1, 0),
    CASE("jump past the memory map",   code_high_pc,   4, 0, 1, 0),
    CASE("jumps to where there is no memory", code_no_memory, 8, 0, 0x800, 0),
+   CASE("jumps to the I/O registers", code_io_memory, 8, 0, 0x800, 0),
    CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
    CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
    CASE("flags over a branch and an interrupt, ARM",

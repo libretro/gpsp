@@ -570,7 +570,9 @@ static const u8 gba_header_logo[156] = {
       pc_address_block = memory_map_read[(pc >> 15) & 0x1FFF];                \
       touch_gamepak_page(pc >> 15);                                           \
                                                                               \
-      if(!pc_address_block)                                                   \
+      /* The I/O registers are not a page: like the other regions without     \
+       * code it gets the one of the ROM that the address gives */            \
+      if(!pc_address_block || ((pc >> 24) & 0xF) == 0x04)                     \
         pc_address_block = load_gamepak_page((pc >> 15) & 0x3FF);             \
     }                                                                         \
     pc &= ~(mask);                                                            \
