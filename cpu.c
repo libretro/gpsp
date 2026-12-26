@@ -970,15 +970,34 @@ static INLINE bool io_read_requires_handler(u32 address)
   }                                                                           \
 }                                                                             \
 
-#define fast_write_memory(size, type, address, value)                         \
+/* Work RAM is in the memory map as it is, and a store to it has no effect other
+ * than that. The rest is up to write_memory*, which can depend on the PC. */
+#define address_is_ram(address)                                               \
+  (((address) >> 25) == (0x02000000 >> 25))                                   \
+
+#define ram_pointer(address)                                                  \
+  ((u8 *)memory_map_read[(address) >> 15] + ((address) & 0x7FFF))             \
+
+#define fast_write_memory(size, type, addr, value, step)                      \
 {                                                                             \
-  const u32 _address = (address) & ~(aligned_address_mask##size & 0x03);      \
-  if(_address < 0x10000000)                                                   \
+  const u32 _address = (addr) & ~(aligned_address_mask##size & 0x03);         \
+  if(address_is_ram(_address))                                                \
   {                                                                           \
     cycles_remaining -= ws_cyc_nseq[_address >> 24][(size - 8) / 16];         \
     STATS_MEMORY_ACCESS(write, type, _address >> 24);                         \
+    address##size(ram_pointer(_address), 0) = eswap##size((type)(value));     \
+    cpu_alert = CPU_ALERT_NONE;                                               \
   }                                                                           \
-  cpu_alert = write_memory##size(_address, value);                            \
+  else                                                                        \
+  {                                                                           \
+    if(_address < 0x10000000)                                                 \
+    {                                                                         \
+      cycles_remaining -= ws_cyc_nseq[_address >> 24][(size - 8) / 16];       \
+      STATS_MEMORY_ACCESS(write, type, _address >> 24);                       \
+    }                                                                         \
+    set_pc(step);                                                             \
+    cpu_alert = write_memory##size(_address, value);                          \
+  }                                                                           \
 }                                                                             \
 
 /* For the words of block transfers, which are aligned */
@@ -1024,30 +1043,30 @@ static INLINE bool io_read_requires_handler(u32 address)
   if(cpu_alert & (CPU_ALERT_HALT | CPU_ALERT_IRQ))                            \
     goto set##_alert                                                          \
 
-#define load_memory_u8(address, dest)                                         \
+#define load_memory_u8(address, dest, step)                                   \
   fast_read_memory(8, u8, address, dest, read_memory8)                        \
 
 /* (u32: an odd address reads the halfword rotated, ROR 8, see read_memory16) */
-#define load_memory_u16(address, dest)                                        \
+#define load_memory_u16(address, dest, step)                                  \
   fast_read_memory(16, u32, address, dest, read_memory16)                     \
 
-#define load_memory_u32(address, dest)                                        \
+#define load_memory_u32(address, dest, step)                                  \
   fast_read_memory(32, u32, address, dest, read_memory32)                     \
 
-#define load_memory_s8(address, dest)                                         \
+#define load_memory_s8(address, dest, step)                                   \
   fast_read_memory(8, s8, address, dest, read_memory8)                        \
 
-#define load_memory_s16(address, dest)                                        \
+#define load_memory_s16(address, dest, step)                                  \
   fast_read_memory(16, s16, address, dest, read_memory16_signed)              \
 
-#define store_memory_u8(address, value)                                       \
-  fast_write_memory(8, u8, address, value)                                    \
+#define store_memory_u8(address, value, step)                                 \
+  fast_write_memory(8, u8, address, value, step)                              \
 
-#define store_memory_u16(address, value)                                      \
-  fast_write_memory(16, u16, address, value)                                  \
+#define store_memory_u16(address, value, step)                                \
+  fast_write_memory(16, u16, address, value, step)                            \
 
-#define store_memory_u32(address, value)                                      \
-  fast_write_memory(32, u32, address, value)                                  \
+#define store_memory_u32(address, value, step)                                \
+  fast_write_memory(32, u32, address, value, step)                            \
 
 /* (Not empty, C89 has no empty macro arguments) */
 #define no_op + 0                                                             \
@@ -1058,12 +1077,6 @@ static INLINE bool io_read_requires_handler(u32 address)
 #define arm_access_memory_writeback_no(off_op)                                \
 
 #define arm_access_memory_pc_preadjust_load()                                 \
-
-/* What a store does can depend on the PC, loads set it if they need it */
-#define access_memory_pc_load(offset)                                         \
-
-#define access_memory_pc_store(offset)                                        \
-  set_pc(offset)                                                              \
 
 #define arm_access_memory_pc_preadjust_store()                                \
   reg_op = reg[rd];                                                           \
@@ -1083,8 +1096,7 @@ static INLINE bool io_read_requires_handler(u32 address)
   arm_access_memory_pc_preadjust_##access_type();                             \
                                                                               \
   arm_access_memory_writeback_##wb(wb_off_op);                                \
-  access_memory_pc_##access_type(4);                                          \
-  access_type##_memory_##mem_type(address, access_type##_reg_op);             \
+  access_type##_memory_##mem_type(address, access_type##_reg_op, 4);          \
   check_alert_##access_type(arm);                                             \
   arm_end_##access_type();                                                    \
 }                                                                             \
@@ -1118,6 +1130,14 @@ static INLINE const u32 *block_load_ptr(u32 address, u32 size)
 
   map = memory_map_read[address >> 15];
   return map ? (const u32 *)(map + (address & 0x7FFF)) : NULL;
+}
+
+/* The same for a store: only work RAM */
+static INLINE u32 *block_store_ptr(u32 address, u32 size)
+{
+  if(!address_is_ram(address) || (address & 0x7FFF) + size > 0x8000)
+    return NULL;
+  return (u32 *)ram_pointer(address);
 }
 
 static u32 exec_arm_block_load(u32 opcode)
@@ -1193,6 +1213,7 @@ static u32 exec_arm_block_store(u32 opcode)
   u32 cpu_alert = CPU_ALERT_NONE;
   s32 cycles_remaining = 0;
   u32 address, end_address, i;
+  u32 *dest;
 
   using_register(arm, rn, memory_base);
   using_register_list(arm, reg_list, 16);
@@ -1206,13 +1227,31 @@ static u32 exec_arm_block_store(u32 opcode)
 
   reg[REG_PC] += 4;
 
-  for(i = 0; reg_list; i++, reg_list >>= 1)
+  dest = block_store_ptr(address, size);
+  if(dest)
   {
-    if(reg_list & 0x01)
+    cycles_remaining -= (size / 4) * ws_cyc_seq[address >> 24][1];
+    for(i = 0; reg_list; i++, reg_list >>= 1)
     {
-      /* (PC was advanced above: a stored PC is the STM's address + 12) */
-      store_aligned32(address, (i == REG_PC) ? reg[REG_PC] + 8 : reg[i]);
-      address += 4;
+      if(reg_list & 0x01)
+      {
+        STATS_MEMORY_ACCESS(write, u32, address >> 24);
+        *dest++ = eswap32(reg[i]);
+      }
+    }
+    if(opcode & 0x8000)
+      dest[-1] = eswap32(reg[REG_PC] + 8);
+  }
+  else
+  {
+    for(i = 0; reg_list; i++, reg_list >>= 1)
+    {
+      if(reg_list & 0x01)
+      {
+        /* (PC was advanced above: a stored PC is the STM's address + 12) */
+        store_aligned32(address, (i == REG_PC) ? reg[REG_PC] + 8 : reg[i]);
+        address += 4;
+      }
     }
   }
 
@@ -1302,6 +1341,7 @@ static u32 exec_thumb_block_store(u32 rn, u32 reg_list, u32 extra, u32 up)
   u32 cpu_alert = CPU_ALERT_NONE;
   s32 cycles_remaining = 0;
   u32 i;
+  u32 *dest;
 
   using_register(thumb, rn, memory_base);
   using_register_list(thumb, reg_list, 8);
@@ -1309,6 +1349,26 @@ static u32 exec_thumb_block_store(u32 rn, u32 reg_list, u32 extra, u32 up)
   if(!base_first)
     reg[rn] = end_address;
   reg[REG_PC] += 2;
+
+  dest = block_store_ptr(address, size);
+  if(dest)
+  {
+    cycles_remaining -= (size / 4) * ws_cyc_seq[address >> 24][1];
+    for(i = 0; reg_list; i++, reg_list >>= 1)
+    {
+      if(reg_list & 0x01)
+      {
+        STATS_MEMORY_ACCESS(write, u32, address >> 24);
+        *dest++ = eswap32(reg[i]);
+      }
+    }
+    if(extra)
+      *dest = eswap32(reg[REG_LR]);
+    if(base_first)
+      reg[rn] = end_address;
+
+    return block_result();
+  }
 
   for(i = 0; reg_list; i++, reg_list >>= 1)
   {
@@ -1331,9 +1391,9 @@ static u32 exec_thumb_block_store(u32 rn, u32 reg_list, u32 extra, u32 up)
 {                                                                             \
   arm_decode_swap();                                                          \
   set_pc(4);                                                                  \
-  load_memory_##type(reg[rn], temp);                                          \
+  load_memory_##type(reg[rn], temp, 4);                                       \
   set_pc(4);                                                                  \
-  store_memory_##type(reg[rn], reg[rm]);                                      \
+  store_memory_##type(reg[rn], reg[rm], 4);                                   \
   reg[rd] = temp;                                                             \
   check_alert_store(arm);                                                     \
 }                                                                             \
@@ -1551,9 +1611,8 @@ static u32 exec_thumb_block_store(u32 rn, u32 reg_list, u32 extra, u32 up)
 #define thumb_access_memory(access_type, op_type, address, reg_op,            \
  mem_type)                                                                    \
 {                                                                             \
-  access_memory_pc_##access_type(2);                                          \
   thumb_decode_##op_type();                                                   \
-  access_type##_memory_##mem_type(address, reg_op);                           \
+  access_type##_memory_##mem_type(address, reg_op, 2);                        \
   check_alert_##access_type(thumb);                                           \
   goto thumb_next;                                                            \
 }                                                                             \
