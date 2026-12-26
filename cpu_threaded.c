@@ -2701,12 +2701,6 @@ static bool process_deferred_exits(void)
   pc &= ~0x01                                                                 \
 
 
-#ifdef HAVE_VRAM_INTERPRETER
-#define vram_lookup_region case 0x06:
-#else
-#define vram_lookup_region
-#endif
-
 #define block_lookup_translate_builder(type)                                  \
 u8 function_cc *block_lookup_translate_##type(u32 pc)                         \
 {                                                                             \
@@ -2754,9 +2748,8 @@ u8 function_cc *block_lookup_translate_##type(u32 pc)                         \
       return NULL;                                                            \
     }                                                                         \
                                                                               \
-    vram_lookup_region                                                        \
-    case 0x0:                                                                 \
-    case 0x8 ... 0xD:                                                         \
+    /* The BIOS, the ROM, and the entries for where there are no blocks */    \
+    default:                                                                  \
     {                                                                         \
       u32 key = pc | thumb;                                                   \
       u32 hash_target = ((key * 2654435761U) >> (32 - ROM_BRANCH_HASH_BITS))  \
@@ -2799,12 +2792,6 @@ u8 function_cc *block_lookup_translate_##type(u32 pc)                         \
       return NULL;                                                            \
     }                                                                         \
   }                                                                           \
-                                                                              \
-  /* Do not return NULL since it could indeed happen that some branch         \
-     points to some random place (perhaps due to being garbage). This can     \
-     happen when especulatively compiling code in RAM. Perhaps the game       \
-     patches these instructions later, which would trigger a flush */         \
-  return (u8*)(~0);                                                           \
 }                                                                             \
 
 block_lookup_translate_builder(arm);
@@ -3181,25 +3168,22 @@ if (ram_region) {                                                             \
   }                                                                           \
 }                                                                             \
 
-/* ROM-cache entries for VRAM contain only an immutable PC and a branch to
- * the interpreter bridge. In particular, speculative/direct branch linking
- * must not change reg[PC] while compiling some other block. */
-#ifdef HAVE_VRAM_INTERPRETER
-#define translate_vram_entry(type)                                           \
-  if ((pc >> 24) == 0x06) {                                                  \
-    translation_ptr = rom_translation_ptr;                                   \
-    if (translation_ptr > rom_translation_cache + ROM_TRANSLATION_CACHE_SIZE \
-                          - TRANSLATION_CACHE_LIMIT_THRESHOLD) {             \
-      flush_translation_cache_rom();                                         \
-      return false;                                                          \
-    }                                                                        \
-    generate_vram_interpreter(type);                                         \
-    rom_translation_ptr = translation_ptr;                                   \
-    return true;                                                             \
+/* Code outside the BIOS, RAM and ROM is not translated. Its entry in the ROM
+ * cache is only a branch to the interpreter with its PC, which is a constant:
+ * linking a branch to it must not change reg[PC] while another block is being
+ * compiled. */
+#define translate_uncached_entry(type)                                        \
+  if (!pc_has_blocks(pc)) {                                                   \
+    translation_ptr = rom_translation_ptr;                                    \
+    if (translation_ptr > rom_translation_cache + ROM_TRANSLATION_CACHE_SIZE  \
+                          - TRANSLATION_CACHE_LIMIT_THRESHOLD) {              \
+      flush_translation_cache_rom();                                          \
+      return false;                                                           \
+    }                                                                         \
+    generate_uncached_entry(type);                                            \
+    rom_translation_ptr = translation_ptr;                                    \
+    return true;                                                              \
   }
-#else
-#define translate_vram_entry(type)
-#endif
 
 bool translate_block_arm(u32 pc, bool ram_region)
 {
@@ -3209,7 +3193,7 @@ bool translate_block_arm(u32 pc, bool ram_region)
   u32 last_condition;
   u32 pc_region = (pc >> 15);
   u32 new_pc_region;
-  u8 *pc_address_block = memory_map_read[pc_region];
+  u8 *pc_address_block;
   u32 block_start_pc = pc;
   u32 block_end_pc = pc;
   u32 block_exit_position = 0;
@@ -3224,8 +3208,9 @@ bool translate_block_arm(u32 pc, bool ram_region)
   u32 flag_status;
   generate_block_extra_vars_arm();
   arm_fix_pc();
-  translate_vram_entry(arm);
+  translate_uncached_entry(arm);
 
+  pc_address_block = memory_map_read[pc_region];
   if(!pc_address_block)
     pc_address_block = load_gamepak_page(pc_region & 0x3FF);
 
@@ -3358,7 +3343,7 @@ bool translate_block_thumb(u32 pc, bool ram_region)
   u32 condition;
   u32 pc_region = (pc >> 15);
   u32 new_pc_region;
-  u8 *pc_address_block = memory_map_read[pc_region];
+  u8 *pc_address_block;
   u32 block_start_pc = pc;
   u32 block_end_pc = pc;
   u32 block_exit_position = 0;
@@ -3373,8 +3358,9 @@ bool translate_block_thumb(u32 pc, bool ram_region)
   u32 flag_status;
   generate_block_extra_vars_thumb();
   thumb_fix_pc();
-  translate_vram_entry(thumb);
+  translate_uncached_entry(thumb);
 
+  pc_address_block = memory_map_read[pc_region];
   if(!pc_address_block)
     pc_address_block = load_gamepak_page(pc_region & 0x3FF);
 

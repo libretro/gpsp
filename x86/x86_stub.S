@@ -218,9 +218,8 @@ defsymbl(x86_update_gba)
 #endif
   add $ADDR_SIZE_BYTES, STACK_REG     # remove current return addr
   mov REG_SAVE(REG_BASE), %ecx
-  lea 1(FULLREG(ax)), FULLREG(dx)
-  cmp $1, FULLREG(dx)                 # failed lookups and bad targets
-  jbe 8f                              # are not cached
+  test FULLREG(ax), FULLREG(ax)       # failed lookups are not cached
+  jz 8f
   ibtc_index
   mov %ecx, IBTC_OFF(REG_BASE, FULLREG(dx), ADDR_SIZE_BYTES)
   mov FULLREG(ax), (IBTC_OFF + ADDR_SIZE_BYTES)(REG_BASE, FULLREG(dx), ADDR_SIZE_BYTES)
@@ -274,25 +273,25 @@ defsymbl(x86_indirect_branch_dual)
   ibtc_branch fnm(block_lookup_address_thumb)
 
 
-# Enter mutable GBA VRAM through the interpreter. The generated VRAM stub puts
+# Run code outside the BIOS, RAM and ROM in the interpreter. Its entry puts
 # the exact guest PC in eax and jumps here without adding another host return
 # address, so return_to_main keeps the normal stack discipline.
-defsymbl(execute_vram_arm)
+defsymbl(execute_uncached_arm)
   sub $ADDR_SIZE_BYTES, STACK_REG     # entered by jmp: fake the return slot lookup_pc/return_to_main pop
   mov %eax, REG_PC(REG_BASE)
   collapse_flags
   andl $~0x20, REG_CPSR(REG_BASE)
-  jmp execute_vram_common
+  jmp execute_uncached_common
 
-defsymbl(execute_vram_thumb)
+defsymbl(execute_uncached_thumb)
   sub $ADDR_SIZE_BYTES, STACK_REG     # entered by jmp: fake the return slot lookup_pc/return_to_main pop
   mov %eax, REG_PC(REG_BASE)
   collapse_flags
   orl $0x20, REG_CPSR(REG_BASE)
 
-execute_vram_common:
+execute_uncached_common:
   mov REG_CYCLES, CARG1_REG
-  CALL_FUNC(execute_arm_vram)
+  CALL_FUNC(execute_arm_uncached)
 
   test %eax, %eax
   js return_to_main

@@ -34,14 +34,14 @@ u32 a64_update_gba(u32 pc);
 void a64_indirect_branch_arm(u32 address);
 void a64_indirect_branch_thumb(u32 address);
 void a64_indirect_branch_dual(u32 address);
-void execute_vram_arm(u32 address);
-void execute_vram_thumb(u32 address);
+void execute_uncached_arm(u32 address);
+void execute_uncached_thumb(u32 address);
 
-/* Cache only the dispatch stub, never the mutable VRAM instructions. */
-#define HAVE_VRAM_INTERPRETER
-#define generate_vram_interpreter(type)                                      \
+/* Code in VRAM and where there is no memory is not translated: its entry only
+ * branches to the interpreter, which runs until there are blocks again. */
+#define generate_uncached_entry(type)                                         \
   generate_load_imm(reg_a0, pc);                                              \
-  aa64_emit_branch(aa64_br_offset(execute_vram_##type));
+  aa64_emit_branch(aa64_br_offset(execute_uncached_##type));
 
 u32 execute_read_cpsr();
 u32 execute_read_spsr();

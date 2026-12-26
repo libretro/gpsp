@@ -501,8 +501,7 @@ static const u32 code_load_pc[] = {
    0xe5881000, 0xeafffffe, 0x00d40800,
 };
 
-/* A jump past 0x0FFFFFFF stays in the memory map (interpreter only: the
- * dynarecs have no block for such an address).
+/* A jump past 0x0FFFFFFF stays in the memory map.
  *
  *   mov r8, #0x02000000
  *   adr r0, hi;  orr r0, r0, #0x18000000;  bx r0
@@ -515,8 +514,7 @@ static const u32 code_high_pc[] = {
 };
 
 /* A program that jumps to a region without memory runs from the ROM page
- * that its address gives. Doing that many times in a frame ends (interpreter
- * only, as above).
+ * that its address gives. Doing that many times in a frame ends.
  *
  *   mov r8, #0x02000000;  mov r2, #0;  adr r0, t
  * t: add r2, r2, #1;  cmp r2, #0x800
@@ -585,8 +583,8 @@ static const struct cpu_case cases[] = {
    CASE("multiplayer mode through RCNT", code_rcnt_multi, 4, 0,
          0x2000, 0x2008),
    CASE("unaligned load into the PC", code_load_pc,   4, 0, 1, 0),
-   CASE("jump past the memory map",   code_high_pc,   4, 3, 1, 0),
-   CASE("jumps to where there is no memory", code_no_memory, 8, 3, 0x800, 0),
+   CASE("jump past the memory map",   code_high_pc,   4, 0, 1, 0),
+   CASE("jumps to where there is no memory", code_no_memory, 8, 0, 0x800, 0),
    CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
    CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
    CASE("flags over a branch and an interrupt, ARM",

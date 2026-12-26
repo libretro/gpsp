@@ -43,13 +43,14 @@ void arm_indirect_branch_arm(u32 address);
 void arm_indirect_branch_thumb(u32 address);
 void arm_indirect_branch_dual_arm(u32 address);
 void arm_indirect_branch_dual_thumb(u32 address);
-void execute_vram_arm(u32 address);
-void execute_vram_thumb(u32 address);
+void execute_uncached_arm(u32 address);
+void execute_uncached_thumb(u32 address);
 
-#define HAVE_VRAM_INTERPRETER
-#define generate_vram_interpreter(type)                                      \
+/* Code in VRAM and where there is no memory is not translated: its entry only
+ * branches to the interpreter, which runs until there are blocks again. */
+#define generate_uncached_entry(type)                                         \
   arm_load_imm_32bit(reg_a0, pc);                                             \
-  arm_load_imm_32bit(reg_a1, (u32)execute_vram_##type);                         \
+  arm_load_imm_32bit(reg_a1, (u32)execute_uncached_##type);                   \
   ARM_BX(0, reg_a1);
 
 void execute_store_cpsr(u32 new_cpsr);

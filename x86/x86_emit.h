@@ -27,16 +27,15 @@ u32 x86_update_gba(u32 pc);
 void x86_indirect_branch_arm(u32 address);
 void x86_indirect_branch_thumb(u32 address);
 void x86_indirect_branch_dual(u32 address);
-void execute_vram_arm(u32 address);
-void execute_vram_thumb(u32 address);
+void execute_uncached_arm(u32 address);
+void execute_uncached_thumb(u32 address);
 
-/* VRAM is mutable code. Cache only a tiny dispatch stub and interpret until
- * execution leaves VRAM, matching the ARM dynarec path. */
-#define HAVE_VRAM_INTERPRETER
-#define generate_vram_interpreter(type)                                      \
+/* Code in VRAM and where there is no memory is not translated: its entry only
+ * branches to the interpreter, which runs until there are blocks again. */
+#define generate_uncached_entry(type)                                         \
   generate_load_imm(a0, pc);                                                  \
   x86_emit_jmp_offset(x86_relative_offset(translation_ptr,                    \
-   execute_vram_##type, 4));
+   execute_uncached_##type, 4));
 
 void function_cc execute_store_cpsr(u32 new_cpsr, u32 store_mask);
 

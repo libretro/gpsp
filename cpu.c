@@ -555,7 +555,7 @@ static const u8 gba_header_logo[156] = {
  * previous one and has no lower bits to clear nothing else has to be done.
  *
  * The map only covers 0x00000000-0x0FFFFFFF: what is past that mirrors it. Code
- * that runs from VRAM for the dynarec ends when it leaves VRAM. */
+ * that runs here for the dynarec ends when it gets to where that has blocks. */
 #define pc_moved(mask)                                                        \
   (((pc ^ pc_base) & (0xFFFF8000 | (mask))) != 0)                             \
 
@@ -564,8 +564,8 @@ static const u8 gba_header_logo[156] = {
   {                                                                           \
     if((pc ^ pc_base) >> 15)                                                  \
     {                                                                         \
-      if(((pc >> 24) ^ 0x06) & vram_mask)                                     \
-        goto leave_vram;                                                      \
+      if(pc_has_blocks(pc) & uncached_mask)                                   \
+        goto leave_uncached;                                                  \
       pc_base = pc & 0xFFFF8000;                                              \
       pc_address_block = memory_map_read[(pc >> 15) & 0x1FFF];                \
       touch_gamepak_page(pc >> 15);                                           \
@@ -1661,7 +1661,7 @@ u16 io_registers[512];
 #define cond_ge()  ((s32)(n_value ^ v_value) >= 0)
 #define cond_gt()  (z_value != 0 && cond_ge())
 
-static u32 execute_arm_internal(u32 cycles, const bool vram_only)
+static u32 execute_arm_internal(u32 cycles, const bool uncached_only)
 {
   /* The flags: Z is set if z_value is 0, N and V are the upper bits of n_value
    * and v_value. The upper bits of the CPSR have the flags only after
@@ -1671,10 +1671,10 @@ static u32 execute_arm_internal(u32 cycles, const bool vram_only)
   const u32 cheat_hook = cheat_master_hook;
   const u32 idle_loop = idle_loop_target_pc;
   /* (A mask, as with a condition the compiler makes a second loop for it) */
-  const u32 vram_mask = vram_only ? 0xFF : 0;
+  const u32 uncached_mask = uncached_only ? 1 : 0;
   /* The 32KB block where the PC is, and its memory. It starts as one that is
    * always there. */
-  u32 pc, pc_base = vram_only ? 0x06000000 : 0;
+  u32 pc, pc_base = uncached_only ? 0x06000000 : 0;
   const u8 *pc_address_block = memory_map_read[pc_base >> 15];
   u32 update_ret, cpu_alert;
 
@@ -3574,7 +3574,7 @@ thumb_cycles:
     cycles_remaining = cycles_to_run(update_ret);
     continue;
 
-leave_vram:
+leave_uncached:
     collapse_flags();
     if(cycles_remaining > 0)
        return cycles_remaining;
@@ -3613,14 +3613,15 @@ void execute_arm(u32 cycles)
   execute_arm_internal(cycles, false);
 }
 
-u32 function_cc execute_arm_vram(u32 cycles)
+u32 function_cc execute_arm_uncached(u32 cycles)
 {
-  /* VRAM instructions are never cached. This also covers code rewritten by
-   * scalar stores, store-multiple instructions, DMA and mirrored addresses. */
+  /* Code in VRAM is never cached, which covers what is rewritten by stores, DMA
+   * and mirrored addresses. Neither is what a program finds in the palette, OAM,
+   * the I/O registers or where there is no memory. */
   u32 result;
   if ((s32)cycles <= 0) {
     result = update_gba(cycles);
-    if (!completed_frame(result) && (reg[REG_PC] >> 24) == 0x06)
+    if (!completed_frame(result) && !pc_has_blocks(reg[REG_PC]))
       result = execute_arm_internal(cycles_to_run(result), true);
   } else {
     result = execute_arm_internal(cycles, true);

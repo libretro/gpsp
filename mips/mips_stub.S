@@ -323,9 +323,7 @@ return_to_main:
   cfncall \target, \targetid
   restore_registers
   lw $5, REG_SAVE($16)
-  addiu $1, $2, 1
-  sltiu $1, $1, 2                 # failed lookups and bad targets
-  bne $1, $0, 8f                  # are not cached
+  beq $2, $0, 8f                  # failed lookups are not cached
   nop
   ibtc_entry_addr
   sw $5, IBTC_OFF($6)
@@ -370,27 +368,27 @@ defsymbl(mips_indirect_branch_dual)
   ibtc_branch block_lookup_address_thumb, 2
 
 
-# Enter mutable GBA VRAM through the interpreter. The generated VRAM stub puts
+# Run code outside the BIOS, RAM and ROM in the interpreter. Its entry puts
 # the exact guest PC in $4 and jumps here. Guest registers are saved to reg[]
 # before C runs and lookup_pc reloads them when returning to translated code.
-defsymbl(execute_vram_arm)
+defsymbl(execute_uncached_arm)
   sw $4, REG_PC($16)
   collapse_flags                  # full CPSR remains in $2
   addiu $1, $zero, -33            # ~(1 << 5)
   and $2, $2, $1                  # force ARM mode
-  b execute_vram_common
+  b execute_uncached_common
   sw $2, REG_CPSR($16)
 
-defsymbl(execute_vram_thumb)
+defsymbl(execute_uncached_thumb)
   sw $4, REG_PC($16)
   collapse_flags                  # full CPSR remains in $2
   ori $2, $2, 0x20               # force Thumb mode
   sw $2, REG_CPSR($16)
 
-execute_vram_common:
+execute_uncached_common:
   save_registers
   move $4, reg_cycles
-  cfncall execute_arm_vram, 10
+  cfncall execute_arm_uncached, 10
 
   bltz $2, return_to_main
   and reg_cycles, $2, 0x7FFF      # delay slot; harmless on frame exit
@@ -735,7 +733,7 @@ fnptrs:
   .long execute_store_cpsr_body        # 7
   .long process_cheats                 # 8
   .long check_and_raise_interrupts     # 9
-  .long execute_arm_vram               # 10
+  .long execute_arm_uncached               # 10
   .long execute_arm_block_user         # 11
   .long transfer_stack_block           # 12
 defobj(ibtc_table)
