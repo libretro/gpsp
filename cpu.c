@@ -552,22 +552,35 @@ static const u8 gba_header_logo[156] = {
    (c_flag << 29) | ((v_value >> 31) << 28) | (reg[REG_CPSR] & 0xFF)          \
 
 /* pc is the address of the instruction. When it is in the same 32KB as the
- * previous one and has no lower bits to clear nothing else has to be done.
+ * previous one and has no lower bits to clear nothing else has to be done. In a
+ * block that has the cheat hook or the idle loop pc_base has the upper bit
+ * inverted: the PC is never the same as the previous one then, and is compared
+ * with them.
+ *
+ * reg[REG_PC] only has the PC where something reads it: the instructions that
+ * have it as an operand, memory accesses that are not plain, and update_gba.
  *
  * The map only covers 0x00000000-0x0FFFFFFF: what is past that mirrors it. Code
  * that runs here for the dynarec ends when it gets to where that has blocks. */
 #define pc_moved(mask)                                                        \
   (((pc ^ pc_base) & (0xFFFF8000 | (mask))) != 0)                             \
 
+#define pc_in_block(address)                                                  \
+  (((pc ^ (address)) >> 15) == 0)                                             \
+
 #define check_pc_region(mask)                                                 \
   if(pc_moved(mask))                                                          \
   {                                                                           \
-    if((pc ^ pc_base) >> 15)                                                  \
+    if(!pc_in_block(pc_block))                                                \
     {                                                                         \
       if(pc_has_blocks(pc) & uncached_mask)                                   \
         goto leave_uncached;                                                  \
-      pc_base = pc & 0xFFFF8000;                                              \
+      pc_block = pc_base = pc & 0xFFFF8000;                                   \
+      if(pc_in_block(cheat_hook) || pc_in_block(idle_loop))                   \
+        pc_base ^= 0x80000000;                                                \
       pc_address_block = memory_map_read[(pc >> 15) & 0x1FFF];                \
+      fetch_seq = ws_cyc_seq[(pc >> 24) & 0xF];                               \
+      fetch_nseq = ws_cyc_nseq[(pc >> 24) & 0xF];                             \
       touch_gamepak_page(pc >> 15);                                           \
                                                                               \
       /* The I/O registers are not a page: like the other regions without     \
@@ -577,15 +590,37 @@ static const u8 gba_header_logo[156] = {
     }                                                                         \
     pc &= ~(mask);                                                            \
     reg[REG_PC] = pc;                                                         \
+                                                                              \
+    /* Process cheats if we are about to execute the cheat hook */            \
+    if(pc == cheat_hook)                                                      \
+      process_cheats();                                                       \
   }                                                                           \
 
-/* Sets the PC to an offset from the instruction */
+/* The time to fetch the instruction at the PC, which is now the next one. After
+ * a branch it is a non sequential and a sequential fetch. */
+#define fetch_cycles(mask, wide, branch)                                      \
+  if(pc_moved(mask))                                                          \
+  {                                                                           \
+    if(branch)                                                                \
+      cycles_remaining -= ws_cyc_nseq[(pc >> 24) & 0xF][wide];                \
+    cycles_remaining -= ws_cyc_seq[(pc >> 24) & 0xF][wide];                   \
+    if(pc == idle_loop && cycles_remaining > 0)                               \
+      cycles_remaining = 0;                                                   \
+  }                                                                           \
+  else                                                                        \
+  {                                                                           \
+    if(branch)                                                                \
+      cycles_remaining -= fetch_nseq[wide];                                   \
+    cycles_remaining -= fetch_seq[wide];                                      \
+  }                                                                           \
+
+/* Stores the PC, at an offset from the instruction */
 #define set_pc(offset)                                                        \
   reg[REG_PC] = pc + (offset)                                                 \
 
 /* An instruction ends with a goto to arm_next or thumb_next if it did not
- * write the PC, which is then the next one. The rest end at arm_done or
- * thumb_done, which read it back: that is what the host would wait for. */
+ * write the PC, or to arm_branch or thumb_branch with the target in pc. The rest
+ * end at arm_done or thumb_done, which read it back. */
 #define arm_end_unless_pc(rd)                                                 \
   if(rd != REG_PC)                                                            \
     goto arm_next                                                             \
@@ -597,10 +632,7 @@ static const u8 gba_header_logo[156] = {
   goto arm_next                                                               \
 
 #define arm_next_instruction()                                                \
-{                                                                             \
-  set_pc(4);                                                                  \
-  goto arm_next;                                                              \
-}                                                                             \
+  goto arm_next                                                               \
 
 /* It should be okay to still generate result flags, spsr will overwrite them.
  * This is pretty infrequent (returning from interrupt handlers, et al) so
@@ -639,9 +671,17 @@ static const u8 gba_header_logo[156] = {
       goto arm_done;                                                          \
 }                                                                             \
 
+/* TSTP, CMPP...: see cpu_threaded.c. These do not write the PC. */
+#define arm_spsr_restore_check_test()                                         \
+  if(rd == REG_PC)                                                            \
+  {                                                                           \
+    set_pc(4);                                                                \
+    arm_spsr_restore()                                                        \
+      goto arm_done;                                                          \
+}                                                                             \
+
 /* Shifted by a register, the instruction reads the PC (as Rn or Rm) as its
-   address + 12 rather than + 8: the PC goes 4 further until the result is
-   computed (arm_data_proc_pc_done). */
+   address + 12 rather than + 8. */
 #define arm_data_proc_flags_reg()                                             \
   arm_decode_data_proc_reg(opcode);                                           \
   if(opcode & 0x10)                                                           \
@@ -653,12 +693,6 @@ static const u8 gba_header_logo[156] = {
   if(opcode & 0x10)                                                           \
     set_pc(12);                                                               \
   calculate_reg_sh()                                                          \
-
-#define arm_data_proc_pc_done_reg()                                           \
-  set_pc(4)                                                                   \
-
-#define arm_data_proc_pc_done_imm()                                           \
-  set_pc(4)                                                                   \
 
 #define arm_data_proc_flags_imm()                                             \
   arm_decode_data_proc_imm(opcode)                                            \
@@ -673,7 +707,6 @@ static const u8 gba_header_logo[156] = {
   set_pc(8);                                                                  \
   arm_data_proc_##type();                                                     \
   dest = expr;                                                                \
-  arm_data_proc_pc_done_##type();                                             \
   reg[rd] = dest;                                                             \
   arm_end_unless_pc(rd);                                                      \
 }                                                                             \
@@ -688,7 +721,6 @@ static const u8 gba_header_logo[156] = {
   arm_data_proc_flags_##type();                                               \
   dest = expr;                                                                \
   calculate_flags_logic(dest);                                                \
-  arm_data_proc_pc_done_##type();                                             \
   reg[rd] = dest;                                                             \
   arm_spsr_restore_check();                                                   \
   goto arm_next;                                                              \
@@ -705,7 +737,6 @@ static const u8 gba_header_logo[156] = {
   dest += _sc;                                                                \
   c_flag |= (dest < _sc);                                                     \
   calculate_flags_add(dest, _sa, _sb);                                        \
-  arm_data_proc_pc_done_##type();                                             \
   reg[rd] = dest;                                                             \
   arm_spsr_restore_check();                                                   \
   goto arm_next;                                                              \
@@ -719,7 +750,6 @@ static const u8 gba_header_logo[156] = {
   flags_vars(src_a, src_b);                                                   \
   dest = _sa + (~(_sb)) + _sc;                                                \
   calculate_flags_sub(dest, _sa, _sb, _sc);                                   \
-  arm_data_proc_pc_done_##type();                                             \
   reg[rd] = dest;                                                             \
   arm_spsr_restore_check();                                                   \
   goto arm_next;                                                              \
@@ -731,8 +761,7 @@ static const u8 gba_header_logo[156] = {
   arm_data_proc_flags_##type();                                               \
   dest = expr;                                                                \
   calculate_flags_logic(dest);                                                \
-  arm_data_proc_pc_done_##type();                                             \
-  arm_spsr_restore_check();  /* TSTP, CMPP...: see cpu_threaded.c */          \
+  arm_spsr_restore_check_test();                                              \
   goto arm_next;                                                              \
 }                                                                             \
 
@@ -744,8 +773,7 @@ static const u8 gba_header_logo[156] = {
   dest = _sa + _sb;                                                           \
   c_flag = (dest < _sb);                                                      \
   calculate_flags_add(dest, _sa, _sb);                                        \
-  arm_data_proc_pc_done_##type();                                             \
-  arm_spsr_restore_check();  /* TSTP, CMPP...: see cpu_threaded.c */          \
+  arm_spsr_restore_check_test();                                              \
   goto arm_next;                                                              \
 }                                                                             \
 
@@ -756,8 +784,7 @@ static const u8 gba_header_logo[156] = {
   flags_vars(src_a, src_b);                                                   \
   dest = _sa - _sb;                                                           \
   calculate_flags_sub(dest, _sa, _sb, 1);                                     \
-  arm_data_proc_pc_done_##type();                                             \
-  arm_spsr_restore_check();  /* TSTP, CMPP...: see cpu_threaded.c */          \
+  arm_spsr_restore_check_test();                                              \
   goto arm_next;                                                              \
 }                                                                             \
 
@@ -776,10 +803,10 @@ static const u8 gba_header_logo[156] = {
 #define arm_multiply(add_op, flags)                                           \
 {                                                                             \
   arm_decode_multiply();                                                      \
+  set_pc(0);                                                                  \
   dest = (reg[rm] * reg[rs]) add_op;                                          \
   arm_multiply_flags_##flags(dest);                                           \
   reg[rd] = dest;                                                             \
-  set_pc(4);                                                                  \
   goto arm_next;                                                              \
 }                                                                             \
 
@@ -790,6 +817,7 @@ static const u8 gba_header_logo[156] = {
 {                                                                             \
   u64 product;                                                                \
   arm_decode_multiply_long();                                                 \
+  set_pc(0);                                                                  \
   product = (u64)((type##64)((type##32)reg[rm]) *                             \
    (type##64)((type##32)reg[rn])) add_op;                                     \
   _sa = (u32)product;                                                         \
@@ -797,7 +825,6 @@ static const u8 gba_header_logo[156] = {
   arm_multiply_long_flags_##flags(_sa, _sb);                                  \
   reg[rdlo] = _sa;                                                            \
   reg[rdhi] = _sb;                                                            \
-  set_pc(4);                                                                  \
   goto arm_next;                                                              \
 }                                                                             \
 
@@ -868,22 +895,49 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
 #define aligned_address_mask16 0xF0000001
 #define aligned_address_mask32 0xF0000003
 
+/* Most I/O registers can be read from the memory map. These have a handler, a bit
+ * for each halfword: the write-only ones and those that have bits that do not
+ * read back, of the video (0x10-0x5E), sound (0x62-0xA6), DMA (0xB0-0xDE), and
+ * those between them that do not exist. Then 0x136, 0x142, 0x15A, 0x206, 0x20A
+ * and 0x302. What is past 0x3FF is not a mirror of the registers. */
+static const u32 io_read_handlers[16] =
+{
+  0xffffff00, 0xbefefccf, 0xffff00ec, 0xffffffff,
+  0x08000000, 0x00002002, 0x00000000, 0x00000000,
+  0x00000028, 0x00000000, 0x00000000, 0x00000000,
+  0x00000002, 0x00000000, 0x00000000, 0x00000000
+};
+
+static INLINE bool io_read_requires_handler(u32 address)
+{
+  const u32 offset = address & 0x00FFFFFF;
+  return offset >= 0x400 ||
+   ((io_read_handlers[offset >> 6] >> ((offset >> 1) & 0x1F)) & 1);
+}
+
 /* Whether a load can read the memory map: of the regions in it, reads of the
  * BIOS depend on the PC and some of the I/O registers have a handler. These two
  * are the ones that only have bit 26 or none. */
-#define load_is_mapped(address)                                               \
+#define load_is_mapped(address, pc)                                           \
   (((address) & 0xFB000000) ||                                                \
    (((address) >> 24) ? !io_read_requires_handler(address) :                  \
-                        (reg[REG_PC] < 0x4000)))                              \
+                        ((pc) < 0x4000)))                                     \
 
-/* read_open* expects the PC of the instruction, like the dynarec stubs. It is
- * advanced already here. */
+/* read_open* expects the PC of the instruction, like the dynarec stubs. (The
+ * destination can be the PC) */
 #define slow_read_memory(address, dest, type, readfn)                         \
 {                                                                             \
+  set_pc(0);                                                                  \
+  dest = (type)(readfn)(address);                                             \
+}                                                                             \
+
+/* The same in a function for block transfers, where the PC was advanced */
+#define slow_read_block(address, dest)                                        \
+{                                                                             \
   const u32 _saved_pc = reg[REG_PC];                                          \
-  type _value;                                                                \
+  u32 _value;                                                                 \
   reg[REG_PC] -= (reg[REG_CPSR] & 0x20) ? 2 : 4;                              \
-  _value = (type)(readfn)(address);                                           \
+  _value = read_memory32(address);                                            \
   reg[REG_PC] = _saved_pc;                                                    \
   dest = _value;  /* (it can be the PC) */                                    \
 }                                                                             \
@@ -894,7 +948,7 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
   const u32 _address = addr;                                                  \
                                                                               \
   if(!(_address & aligned_address_mask##size) &&                              \
-     load_is_mapped(_address) &&                                              \
+     load_is_mapped(_address, pc) &&                                          \
      (map = memory_map_read[_address >> 15]) != NULL)                         \
   {                                                                           \
     cycles_remaining -= ws_cyc_nseq[_address >> 24][(size - 8) / 16];         \
@@ -929,7 +983,7 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
   const u8 *map;                                                              \
   const u32 _address = address;                                               \
                                                                               \
-  if(_address < 0x10000000 && load_is_mapped(_address) &&                     \
+  if(_address < 0x10000000 && load_is_mapped(_address, reg[REG_PC]) &&        \
      (map = memory_map_read[_address >> 15]) != NULL)                         \
   {                                                                           \
     cycles_remaining -= ws_cyc_seq[_address >> 24][1];                        \
@@ -943,7 +997,7 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
       cycles_remaining -= ws_cyc_seq[_address >> 24][1];                      \
       STATS_MEMORY_ACCESS(read, u32, _address >> 24);                         \
     }                                                                         \
-    slow_read_memory(_address, dest, u32, read_memory32);                     \
+    slow_read_block(_address, dest);                                          \
   }                                                                           \
 }                                                                             \
 
@@ -1001,6 +1055,12 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
 
 #define arm_access_memory_pc_preadjust_load()                                 \
 
+/* What a store does can depend on the PC, loads set it if they need it */
+#define access_memory_pc_load(offset)                                         \
+
+#define access_memory_pc_store(offset)                                        \
+  set_pc(offset)                                                              \
+
 #define arm_access_memory_pc_preadjust_store()                                \
   reg_op = reg[rd];                                                           \
   if(rd == 15)                                                                \
@@ -1019,7 +1079,7 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
   arm_access_memory_pc_preadjust_##access_type();                             \
                                                                               \
   arm_access_memory_writeback_##wb(wb_off_op);                                \
-  set_pc(4);                                                                  \
+  access_memory_pc_##access_type(4);                                          \
   access_type##_memory_##mem_type(address, access_type##_reg_op);             \
   check_alert_##access_type(arm);                                             \
   arm_end_##access_type();                                                    \
@@ -1268,6 +1328,7 @@ static u32 exec_thumb_block_store(u32 rn, u32 reg_list, u32 extra, u32 up)
   arm_decode_swap();                                                          \
   set_pc(4);                                                                  \
   load_memory_##type(reg[rn], temp);                                          \
+  set_pc(4);                                                                  \
   store_memory_##type(reg[rn], reg[rm]);                                      \
   reg[rd] = temp;                                                             \
   check_alert_store(arm);                                                     \
@@ -1288,7 +1349,6 @@ static u32 exec_thumb_block_store(u32 rn, u32 reg_list, u32 extra, u32 up)
   c_flag |= (dest < _sc);                                                     \
   calculate_flags_add(dest, _sa, _sb);                                        \
   reg[dest_reg] = dest;                                                       \
-  set_pc(2);                                                                  \
   goto thumb_next;                                                            \
 }                                                                             \
 
@@ -1297,7 +1357,6 @@ static u32 exec_thumb_block_store(u32 rn, u32 reg_list, u32 extra, u32 up)
   thumb_decode_##type();                                                      \
   dest = (src_a) + (src_b);                                                   \
   reg[dest_reg] = dest;                                                       \
-  set_pc(2);                                                                  \
   goto thumb_next;                                                            \
 }                                                                             \
 
@@ -1310,7 +1369,6 @@ static u32 exec_thumb_block_store(u32 rn, u32 reg_list, u32 extra, u32 up)
   dest = _sa + (~_sb) + _sc;                                                  \
   calculate_flags_sub(dest, _sa, _sb, _sc);                                   \
   reg[dest_reg] = dest;                                                       \
-  set_pc(2);                                                                  \
   goto thumb_next;                                                            \
 }                                                                             \
 
@@ -1322,7 +1380,6 @@ static u32 exec_thumb_block_store(u32 rn, u32 reg_list, u32 extra, u32 up)
   dest = expr;                                                                \
   calculate_flags_logic(dest);                                                \
   reg[dest_reg] = dest;                                                       \
-  set_pc(2);                                                                  \
   goto thumb_next;                                                            \
 }                                                                             \
 
@@ -1437,7 +1494,6 @@ static u32 exec_thumb_block_store(u32 rn, u32 reg_list, u32 extra, u32 up)
   thumb_shift_##op_type##_##value_type();                                     \
   calculate_flags_logic(dest);                                                \
   reg[rd] = dest;                                                             \
-  set_pc(2);                                                                  \
   goto thumb_next;                                                            \
 }                                                                             \
 
@@ -1449,7 +1505,6 @@ static u32 exec_thumb_block_store(u32 rn, u32 reg_list, u32 extra, u32 up)
   dest = _sa + _sb;                                                           \
   c_flag = (dest < _sb);                                                      \
   calculate_flags_add(dest, src_a, src_b);                                    \
-  set_pc(2);                                                                  \
   goto thumb_next;                                                            \
 }                                                                             \
 
@@ -1460,7 +1515,6 @@ static u32 exec_thumb_block_store(u32 rn, u32 reg_list, u32 extra, u32 up)
   _sb = src_b;                                                                \
   dest = _sa - _sb;                                                           \
   calculate_flags_sub(dest, src_a, src_b, 1);                                 \
-  set_pc(2);                                                                  \
   goto thumb_next;                                                            \
 }                                                                             \
 
@@ -1469,7 +1523,6 @@ static u32 exec_thumb_block_store(u32 rn, u32 reg_list, u32 extra, u32 up)
   thumb_decode_##type();                                                      \
   dest = expr;                                                                \
   calculate_flags_logic(dest);                                                \
-  set_pc(2);                                                                  \
   goto thumb_next;                                                            \
 }                                                                             \
 
@@ -1478,7 +1531,6 @@ static u32 exec_thumb_block_store(u32 rn, u32 reg_list, u32 extra, u32 up)
   set_pc(4);                                                                  \
   thumb_decode_hireg_op();                                                    \
   dest = expr;                                                                \
-  set_pc(2);                                                                  \
   if(rd == 15)                                                                \
   {                                                                           \
     reg[REG_PC] = dest & ~0x01;                                               \
@@ -1495,7 +1547,7 @@ static u32 exec_thumb_block_store(u32 rn, u32 reg_list, u32 extra, u32 up)
 #define thumb_access_memory(access_type, op_type, address, reg_op,            \
  mem_type)                                                                    \
 {                                                                             \
-  set_pc(2);                                                                  \
+  access_memory_pc_##access_type(2);                                          \
   thumb_decode_##op_type();                                                   \
   access_type##_memory_##mem_type(address, reg_op);                           \
   check_alert_##access_type(thumb);                                           \
@@ -1505,15 +1557,8 @@ static u32 exec_thumb_block_store(u32 rn, u32 reg_list, u32 extra, u32 up)
 #define thumb_conditional_branch(condition)                                   \
 {                                                                             \
   thumb_decode_branch_cond();                                                 \
-  if(condition)                                                               \
-  {                                                                           \
-    set_pc((br_offset * 2) + 4);                                              \
-  }                                                                           \
-  else                                                                        \
-  {                                                                           \
-    set_pc(2);                                                                \
-  }                                                                           \
-  cycles_remaining -= ws_cyc_nseq[(reg[REG_PC] >> 24) & 0xF][0];              \
+  pc += (condition) ? (u32)(br_offset * 2) + 4 : 2;                           \
+  goto thumb_branch;                                                          \
 }                                                                             \
 
 /* When a mode change occurs from non-FIQ to non-FIQ retire the current
@@ -1677,10 +1722,11 @@ static u32 execute_arm_internal(u32 cycles, const bool uncached_only)
   const u32 idle_loop = idle_loop_target_pc;
   /* (A mask, as with a condition the compiler makes a second loop for it) */
   const u32 uncached_mask = uncached_only ? 1 : 0;
-  /* The 32KB block where the PC is, and its memory. It starts as one that is
-   * always there. */
-  u32 pc, pc_base = uncached_only ? 0x06000000 : 0;
-  const u8 *pc_address_block = memory_map_read[pc_base >> 15];
+  /* The 32KB block where the PC is, its memory and its wait states. It starts as
+   * one where the PC is not. */
+  u32 pc, pc_block = ~reg[REG_PC], pc_base = pc_block;
+  const u8 *pc_address_block = NULL;
+  const u8 *fetch_seq = ws_cyc_seq[0], *fetch_nseq = ws_cyc_nseq[0];
   u32 update_ret, cpu_alert;
 
   /* The instruction, its operands and temporary values */
@@ -1714,10 +1760,6 @@ arm_loop:
     do
     {
        check_pc_region(0x03);
-
-       /* Process cheats if we are about to execute the cheat hook */
-       if(pc == cheat_hook)
-          process_cheats();
 
        /* Execute ARM instruction */
        using_instruction(arm);
@@ -1920,6 +1962,10 @@ arm_loop:
              {
                 switch((opcode >> 5) & 0x03)
                 {
+                   case 0:
+                      /* Reserved: it stays here */
+                      goto arm_cycles;
+
                    case 1:
                       /* LDRH rd, [rn], -imm */
                       arm_access_memory(load, no_op, half_imm, u16, yes, - offset);
@@ -1961,6 +2007,10 @@ arm_loop:
              {
                 switch((opcode >> 5) & 0x03)
                 {
+                   case 0:
+                      /* Reserved: it stays here */
+                      goto arm_cycles;
+
                    case 1:
                       /* LDRH rd, [rn], -imm */
                       arm_access_memory(load, no_op, half_imm, u16, yes, - offset);
@@ -2226,6 +2276,10 @@ arm_loop:
              {
                 switch((opcode >> 5) & 0x03)
                 {
+                   case 0:
+                      /* Reserved: it stays here */
+                      goto arm_cycles;
+
                    case 1:
                       /* LDRH rd, [rn - rm] */
                       arm_access_memory(load, - reg[rm], half_reg, u16, no, no_op);
@@ -2269,11 +2323,8 @@ arm_loop:
                       reg[REG_CPSR] |= 0x20;
                       goto thumb_loop;
                    }
-                   else
-                   {
-                      reg[REG_PC] = src;
-                   }
-                   cycles_remaining -= ws_cyc_nseq[(reg[REG_PC] >> 24) & 0xF][1];
+                   pc = src;
+                   goto arm_branch;
                 }
                 else
                 {
@@ -2288,6 +2339,10 @@ arm_loop:
              {
                 switch((opcode >> 5) & 0x03)
                 {
+                   case 0:
+                      /* Reserved: it stays here */
+                      goto arm_cycles;
+
                    case 1:
                       /* LDRH rd, [rn - rm]! */
                       arm_access_memory(load, - reg[rm], half_reg, u16, yes, no_op);
@@ -2337,6 +2392,10 @@ arm_loop:
              {
                 switch((opcode >> 5) & 0x03)
                 {
+                   case 0:
+                      /* Reserved: it stays here */
+                      goto arm_cycles;
+
                    case 1:
                       /* LDRH rd, [rn - imm] */
                       arm_access_memory(load, - offset, half_imm, u16, no, no_op);
@@ -2378,6 +2437,10 @@ arm_loop:
              {
                 switch((opcode >> 5) & 0x03)
                 {
+                   case 0:
+                      /* Reserved: it stays here */
+                      goto arm_cycles;
+
                    case 1:
                       /* LDRH rd, [rn - imm]! */
                       arm_access_memory(load, - offset, half_imm, u16, yes, no_op);
@@ -2419,6 +2482,10 @@ arm_loop:
              {
                 switch((opcode >> 5) & 0x03)
                 {
+                   case 0:
+                      /* Reserved: it stays here */
+                      goto arm_cycles;
+
                    case 1:
                       /* LDRH rd, [rn + rm] */
                       arm_access_memory(load, + reg[rm], half_reg, u16, no, no_op);
@@ -2460,6 +2527,10 @@ arm_loop:
              {
                 switch((opcode >> 5) & 0x03)
                 {
+                   case 0:
+                      /* Reserved: it stays here */
+                      goto arm_cycles;
+
                    case 1:
                       /* LDRH rd, [rn + rm]! */
                       arm_access_memory(load, + reg[rm], half_reg, u16, yes, no_op);
@@ -2501,6 +2572,10 @@ arm_loop:
              {
                 switch((opcode >> 5) & 0x03)
                 {
+                   case 0:
+                      /* Reserved: it stays here */
+                      goto arm_cycles;
+
                    case 1:
                       /* LDRH rd, [rn + imm] */
                       arm_access_memory(load, + offset, half_imm, u16, no, no_op);
@@ -2542,6 +2617,10 @@ arm_loop:
              {
                 switch((opcode >> 5) & 0x03)
                 {
+                   case 0:
+                      /* Reserved: it stays here */
+                      goto arm_cycles;
+
                    case 1:
                       /* LDRH rd, [rn + imm]! */
                       arm_access_memory(load, + offset, half_imm, u16, yes, no_op);
@@ -3040,6 +3119,7 @@ arm_loop:
           /* STM and LDM: DA, IA, DB and IB, with or without writeback */
           case_16(0x80):
           case_16(0x90):
+             set_pc(0);
              if(opcode & 0x00100000)
              {
                 temp = exec_arm_block_load(opcode);
@@ -3059,19 +3139,15 @@ arm_loop:
           case_16(0xA0):
              /* B offset */
              arm_decode_branch();
-             set_pc(br_offset + 8);
-             cycles_remaining -= ws_cyc_nseq[(reg[REG_PC] >> 24) & 0xF][1];
-             break;
+             pc += br_offset + 8;
+             goto arm_branch;
 
           case_16(0xB0):
              /* BL offset */
              arm_decode_branch();
              reg[REG_LR] = pc + 4;
-             set_pc(br_offset + 8);
-             cycles_remaining -= ws_cyc_nseq[(reg[REG_PC] >> 24) & 0xF][1];
-             break;
-
-          /* (0xC0 to 0xEF are coprocessor instructions, reserved on GBA) */
+             pc += br_offset + 8;
+             goto arm_branch;
 
           case_16(0xF0):
             collapse_flags();
@@ -3083,23 +3159,29 @@ arm_loop:
             reg[REG_CPSR] = (reg[REG_CPSR] & ~0x3F) | 0x13 | 0x80;
             set_cpu_mode(MODE_SUPERVISOR);
             break;
+
+          default:
+             /* Coprocessor instructions, reserved on GBA: it stays here */
+             goto arm_cycles;
        }
 
 arm_done:
        pc = reg[REG_PC];
        goto arm_cycles;
 
+arm_branch:
+       fetch_cycles(0x03, 1, true);
+       continue;
+
 arm_next:
        pc += 4;
 
 arm_cycles:
-       cycles_remaining -= ws_cyc_seq[(pc >> 24) & 0xF][1];
-
-       if(pc == idle_loop && cycles_remaining > 0)
-          cycles_remaining = 0;
+       fetch_cycles(0x03, 1, false);
 
     } while(cycles_remaining > 0);
 
+    reg[REG_PC] = pc;
     collapse_flags();
     update_ret = update_gba(cycles_remaining);
     if (completed_frame(update_ret))
@@ -3113,10 +3195,6 @@ thumb_loop:
     do
     {
        check_pc_region(0x01);
-
-       /* Process cheats if we are about to execute the cheat hook */
-       if(pc == cheat_hook)
-          process_cheats();
 
        /* Execute THUMB instruction */
        using_instruction(thumb);
@@ -3300,10 +3378,9 @@ thumb_loop:
                 _sa = reg[rd];
                 _sb = reg[rs];
                 dest = _sa - _sb;
-                set_pc(2);
                 calculate_flags_sub(dest, _sa, _sb, 1);
              }
-             break;
+             goto thumb_next;
 
           case 0x46:
              /* MOV rd, rs */
@@ -3451,6 +3528,7 @@ thumb_loop:
 
           case 0xB4:  /* PUSH rlist */
           case 0xB5:  /* PUSH rlist, lr */
+             set_pc(0);
              temp = exec_thumb_block_store(REG_SP, opcode & 0xFF,
               opcode & 0x100, 0);
              cpu_alert = temp & 0xFF;
@@ -3460,12 +3538,14 @@ thumb_loop:
 
           case 0xBC:  /* POP rlist */
           case 0xBD:  /* POP rlist, pc */
+             set_pc(0);
              temp = exec_thumb_block_load(REG_SP, opcode & 0xFF,
               opcode & 0x100);
              cycles_remaining -= temp >> 8;
              break;
 
           case_8(0xC0):    /* STMIA r0..7!, rlist */
+             set_pc(0);
              temp = exec_thumb_block_store((opcode >> 8) & 7, opcode & 0xFF,
               0, 1);
              cpu_alert = temp & 0xFF;
@@ -3474,6 +3554,7 @@ thumb_loop:
              break;
 
           case_8(0xC8):    /* LDMIA r0..7!, rlist */
+             set_pc(0);
              temp = exec_thumb_block_load((opcode >> 8) & 7, opcode & 0xFF, 0);
              cycles_remaining -= temp >> 8;
              break;
@@ -3537,41 +3618,44 @@ thumb_loop:
              /* B label */
              thumb_decode_branch();
              br_offset = ((s32)(offset << 21) >> 20) + 4;
-             set_pc(br_offset);
-             cycles_remaining -= ws_cyc_nseq[(reg[REG_PC] >> 24) & 0xF][0];
-             break;
+             pc += br_offset;
+             goto thumb_branch;
 
           case_8(0xF0):
              /* (low word) BL label */
              thumb_decode_branch();
              reg[REG_LR] = pc + 4 + ((s32)(offset << 21) >> 9);
-             set_pc(2);
-             break;
+             goto thumb_next;
 
           case_8(0xF8):
              /* (high word) BL label */
              thumb_decode_branch();
              temp = (pc + 2) | 0x01;
-             reg[REG_PC] = reg[REG_LR] + (offset * 2);
+             pc = reg[REG_LR] + (offset * 2);
              reg[REG_LR] = temp;
-             cycles_remaining -= ws_cyc_nseq[(reg[REG_PC] >> 24) & 0xF][0];
-             break;
+             goto thumb_branch;
+
+          default:
+             /* Reserved: it stays here */
+             goto thumb_cycles;
        }
 
        pc = reg[REG_PC];
        goto thumb_cycles;
 
+thumb_branch:
+       fetch_cycles(0x01, 0, true);
+       continue;
+
 thumb_next:
        pc += 2;
 
 thumb_cycles:
-       cycles_remaining -= ws_cyc_seq[(pc >> 24) & 0xF][0];
-
-       if(pc == idle_loop && cycles_remaining > 0)
-          cycles_remaining = 0;
+       fetch_cycles(0x01, 0, false);
 
     } while(cycles_remaining > 0);
 
+    reg[REG_PC] = pc;
     collapse_flags();
     update_ret = update_gba(cycles_remaining);
     if (completed_frame(update_ret))
@@ -3580,6 +3664,7 @@ thumb_cycles:
     continue;
 
 leave_uncached:
+    reg[REG_PC] = pc;
     collapse_flags();
     if(cycles_remaining > 0)
        return cycles_remaining;
