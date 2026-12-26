@@ -35,7 +35,7 @@ typedef u32 cpu_mode_type;
 #define MODE_SUPERVISOR   0x13
 #define MODE_ABORT        0x14
 #define MODE_UNDEFINED    0x15
-#define MODE_INVALID      0x16
+#define MODE_INVALID      MODE_UNDEFINED
 
 // Discards privilege bit
 #define REG_MODE(m) (reg_mode[(m) & 0xF])

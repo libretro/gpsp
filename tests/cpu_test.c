@@ -531,6 +531,22 @@ static const u32 code_load_pc[] = {
    0xe5881000, 0xeafffffe, 0x00d40800,
 };
 
+/* The SPSR of an invalid mode, and a multiplication that overflows. The sum has
+ * the upper word 0x40000000 with the carry out of 64 bits lost.
+ *
+ *   mov r8, #0x02000000;  mov r1, #0x04;  orr r1, r1, #0xC0;  msr cpsr_c, r1
+ *   mov r2, #0x50000000;  orr r2, r2, #0x9F
+ *   msr spsr_fc, r2;  mrs r3, spsr;  str r3, [r8]
+ *   mov r1, #0x1F;  msr cpsr_c, r1
+ *   mov r1, #0x80000000;  mvn r4, #0x80000000;  mov r5, #0;  mov r6, #0x80000000
+ *   smlal r5, r6, r1, r4;  str r6, [r8, #4]
+ * 1: b 1b */
+static const u32 code_invalid_mode[] = {
+   0xe3a08402, 0xe3a01004, 0xe38110c0, 0xe121f001, 0xe3a02205, 0xe382209f,
+   0xe169f002, 0xe14f3000, 0xe5883000, 0xe3a0101f, 0xe121f001, 0xe3a01102,
+   0xe3e04102, 0xe3a05000, 0xe3a06102, 0xe0e65491, 0xe5886004, 0xeafffffe,
+};
+
 /* A jump past 0x0FFFFFFF stays in the memory map.
  *
  *   mov r8, #0x02000000
@@ -614,6 +630,8 @@ static const struct cpu_case cases[] = {
    CASE("store that enables an interrupt", code_irq_store, 6, 0, 0, 0),
    CASE("multiplayer mode through RCNT", code_rcnt_multi, 4, 0,
          0x2000, 0x2008),
+   CASE("SPSR of an invalid mode",    code_invalid_mode, 4, 0,
+         0x5000009f, 0x40000000),
    CASE("unaligned load into the PC", code_load_pc,   4, 0, 1, 0),
    CASE("jump past the memory map",   code_high_pc,   4, 0, 1, 0),
    CASE("jumps to where there is no memory", code_no_memory, 8, 0, 0x800, 0),

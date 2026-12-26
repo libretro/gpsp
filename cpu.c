@@ -782,13 +782,13 @@ static const u8 gba_header_logo[156] = {
 }                                                                             \
 
 #define arm_multiply_long_addop(type)                                         \
-  + ((type##64)((((u64)reg[rdhi]) << 32) | reg[rdlo]))                        \
+  + ((((u64)reg[rdhi]) << 32) | reg[rdlo])                                    \
 
 #define arm_multiply_long(add_op, flags, type)                                \
 {                                                                             \
-  type##64 product;                                                           \
+  u64 product;                                                                \
   arm_decode_multiply_long();                                                 \
-  product = ((type##64)((type##32)reg[rm]) *                                  \
+  product = (u64)((type##64)((type##32)reg[rm]) *                             \
    (type##64)((type##32)reg[rn])) add_op;                                     \
   _sa = (u32)product;                                                         \
   _sb = (u32)(product >> 32);                                                 \
@@ -1520,7 +1520,10 @@ static u32 exec_thumb_block_store(u32 rn, u32 reg_list, u32 extra, u32 up)
  * reg_mode[new_mode][6]. When swapping to/from FIQ retire/load reg[8]
  * through reg[14] to/from reg_mode[MODE_FIQ][0] through reg_mode[MODE_FIQ][6],
  * and load/retire the reg[8] through reg[12] the other modes share from/to
- * reg_mode[MODE_USER][0] through reg_mode[MODE_USER][4]. */
+ * reg_mode[MODE_USER][0] through reg_mode[MODE_USER][4].
+ *
+ * Modes that do not exist have the registers of the undefined mode: they need an
+ * SPSR, and there are six. */
 
 const u32 cpu_modes[16] =
 {
@@ -3692,10 +3695,16 @@ bool cpu_check_savestate(const u8 *src)
 bool cpu_read_savestate(const u8 *src)
 {
   const u8 *cpudoc = bson_find_key(src, "cpu");
-  return bson_read_int32(cpudoc, "bus-value", &reg[REG_BUS_VALUE]) &&
-         bson_read_int32_array(cpudoc, "regs", reg, REG_ARCH_COUNT) &&
-         bson_read_int32_array(cpudoc, "spsr", spsr, 6) &&
-         bson_read_int32_array(cpudoc, "regmod", (u32*)reg_mode, 7*7);
+  if (!(bson_read_int32(cpudoc, "bus-value", &reg[REG_BUS_VALUE]) &&
+        bson_read_int32_array(cpudoc, "regs", reg, REG_ARCH_COUNT) &&
+        bson_read_int32_array(cpudoc, "spsr", spsr, 6) &&
+        bson_read_int32_array(cpudoc, "regmod", (u32*)reg_mode, 7*7)))
+    return false;
+
+  /* The mode is an index. (Invalid modes had one past the last SPSR) */
+  if ((reg[CPU_MODE] & ~0x10U) > (MODE_INVALID & 0x0F))
+    reg[CPU_MODE] = MODE_INVALID;
+  return true;
 }
 
 unsigned cpu_write_savestate(u8 *dst)
