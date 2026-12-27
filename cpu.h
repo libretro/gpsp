@@ -117,6 +117,10 @@ void execute_arm(u32 cycles);
 /* Interpret mutable VRAM until execution leaves it or a frame completes.
  * Returns the same cycle-count/frame-complete encoding as update_gba(). */
 u32 function_cc execute_arm_uncached(u32 cycles);
+/* update_gba for the dynarecs. The first skips the rounds of loops that wait, the
+ * second is for a store that stops the CPU or changes when the next event is. */
+u32 function_cc update_gba_dynarec(int remaining_cycles);
+u32 function_cc update_gba_halt(int remaining_cycles);
 
 /* Whether the dynarecs translate code at an address: in the BIOS, RAM and ROM.
  * They leave the rest to execute_arm_uncached. */

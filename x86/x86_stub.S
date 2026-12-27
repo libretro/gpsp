@@ -171,7 +171,7 @@ defsymbl(x86_update_gba)
   collapse_flags                      # update cpsr, trashes ecx and edx
 
   mov REG_CYCLES, CARG1_REG           # Load remaining cycles as arg0
-  CALL_FUNC(update_gba)               # process the next event
+  CALL_FUNC(update_gba_dynarec)       # process the next event
 
   # did we just complete a frame? go back to main then
   test %eax, %eax                     # Bit 31 set, means new frame completed
@@ -375,7 +375,7 @@ write_epilogue:
 
 cpu_sleep_loop:
   mov REG_CYCLES, CARG1_REG   # Load remaining cycles as arg0
-  CALL_FUNC(update_gba)       # process the next event
+  CALL_FUNC(update_gba_halt)  # process the next event
 
   # did we just complete a frame (MSB set)? go back to main then
   test %eax, %eax

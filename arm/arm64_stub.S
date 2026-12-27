@@ -153,7 +153,7 @@ defsymbl(a64_update_gba)
   store_registers()                       // save out registers
 
   mov w0, reg_cycles                      // load remaining cycles
-  bl update_gba                           // update GBA state
+  bl update_gba_dynarec                   // update GBA state
 
   tbnz w0, #31, return_to_main            // exit if a new frame is ready
 
@@ -894,7 +894,7 @@ write_epilogue:
 
 cpu_sleep_loop:
   mov w0, reg_cycles                      // load remaining cycles
-  bl update_gba                           // update GBA until CPU isn't halted
+  bl update_gba_halt                      // update GBA until CPU isn't halted
 
   tbnz w0, #31, return_to_main            // a frame has been completed -> exit
 

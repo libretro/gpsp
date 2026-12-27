@@ -196,7 +196,7 @@ defsymbl(arm_update_gba_##name)                                              ;\
                                                                              ;\
   store_registers_##mode()                /* save out registers            */;\
   cycles_##return_op()                    /* remaining cycles in arg0      */;\
-  call_c_function(update_gba)             /* update GBA state              */;\
+  call_c_function(update_gba_dynarec)     /* update GBA state              */;\
                                                                              ;\
   cmp r0, #0                              /* check MSB for frame completion*/;\
   blt return_to_main                                                         ;\
@@ -1046,7 +1046,7 @@ write_epilogue:
   mvn r0, reg_cycles                      @ setup for update_gba
 
 cpu_sleep_loop:
-  call_c_function(update_gba)             @ update GBA until CPU isn't halted
+  call_c_function(update_gba_halt)        @ update GBA until CPU isn't halted
 
   cmp r0, #0
   blt return_to_main                      @ New frame if bit 31 is set. Exit

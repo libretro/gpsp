@@ -247,7 +247,7 @@ defsymbl(mips_update_gba)
   collapse_flags                  # update cpsr
   save_registers                  # save registers
   move $4, reg_cycles             # Remaining cycles as asg0
-  cfncall update_gba, 0           # process the next event
+  cfncall update_gba_dynarec, 0           # process the next event
 
   bltz $2, return_to_main         # Exit if a frame is complete (bit 31 is set)
 
@@ -422,7 +422,7 @@ defsymbl(write_io_epilogue)
 
 cpu_sleep_loop:
   move $4, reg_cycles             # Remaining cycles as asg0
-  cfncall update_gba, 0           # process the next event
+  cfncall update_gba_halt, 3           # process the next event
 
   bltz $2, return_to_main         # Exit if a frame is complete (bit 31 is set)
 
@@ -730,10 +730,10 @@ defobj(tmemst)
 defobj(thnjal)
   .space 960
 fnptrs:
-  .long update_gba                     # 0
+  .long update_gba_dynarec             # 0
   .long block_lookup_address_arm       # 1
   .long block_lookup_address_thumb     # 2
-  .long 0                              # 3 (unused)
+  .long update_gba_halt                # 3
   .long flush_translation_cache_ram    # 4
   .long set_cpu_mode                   # 5
   .long execute_spsr_restore_body      # 6
