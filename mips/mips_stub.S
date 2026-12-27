@@ -124,7 +124,7 @@ symbol:
 .equ SUPERVISOR_LR,       ((3 * (7 * 4)) + (6 * 4) + REGMODE_BASE)
 .equ FNPTRS_MEMOPS,       (REGMODE_BASE + 196)
 .equ FNPTRS_BASE,         (FNPTRS_MEMOPS + 960*2)
-.equ IBTC_OFF,            (FNPTRS_BASE + 12*4)
+.equ IBTC_OFF,            (FNPTRS_BASE + 13*4)
 
 #define reg_cycles        $17
 
@@ -774,6 +774,7 @@ fnptrs:
   .long execute_arm_uncached               # 10
   .long execute_arm_block_user         # 11
   .long transfer_stack_block           # 12
+  .org fnptrs + (IBTC_OFF - FNPTRS_BASE)   # an error if there are more of them
 defobj(ibtc_table)
   .space 0x2000   # 1024 entries of {key, host address}
 
