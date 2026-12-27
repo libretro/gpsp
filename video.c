@@ -246,8 +246,8 @@ static u8 obj_resolve[160];
 static u8 obj_mosaic[160];
 static u32 obj_line[RESOLVE_MARGIN + 240 + RESOLVE_MARGIN];
 static bool obj_line_ready;
-/* The part of obj_line where each priority can be, in screen coordinates */
-static s32 obj_line_left[4], obj_line_right[4];
+/* Where each priority can be in the line: a bit for every 8 pixels of the screen */
+static u32 obj_line_blocks[4];
 
 /* Active layers, back to front. Bit 2 is set for objects. */
 static u32 layer_order[8];
@@ -1424,9 +1424,11 @@ SPECIALIZE void render_obj(
 
   if (mode == RESOLVE) {
     const u32 prio = (obji.attr2 >> 10) & 0x03;
-    const s32 left = obji.obj_x - RESOLVE_MARGIN;
-    obj_line_left[prio]  = MIN(obj_line_left[prio], left);
-    obj_line_right[prio] = MAX(obj_line_right[prio], left + obj_maxw);
+    /* With mosaic, a pixel can stay for the rest of a step. */
+    const s32 left  = obji.obj_x - RESOLVE_MARGIN;
+    const s32 right = left + obj_maxw + ((attr0 & 0x1000) ? 15 : 0);
+    obj_line_blocks[prio] |= (2U << (MIN(right - 1, 239) / 8)) -
+                             (1U << (MAX(left, 0) / 8));
     obji.px_comb |= (prio << 16) | (prio << 12);
     if (obj_mode == OBJ_MOD_WINDOW)
       obji.px_comb |= RESOLVE_WINDOW;
@@ -1472,23 +1474,21 @@ SPECIALIZE void render_objs(
  * has a better priority. */
 static void mosaic_objs(u32 mosh)
 {
-  u32 held, i, x, end, next;
-  s32 left = 240, right = 0;
+  /* There are no objects out of this part, so nothing changes there. Steps count
+   * from the screen's border. */
+  u32 blocks = obj_line_blocks[0] | obj_line_blocks[1] |
+               obj_line_blocks[2] | obj_line_blocks[3];
+  u32 x = 0, end;
 
-  /* There are no objects out of this part, so nothing changes there */
-  for (i = 0; i < 4; i++) {
-    left  = MIN(left,  obj_line_left[i]);
-    right = MAX(right, obj_line_right[i]);
-  }
-  x    = MAX(left, 0);
-  end  = MIN(right, 240);
-  next = x - x % mosh;     /* Steps count from the screen's border */
+  for (; blocks && !(blocks & 1); blocks >>= 1)
+    x += 8;
+  for (end = x; blocks; blocks >>= 1)
+    end += 8;
+  x -= x % mosh;
 
   while (x < end) {
-    u32 stop;
-    next += mosh;
-    stop = MIN(next, end);
-    held = obj_line[RESOLVE_MARGIN + x];
+    const u32 stop = MIN(x + mosh, 240);
+    u32 held = obj_line[RESOLVE_MARGIN + x];
     while (++x < stop) {
       const u32 pix = obj_line[RESOLVE_MARGIN + x];
       if (!(pix & held & RESOLVE_MOSAIC) ||
@@ -1509,14 +1509,13 @@ static void resolve_objs(void)
   t_objstate state;
   u32 i;
 
-  for (i = 0; i < sizeof(obj_line) / sizeof(obj_line[0]); i++)
-    obj_line[i] = RESOLVE_EMPTY;
+  /* What is in the margins is not seen, so that does not matter. */
+  for (i = 0; i < 240; i++)
+    obj_line[RESOLVE_MARGIN + i] = RESOLVE_EMPTY;
   for (i = 0; i < 5; i++)
     next[i] = 0;
-  for (i = 0; i < 4; i++) {
-    obj_line_left[i]  = 240;
-    obj_line_right[i] = 0;
-  }
+  for (i = 0; i < 4; i++)
+    obj_line_blocks[i] = 0;
 
   read_obj_state(RESOLVE, &state);
   for (;;) {
@@ -1535,26 +1534,33 @@ static void resolve_objs(void)
     render_obj(RESOLVE, obj_num, &state, RESOLVE_MARGIN, RESOLVE_MARGIN + 240,
                obj_line, FULL_PALETTE);
   }
-  if (obj_mosaic[vcount] && (read_ioreg(REG_MOSAIC) & 0x0F00)) {
-    const u32 mosh = ((read_ioreg(REG_MOSAIC) >> 8) & 0xF) + 1;
-    mosaic_objs(mosh);
-    /* A pixel can stay past the end of its object */
-    for (i = 0; i < 4; i++)
-      obj_line_right[i] += mosh - 1;
-  }
+  if (obj_mosaic[vcount] && (read_ioreg(REG_MOSAIC) & 0x0F00))
+    mosaic_objs(((read_ioreg(REG_MOSAIC) >> 8) & 0xF) + 1);
   obj_line_ready = true;
 }
 
 /* Renders the pixels of the resolved objects that have a given priority. */
 SPECIALIZE void render_resolved_objs(const pixmode mode,
-  u32 priority, u32 x, u32 end, void *scanline, const t_palette *pal)
+  u32 priority, u32 start, u32 end, void *scanline, const t_palette *pal)
 {
-  x   = MAX((s32)x, obj_line_left[priority]);
-  end = MAX(MIN((s32)end, obj_line_right[priority]), 0);
-  for (; x < end; x++) {
-    const u32 pix = obj_line[RESOLVE_MARGIN + x];
-    if ((pix >> 16) == priority)
-      write_obj_pixel(mode, scanline, x, pix & 0x1FF, pix & 0xE00, pal);
+  u32 blocks = obj_line_blocks[priority];
+  u32 left = 0;
+
+  while (blocks) {
+    u32 right, x, last;
+    for (; !(blocks & 0xF); blocks >>= 4)
+      left += 32;
+    for (; !(blocks & 1); blocks >>= 1)
+      left += 8;
+    for (right = left; blocks & 1; blocks >>= 1)
+      right += 8;
+    last = MIN(right, end);
+    for (x = MAX(left, start); x < last; x++) {
+      const u32 pix = obj_line[RESOLVE_MARGIN + x];
+      if ((pix >> 16) == priority)
+        write_obj_pixel(mode, scanline, x, pix & 0x1FF, pix & 0xE00, pal);
+    }
+    left = right;
   }
 }
 
