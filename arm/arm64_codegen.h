@@ -77,6 +77,11 @@ typedef enum
 #define aa64_emit_str(rv, rb, offset)                                         \
   aa64_emit_inst(memi, 5, rv, rb, (0 << 22) | ((offset) << 10))               \
 
+/* Stores two registers to consecutive words */
+#define aa64_emit_stp(rv1, rv2, rb, offset)                                   \
+  aa64_emit_inst(memp, 1, rv1, rb,                                            \
+                 (0 << 22) | ((offset) << 15) | ((rv2) << 10))                \
+
 /* Loads two registers from consecutive words */
 #define aa64_emit_ldp(rv1, rv2, rb, offset)                                   \
   aa64_emit_inst(memp, 1, rv1, rb,                                            \

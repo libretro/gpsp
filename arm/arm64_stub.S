@@ -679,6 +679,45 @@ defsymbl(a64_block_load)
   ret
 .size a64_block_load, .-a64_block_load
 
+// Finds where the words of a block store go. Input:
+// w0: address (aligned)
+// Returns a pointer in x3, or 0 in w0 if that is not RAM or VRAM, or less than 16
+// words before the end of it.
+
+defsymbl(a64_block_store)
+  lsr w4, w0, #24
+  cmp w4, #3
+  b.ne 1f
+  and w3, w0, #0x7fff
+  add w4, w3, #60
+  tbnz w4, #15, 9f
+  add x4, reg_base, #(IWRAM_OFF+0x8000)
+  add x3, x4, x3
+  ret
+1:
+  cmp w4, #2
+  b.ne 2f
+  and w3, w0, #0x3ffff
+  add w4, w3, #60
+  tbnz w4, #18, 9f
+  add x4, reg_base, #EWRAM_OFF
+  add x3, x4, x3
+  ret
+2:
+  cmp w4, #6
+  b.ne 9f
+  and w3, w0, #0x1ffff
+  add w4, w3, #60
+  cmp w4, #0x18, lsl #12
+  b.hs 9f
+  add x4, reg_base, #VRAM_OFF
+  add x3, x4, x3
+  ret
+9:
+  mov w0, #0
+  ret
+.size a64_block_store, .-a64_block_store
+
 
 execute_load_builder( u8,  ldrb, 0, 0, read_memory8)
 execute_load_builder( s8, ldrsb, 0, 1, read_memory8s)

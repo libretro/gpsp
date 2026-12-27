@@ -56,6 +56,7 @@ void execute_store_spsr(u32 new_spsr, u32 store_mask);
 void execute_aligned_store32(u32 addr, u32 data);
 u32 execute_aligned_load32(u32 addr, u32 pc);
 void a64_block_load(u32 addr, u32 pc, u32 last_offset);
+void a64_block_store(u32 addr);
 
 typedef enum
 {
@@ -1462,6 +1463,60 @@ static u8 *emit_block_load(u8 *translation_ptr, u32 rn, u32 reg_list,
   return translation_ptr;
 }
 
+/* How many words to store inline: not less than two */
+static u32 block_inline_words(s32 words)
+{
+  return words >= 2 ? words : 0;
+}
+
+/* Stores the first words of a block, from the address in reg_save0 on, if
+ * a64_block_store finds that it is all in plain memory. Else this goes on after
+ * it, with code that stores them one by one, and *stored is what has to be a
+ * branch to the end of that. */
+static u8 *emit_block_store(u8 *translation_ptr, u32 reg_list, u32 words,
+  u8 **stored)
+{
+  u32 *is_other;
+  u32 i, prev = 16, offset = 0;
+
+  if (!words)
+    return translation_ptr;
+
+  aa64_emit_addi(reg_a0, reg_save0, 0);
+  generate_function_call(a64_block_store);
+  is_other = (u32*)translation_ptr;
+  aa64_emit_cbz(reg_a0, 0);
+
+  /* By pairs */
+  for (i = 0; i < 16 && words; i++) {
+    if (!((reg_list >> i) & 1))
+      continue;
+    words--;
+    if (prev == 16)
+      prev = i;
+    else {
+      aa64_emit_stp(arm_to_a64_reg[prev], arm_to_a64_reg[i], reg_temp, offset);
+      offset += 2;
+      prev = 16;
+    }
+  }
+  if (prev != 16)
+    aa64_emit_str(arm_to_a64_reg[prev], reg_temp, offset);
+
+  *stored = translation_ptr;
+  aa64_emit_branch(0);
+  *is_other |= ((u32*)translation_ptr - is_other) << 5;
+  return translation_ptr;
+}
+
+static void emit_block_stored(u8 *translation_ptr, u8 **stored)
+{
+  if (*stored)
+    aa64_emit_branch_patch((u32*)*stored,
+     (u32*)translation_ptr - (u32*)*stored);
+  *stored = NULL;
+}
+
 #define arm_block_memory_store()                                              \
   generate_load_reg_pc(reg_a1, i, 8);                                         \
   generate_function_call(execute_aligned_store32)                             \
@@ -1530,12 +1585,20 @@ static u8 *emit_block_load(u8 *translation_ptr, u32 rn, u32 reg_list,
   u32 offset = 0;                                                             \
   u32 i;                                                                      \
   aa64_emit_andi(reg_save0, reg_save0, 30, 29);  /* clear 2 LSB */            \
+  u8 *stored = NULL;                                                          \
+  u32 inline_words = block_inline_words(word_bit_count(reg_list) - 1);         \
+  translation_ptr = emit_block_store(translation_ptr, reg_list,                \
+                                     inline_words, &stored);                  \
                                                                               \
   for(i = 0; i < 16; i++)                                                     \
   {                                                                           \
     if((reg_list >> i) & 0x01)                                                \
     {                                                                         \
       cycle_count++;                                                          \
+      if(offset && offset == inline_words * 4)                                \
+      {                                                                       \
+        emit_block_stored(translation_ptr, &stored);                          \
+      }                                                                       \
       aa64_emit_addi(reg_a0, reg_save0, offset);                              \
       if(reg_list & ~((2 << i) - 1))                                          \
       {                                                                       \
@@ -1823,17 +1886,39 @@ static u8 *emit_block_load(u8 *translation_ptr, u32 rn, u32 reg_list,
 #define thumb_block_memory_end_pop_pc()                                       \
   generate_indirect_branch_cycle_update(thumb)                                \
 
+/* What is stored inline: with LR if it is in the list, and all of it then, else not
+ * the last word, which has to be checked for code */
+#define thumb_block_memory_store_list_no()                                    \
+  u32 store_list = reg_list;                                                  \
+  u32 store_words = bit_count[reg_list] - 1                                   \
+
+#define thumb_block_memory_store_list_up()                                    \
+  thumb_block_memory_store_list_no()                                          \
+
+#define thumb_block_memory_store_list_push_lr()                               \
+  u32 store_list = reg_list | (1 << REG_LR);                                  \
+  u32 store_words = bit_count[reg_list] + 1                                   \
+
 #define thumb_block_memory_regs_store(post_op, arm_base_reg)                  \
 {                                                                             \
+  thumb_block_memory_store_list_##post_op();                                  \
   u32 offset = 0;                                                             \
   u32 i;                                                                      \
   aa64_emit_andi(reg_save0, reg_save0, 30, 29);  /* clear 2 LSB */            \
+  u8 *stored = NULL;                                                          \
+  u32 inline_words = block_inline_words(store_words);                          \
+  translation_ptr = emit_block_store(translation_ptr, store_list,              \
+                                     inline_words, &stored);                  \
                                                                               \
   for(i = 0; i < 8; i++)                                                      \
   {                                                                           \
     if((reg_list >> i) & 0x01)                                                \
     {                                                                         \
       cycle_count++;                                                          \
+      if(offset && offset == inline_words * 4)                                \
+      {                                                                       \
+        emit_block_stored(translation_ptr, &stored);                          \
+      }                                                                       \
       aa64_emit_addi(reg_a0, reg_save0, offset);                              \
       if(reg_list & ~((2 << i) - 1))                                          \
       {                                                                       \
@@ -1849,6 +1934,7 @@ static u8 *emit_block_load(u8 *translation_ptr, u32 rn, u32 reg_list,
   }                                                                           \
                                                                               \
   thumb_block_memory_extra_##post_op();                                       \
+  emit_block_stored(translation_ptr, &stored);                                \
 }                                                                             \
 
 #define thumb_block_memory(access_type, pre_op, post_op, arm_base_reg)        \
