@@ -1148,6 +1148,15 @@ static INLINE u32 first_register(u32 reg_list)
 }
 #endif
 
+/* So that the general functions for blocks do not take registers from others */
+#if defined(_MSC_VER) && _MSC_VER >= 1400
+#define NO_INLINE __declspec(noinline)
+#elif defined(__GNUC__)
+#define NO_INLINE __attribute__((noinline))
+#else
+#define NO_INLINE
+#endif
+
 /* The memory of the words of a block, when they are in the same 32KB page and
  * nothing but the memory map is needed to read them. */
 static INLINE const u32 *block_load_ptr(u32 address, u32 size)
@@ -1170,7 +1179,7 @@ static INLINE u32 *block_store_ptr(u32 address, u32 size)
   return (u32 *)ram_pointer(address);
 }
 
-static u32 exec_arm_block_load(u32 opcode)
+static NO_INLINE u32 exec_arm_block_load_any(u32 opcode)
 {
   const u32 rn = (opcode >> 16) & 0x0F;
   const u32 old_cpsr = reg[REG_CPSR];
@@ -1225,7 +1234,7 @@ static u32 exec_arm_block_load(u32 opcode)
   return block_result();
 }
 
-static u32 exec_arm_block_store(u32 opcode)
+static NO_INLINE u32 exec_arm_block_store_any(u32 opcode)
 {
   const u32 rn = (opcode >> 16) & 0x0F;
   const u32 old_cpsr = reg[REG_CPSR];
@@ -1286,6 +1295,69 @@ static u32 exec_arm_block_store(u32 opcode)
   return block_result();
 }
 
+/* Most blocks are in memory that has a pointer, as the stack does, and are of the
+ * registers of the current mode. These functions only do that. There are no
+ * alerts then: only the cycles are returned, see block_result. */
+#define block_cycles(size, address)                                           \
+  (((size) / 4 * ws_cyc_seq[(address) >> 24][1]) << 8)                        \
+
+static NO_INLINE u32 exec_arm_block_load(u32 opcode)
+{
+  const u32 rn = (opcode >> 16) & 0x0F;
+  u32 reg_list = opcode & 0xFFFF;
+  const u32 size = arm_block_size(reg_list);
+  u32 address, end_address;
+  const u32 *src;
+
+  arm_block_address();
+  src = block_load_ptr(address, size);
+  if(!src || !reg_list || (opcode & 0x00400000))
+    return exec_arm_block_load_any(opcode);
+
+  /* (Loaded data takes precedence over the writeback) */
+  if(opcode & 0x00200000)
+    reg[rn] = end_address;
+  reg[REG_PC] += 4;
+
+  do
+  {
+    STATS_MEMORY_ACCESS(read, u32, address >> 24);
+    reg[first_register(reg_list)] = eswap32(*src);
+    src++;
+    reg_list &= reg_list - 1;
+  } while(reg_list);
+  return block_cycles(size, address);
+}
+
+static NO_INLINE u32 exec_arm_block_store(u32 opcode)
+{
+  const u32 rn = (opcode >> 16) & 0x0F;
+  u32 reg_list = opcode & 0xFFFF;
+  const u32 size = arm_block_size(reg_list);
+  u32 address, end_address;
+  u32 *dest;
+
+  arm_block_address();
+  dest = block_store_ptr(address, size);
+  if(!dest || !reg_list || (opcode & 0x00408000))
+    return exec_arm_block_store_any(opcode);
+
+  /* The base register is only stored as it was if it is the first one. */
+  STATS_MEMORY_ACCESS(write, u32, address >> 24);
+  *dest = eswap32(reg[first_register(reg_list)]);
+  if(opcode & 0x00200000)
+    reg[rn] = end_address;
+  reg[REG_PC] += 4;
+
+  while((reg_list &= reg_list - 1) != 0)
+  {
+    STATS_MEMORY_ACCESS(write, u32, address >> 24);
+    dest++;
+    *dest = eswap32(reg[first_register(reg_list)]);
+  }
+  return block_cycles(size, address);
+}
+
 /* (see cpu.h) The memory accesses' alerts (an IRQ, SMC) are not acted on:
    these instructions are only found in exception handlers. */
 void function_cc execute_arm_block_user(u32 opcode, u32 pc)
@@ -1299,7 +1371,7 @@ void function_cc execute_arm_block_user(u32 opcode, u32 pc)
 }
 
 /* LDMIA and POP. extra is the PC, or 0. */
-static u32 exec_thumb_block_load(u32 rn, u32 reg_list, u32 extra)
+static NO_INLINE u32 exec_thumb_block_load_any(u32 rn, u32 reg_list, u32 extra)
 {
   const u32 cpu_alert = CPU_ALERT_NONE;
   s32 cycles_remaining = 0;
@@ -1348,7 +1420,7 @@ static u32 exec_thumb_block_load(u32 rn, u32 reg_list, u32 extra)
 }
 
 /* STMIA (up) and PUSH. extra is the LR, or 0. */
-static u32 exec_thumb_block_store(u32 rn, u32 reg_list, u32 extra, u32 up)
+static NO_INLINE u32 exec_thumb_block_store_any(u32 rn, u32 reg_list, u32 extra, u32 up)
 {
   /* See exec_arm_block_store */
   const bool base_first = (reg_list & ((2 << rn) - 1)) == (1U << rn);
@@ -1399,6 +1471,55 @@ static u32 exec_thumb_block_store(u32 rn, u32 reg_list, u32 extra, u32 up)
     reg[rn] = end_address;
 
   return block_result();
+}
+
+/* Those for most blocks, see exec_arm_block_load. */
+static NO_INLINE u32 exec_thumb_block_load(u32 rn, u32 reg_list, u32 extra)
+{
+  const u32 size = (bit_count[reg_list] + (extra ? 1 : 0)) * 4;
+  const u32 address = reg[rn] & ~3U;
+  const u32 *src = block_load_ptr(address, size);
+
+  if(!src || !reg_list)
+    return exec_thumb_block_load_any(rn, reg_list, extra);
+
+  reg[rn] += size;
+  reg[REG_PC] += 2;
+  do
+  {
+    STATS_MEMORY_ACCESS(read, u32, address >> 24);
+    reg[first_register(reg_list)] = eswap32(*src);
+    src++;
+    reg_list &= reg_list - 1;
+  } while(reg_list);
+  if(extra)
+    reg[REG_PC] = eswap32(*src) & ~0x01;
+  return block_cycles(size, address);
+}
+
+static NO_INLINE u32 exec_thumb_block_store(u32 rn, u32 reg_list, u32 extra, u32 up)
+{
+  const u32 size = (bit_count[reg_list] + (extra ? 1 : 0)) * 4;
+  const u32 end_address = up ? reg[rn] + size : reg[rn] - size;
+  const u32 address = (up ? reg[rn] : end_address) & ~3U;
+  u32 *dest = block_store_ptr(address, size);
+
+  if(!dest || !reg_list)
+    return exec_thumb_block_store_any(rn, reg_list, extra, up);
+
+  if(extra)
+    reg_list |= 1 << REG_LR;
+  STATS_MEMORY_ACCESS(write, u32, address >> 24);
+  *dest = eswap32(reg[first_register(reg_list)]);
+  reg[rn] = end_address;
+  reg[REG_PC] += 2;
+  while((reg_list &= reg_list - 1) != 0)
+  {
+    STATS_MEMORY_ACCESS(write, u32, address >> 24);
+    dest++;
+    *dest = eswap32(reg[first_register(reg_list)]);
+  }
+  return block_cycles(size, address);
 }
 
 #define arm_swap(type)                                                        \
