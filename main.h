@@ -83,6 +83,7 @@ void rand_seed(u32 data);
 
 #define cycles_to_run(c) ((c) & 0x7FFF)
 #define completed_frame(c) ((c) & 0x80000000)
+#define pc_changed(c) ((c) & 0x40000000)
 u32 function_cc update_gba(int remaining_cycles);
 void reset_gba(void);
 

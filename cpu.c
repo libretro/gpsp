@@ -1942,6 +1942,7 @@ typedef enum
 static struct
 {
   idle_state_type state;
+  bool running;       /* Whether nothing but the loop ran since the last call */
   s32 aside;          /* Cycles that are left, other than those to run now */
   s32 round_cycles;   /* What was left at the start of the round */
   u32 rounds, steps;
@@ -2365,11 +2366,12 @@ static bool idle_same_regs(void)
    !memcmp(idle.regs, reg, sizeof(u32) * REG_PC);
 }
 
-/* Whether a round would be the same as the one that did not change anything */
-static bool idle_same_round(void)
+/* Whether a round would be the same as the one that did not change anything, if it
+ * starts with the same registers */
+static bool idle_same_inputs(void)
 {
   u32 i;
-  if(!idle.period || !idle_same_regs() || idle.waitcnt != read_ioreg(REG_WAITCNT))
+  if(!idle.period || idle.waitcnt != read_ioreg(REG_WAITCNT))
     return false;
   for(i = 0; i < idle.loads; i++)
   {
@@ -2389,6 +2391,7 @@ static s32 idle_stop(s32 cycles)
 static s32 idle_skip(s32 cycles, s32 least)
 {
   idle.pause = idle.misses = 0;
+  idle.running = true;
   return idle_stop((cycles - least) % idle.period + least);
 }
 
@@ -2414,7 +2417,7 @@ static s32 idle_at_start(s32 cycles, s32 least)
   }
   else
   {
-    if(idle.checked && idle_same_round())
+    if(idle.checked && idle_same_regs() && idle_same_inputs())
       return idle_skip(cycles, least);
     /* Finding that a loop changes its registers takes longer. */
     if(++idle.misses > 16)
@@ -2443,12 +2446,6 @@ static s32 idle_at_start(s32 cycles, s32 least)
 static s32 idle_look(s32 cycles, s32 least)
 {
   const u32 pc = reg[REG_PC];
-
-  if(idle.least != least)
-  {
-    idle.least = least;
-    idle.period = idle.last_period = 0;
-  }
 
   /* A program that waits mostly is in the same loop as before. */
   if(pc - idle.start > idle.end - idle.start || !idle_same_loop())
@@ -2499,6 +2496,7 @@ static INLINE s32 idle_cancel(s32 cycles)
 {
   cycles += idle.aside;
   idle.aside = 0;
+  idle.running = false;
   return idle_stop(cycles);
 }
 
@@ -2526,8 +2524,12 @@ static NO_INLINE s32 idle_continue(s32 cycles, s32 least)
 
 /* Starts to look for a loop after update_gba. The addresses that the overrides and
  * the cheats have are compared with every PC, so these are left alone. */
-static INLINE s32 idle_begin(s32 cycles, s32 least)
+static INLINE s32 idle_begin(u32 update_ret, s32 least)
 {
+  const s32 cycles = cycles_to_run(update_ret);
+  const bool running = idle.running && !pc_changed(update_ret);
+
+  idle.running = false;
   if(idle.pause)
   {
     idle.pause--;
@@ -2535,6 +2537,14 @@ static INLINE s32 idle_begin(s32 cycles, s32 least)
   }
   if(cycles <= 1 || (cheat_master_hook & idle_loop_target_pc) != 0xFFFFFFFF)
     return cycles;
+  if(idle.least != least)
+  {
+    idle.least = least;
+    idle.period = idle.last_period = 0;
+  }
+  /* It is somewhere in the loop, and goes on like that */
+  else if(running && idle_same_inputs() && idle_same_loop())
+    return idle_skip(cycles, least);
   return idle_look(cycles, least);
 }
 
@@ -2551,8 +2561,11 @@ u32 function_cc update_gba_dynarec(int remaining_cycles)
       return remaining_cycles;
   }
   result = update_gba(remaining_cycles);
-  if(result & 0xC0000000)     /* The frame is complete, or the PC changed */
+  if(completed_frame(result) || pc_changed(result))
+  {
+    idle.running = false;
     return result;
+  }
   return idle_begin(result, 0);
 }
 
@@ -4495,10 +4508,12 @@ out_of_cycles:
     }
     update_ret = update_gba(cycles_remaining);
     if (completed_frame(update_ret))
+    {
+       idle.running = false;
        return update_ret;
-    cycles_remaining = cycles_to_run(update_ret);
-    if(!uncached_only)
-       cycles_remaining = idle_begin(cycles_remaining, 1);
+    }
+    cycles_remaining = uncached_only ? cycles_to_run(update_ret) :
+     idle_begin(update_ret, 1);
     continue;
 
 leave_uncached:
