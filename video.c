@@ -410,6 +410,64 @@ SPECIALIZE void write_front_pixels(
     }
 }
 
+/* The bits that FRONT has for 4 pixels of 8 bits. Mostly all or none are opaque. */
+SPECIALIZE u32 opaque_bytes(u32 bytes)
+{
+  if (!bytes)
+    return 0;
+  if (!((bytes - 0x01010101) & ~bytes & 0x80808080))
+    return 0xFFFF;
+  return ((bytes & 0x000000FF) ? 0x000F : 0) |
+         ((bytes & 0x0000FF00) ? 0x00F0 : 0) |
+         ((bytes & 0x00FF0000) ? 0x0F00 : 0) |
+         ((bytes & 0xFF000000) ? 0xF000 : 0);
+}
+
+/* The same for pixels of 8 bits */
+SPECIALIZE void write_front_pixels8(
+  const int last, u16 *dst, u32 *done, u32 shift, const u8 *tile_ptr, bool flip,
+  const t_palette *pal)
+{
+  u32 left  = eswap32(((const u32*)tile_ptr)[0]);
+  u32 right = eswap32(((const u32*)tile_ptr)[1]);
+  u32 above, opaque, i;
+
+  if (!(left | right))
+    return;
+  above = (done[0] >> shift) | ((done[1] << 1) << (31 - shift));
+  if (above == ~0U)
+    return;
+  if (flip) {
+    const u32 pixels = left;
+    left  = (right >> 24) | ((right >> 8) & 0xFF00) |
+            ((right & 0xFF00) << 8) | (right << 24);
+    right = (pixels >> 24) | ((pixels >> 8) & 0xFF00) |
+            ((pixels & 0xFF00) << 8) | (pixels << 24);
+  }
+
+  opaque = opaque_bytes(left) | (opaque_bytes(right) << 16);
+  if (!last) {
+    done[0] |= opaque << shift;
+    done[1] |= (opaque >> 1) >> (31 - shift);
+  }
+  opaque &= ~above;
+  if (opaque == ~0U) {
+    for (i = 0; i < 4; i++)
+      dst[i] = pal->color[(u8)(left >> (i*8))];
+    for (i = 0; i < 4; i++)
+      dst[i + 4] = pal->color[(u8)(right >> (i*8))];
+    return;
+  }
+  if (opaque & 0xFFFF)
+    for (i = 0; i < 4; i++)
+      if (opaque & (1U << (i*4)))
+        dst[i] = pal->color[(u8)(left >> (i*8))];
+  if (opaque >> 16)
+    for (i = 0; i < 4; i++)
+      if (opaque & (0x10000U << (i*4)))
+        dst[i + 4] = pal->color[(u8)(right >> (i*8))];
+}
+
 /* Same for an object. An object that covers another one replaces it.
  *
  * To resolve them, objects are written from the first to the last one. The one
@@ -668,31 +726,36 @@ SPECIALIZE void render_text_fast(
                      pos.tile_base, pos.vflip_off, px_comb, pal, backdrop);
 }
 
-/* Renders a full tile row of a 4bpp background for FRONT. */
+/* Renders a full tile row of a background for FRONT. */
 SPECIALIZE void render_front_tile(
-  const int last, u16 *dst, u32 *done, u32 shift,
+  const int last, const int is8bpp, u16 *dst, u32 *done, u32 shift,
   u32 tile, const t_textpos *pos, const t_palette *pal)
 {
-  const u8 *tile_ptr = &pos->tile_base[(tile & 0x3FF) * 32];
-  u32 tilepix;
+  const u8 *tile_ptr = &pos->tile_base[(tile & 0x3FF) * TILE_SIZE(is8bpp)];
+  const bool hflip = (tile & 0x400) != 0;
 
   if (tile & 0x800)
     tile_ptr += pos->vflip_off;
-  tilepix = eswap32(*(const u32*)tile_ptr);
-  if (tilepix)
-    write_front_pixels(last, dst, done, shift, tilepix, (tile & 0x400) != 0,
-                       SUB_PALETTE(pal, (tile >> 12) << 4));
+  if (is8bpp)
+    write_front_pixels8(last, dst, done, shift, tile_ptr, hflip, pal);
+  else {
+    const u32 tilepix = eswap32(*(const u32*)tile_ptr);
+    if (tilepix)
+      write_front_pixels(last, dst, done, shift, tilepix, hflip,
+                         SUB_PALETTE(pal, (tile >> 12) << 4));
+  }
 }
 
 SPECIALIZE void render_text_front(
-  const int last, u32 layer, u16 *scanline, const t_palette *pal)
+  const int last, const int is8bpp,
+  u32 layer, u16 *scanline, const t_palette *pal)
 {
   t_textpos pos;
   const u16 *map_ptr, *map_end;
   u32 *done;
   u32 shift, tiles;
 
-  locate_text_line(0, &pos, layer, 0, read_ioreg(REG_VCOUNT));
+  locate_text_line(is8bpp, &pos, layer, 0, read_ioreg(REG_VCOUNT));
 
   /* The first tile can start up to 7 pixels before the screen. */
   shift    = ((8 - pos.hoffset % 8) % 8) * 4;
@@ -705,8 +768,8 @@ SPECIALIZE void render_text_front(
 
   for (;;) {
     for (; map_ptr != map_end; map_ptr++, done++, scanline += 8)
-      render_front_tile(last, scanline, done, shift, eswap16(*map_ptr), &pos,
-                        pal);
+      render_front_tile(last, is8bpp, scanline, done, shift,
+                        eswap16(*map_ptr), &pos, pal);
     if (!tiles)
       break;
     /* Continue from the next map block */
@@ -716,19 +779,22 @@ SPECIALIZE void render_text_front(
   }
 }
 
-static void text_front(u32 layer, u16 *scanline, const t_palette *pal)
-{
-  render_text_front(0, layer, scanline, pal);
+#define text_front_renderer(last, bpp8)                                        \
+static void text_front_##last##bpp8(                                          \
+  u32 layer, u16 *scanline, const t_palette *pal)                             \
+{                                                                             \
+  render_text_front(last, bpp8, layer, scanline, pal);                        \
 }
 
-static void text_front_last(u32 layer, u16 *scanline, const t_palette *pal)
-{
-  render_text_front(1, layer, scanline, pal);
-}
+text_front_renderer(0, 0)
+text_front_renderer(0, 1)
+text_front_renderer(1, 0)
+text_front_renderer(1, 1)
 
-static void (*const text_front_renderers[2])(
+/* By whether it is the last one, then by color depth */
+static void (*const text_front_renderers[2][2])(
   u32 layer, u16 *scanline, const t_palette *pal) = {
-  text_front, text_front_last
+  { text_front_00, text_front_01 }, { text_front_10, text_front_11 }
 };
 
 /* Looks up a pixel of a tile row. */
@@ -1264,7 +1330,11 @@ SPECIALIZE void render_obj_tile(
   const u8 *tile_ptr = &vram[0x10000 + (tile_offset & 0x7FFF)];
   u32 i, j;
 
-  if (is8bpp) {
+  if (is8bpp && mode == FRONT) {
+    const u32 x = (u32)((u16*)dst - front_line) + 8;
+    write_front_pixels8(0, (u16*)dst, &front_done[x / 8], (x % 8) * 4,
+                        tile_ptr, hflip, pal);
+  } else if (is8bpp) {
     for (j = 0; j < 8; j += 4) {
       u32 tilepix = eswap32(*(const u32*)&tile_ptr[hflip ? 4 - j : j]);
       if (tilepix || mode == RESOLVE)
@@ -2321,20 +2391,23 @@ static void render_w_effects(
 }
 
 /* Renders a line with four text backgrounds and no effects from front to back. Many
- * pixels are covered with that many of them, and this does not render those. It
- * does not have all that the regular renderers have: returns false if a background
- * needs that. */
+ * pixels are covered with that many of them, and this does not render those. Returns
+ * false if a background has mosaic, or tiles that are past background VRAM. */
 static bool render_front_to_back(u16 *scanline, bool objs)
 {
-  u32 layers = 4;
+  u32 layers = 4, colors256 = 0;
   u32 i;
 
   for (i = 0; i < 4; i++) {
     const u32 bg_control = read_ioreg(REG_BGxCNT(i));
-    if ((bg_control & 0x80) || text_line_overruns(i, bg_control) ||
+    colors256 += (bg_control >> 7) & 1;
+    if (text_line_overruns(i, bg_control) ||
         ((bg_control & 0x40) && (read_ioreg(REG_MOSAIC) & 0xFF)))
       return false;
   }
+  /* Tiles with 256 colors take more work, so it is not worth it for only these. */
+  if (colors256 == 4 && !objs)
+    return false;
 
   fill_backdrop(FULLCOLOR, 0, 240, scanline);
   memset(front_done, 0, sizeof(front_done));
@@ -2345,8 +2418,8 @@ static bool render_front_to_back(u16 *scanline, bool objs)
     const u32 layer = layer_order[i - 1];
     if (!(layer & 0x04)) {
       /* Only what is at the bottom covers nothing */
-      layers--;
-      text_front_renderers[(layers || (objs && i > 1)) ? 0 : 1](
+      const u32 last = (--layers || (objs && i > 1)) ? 0 : 1;
+      text_front_renderers[last][(read_ioreg(REG_BGxCNT(layer)) >> 7) & 1](
         layer, scanline, FULL_PALETTE);
     }
     else if (objs)
@@ -2372,7 +2445,8 @@ static void render_scanline_conditional(
         !obj_alpha_right[read_ioreg(REG_VCOUNT)]) {
       if (video_mode || end - start < 240 ||
           (layer_mask & enable_flags & 0x0F) != 0x0F ||
-          !render_front_to_back(scanline, (enable_flags & 0x10) != 0))
+          !render_front_to_back(scanline,
+                                (layer_mask & enable_flags & 0x10) != 0))
         renderers->fullcolor(start, end, scanline, enable_flags);
     }
     else

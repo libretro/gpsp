@@ -445,13 +445,14 @@ static void random_scene(u32 mode, u32 objs, int effects, u32 what)
          write_ioreg(REG_BLDALPHA, 0x10 | rnd(16));
    }
 
-   /* Four backgrounds of 16 colors, without anything that has an effect */
+   /* Four backgrounds of 16 or 256 colors, without anything that has an effect */
    if (what == SCENE_FOUR_LAYERS)
    {
       write_ioreg(REG_DISPCNT, (read_ioreg(REG_DISPCNT) & ~7) | 0x0F00);
       write_ioreg(REG_BLDCNT, rnd(0x40) << 8);
       for (i = 0; i < 4; i++)
-         write_ioreg(REG_BGxCNT(i), read_ioreg(REG_BGxCNT(i)) & ~0xC0);
+         write_ioreg(REG_BGxCNT(i), read_ioreg(REG_BGxCNT(i)) &
+               (rnd(2) ? ~0x40 : ~0xC0));
       for (i = 0; i < 128; i++)
          if ((eswap16(oam_ram[i * 4]) & 0x0C00) == 0x0400)
             oam_ram[i * 4] &= eswap16(0xF3FF);
