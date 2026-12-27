@@ -526,6 +526,63 @@ ext_store_palette32:
   jmp ext_store_palette16b    # write next 16bits
 
 
+# Block transfers: finds the memory at the address in eax, for up to 16 words. Sets
+# Z if the block has to be transferred word by word, or returns its host address
+# in ecx (and keeps eax).
+
+#define block_region(region, size, offset, next)                             ;\
+  cmp $region, %ecx                                                          ;\
+  jne next                                                                   ;\
+  mov %eax, %ecx                                                             ;\
+  and $(size - 4), %ecx                                                      ;\
+  cmp $(size - 60), %ecx                    /* never equal if it is below */ ;\
+  jae 9f                                                                     ;\
+  lea offset(REG_BASE, FULLREG(cx)), FULLREG(cx)                             ;\
+  ret                                                                        ;\
+
+#define block_ram(next)                                                      ;\
+  mov %eax, %ecx                                                             ;\
+  shr $24, %ecx                                                              ;\
+  block_region(3, 0x8000,  (IWRAM_OFF + 0x8000), 1f)                         ;\
+1:                                                                           ;\
+  block_region(2, 0x40000, EWRAM_OFF, 2f)                                    ;\
+2:                                                                           ;\
+  cmp $6, %ecx                                                               ;\
+  jne next                                                                   ;\
+  mov %eax, %ecx                                                             ;\
+  and $0x1FFFC, %ecx                                                         ;\
+  cmp $(0x18000 - 60), %ecx                                                  ;\
+  jae 9f                                                                     ;\
+  lea VRAM_OFF(REG_BASE, FULLREG(cx)), FULLREG(cx)                           ;\
+  ret                                                                        ;\
+
+defsymbl(x86_block_store)
+  block_ram(9f)
+9:
+  cmp %eax, %eax
+  ret
+
+defsymbl(x86_block_load)
+  block_ram(3f)
+3:
+  lea -8(%ecx), %edx
+  cmp $5, %edx
+  jae 9f
+  mov %eax, %esi
+  shr $15, %esi
+  mov RDMAP_OFF(REG_BASE, FULLREG(si), ADDR_SIZE_BYTES), FULLREG(cx)
+  JUMP_CX_ZERO 9f                           # the page is not loaded
+  mov %eax, %edx
+  and $0x7FFC, %edx
+  cmp $(0x8000 - 60), %edx
+  jae 9f
+  lea (FULLREG(cx), FULLREG(dx)), FULLREG(cx)
+  ret
+9:
+  cmp %eax, %eax
+  ret
+
+
 # Memory load routines
 
 #define load_stubs(rtype, movop, addrm, albits, slowfn)                      ;\

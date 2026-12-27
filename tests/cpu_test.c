@@ -702,6 +702,25 @@ static const u32 code_writes_itself[] = {
    0x1afffff9, 0xe5884000, 0xe5888004, 0xeafffffe, 0x00249f00, 0xe2844000,
 };
 
+/* Block transfers over the end of VRAM, which goes on at 0x06010000 then, and of the
+ * 64KB of this ROM. The words are the sums of what was loaded, each rotated.
+ *
+ *   (fills the last 32KB of VRAM with a pattern;  r1-r7 = 0x11, 0x22, ..., 0x77)
+ *   ldr r9, =0x06017FF4;  stmia r9, {r1-r7};  ldmia r9, {r0-r3, r10-r12}
+ *   ldr r4, =0x06010000;  ldmia r4, {r4-r7};  (sum to [0x02000000])
+ *   ldr r9, =0x0800FFF0;  ldmia r9, {r0-r7};  (sum to [0x02000004]) */
+static const u32 code_block_ends[] = {
+   0xe3a08402, 0xe3a00406, 0xe2800801, 0xe3a01001, 0xe3a02901, 0xe4801004,
+   0xe2811c2b, 0xe2811005, 0xe2522002, 0x1afffffa, 0xe3a01011, 0xe3a02022,
+   0xe3a03033, 0xe3a04044, 0xe3a05055, 0xe3a06066, 0xe3a07077, 0xe3a09406,
+   0xe2899906, 0xe249900c, 0xe88900fe, 0xe8991c0f, 0xe3a04406, 0xe2844801,
+   0xe89400f0, 0xe0800e61, 0xe0820e60, 0xe0830e60, 0xe08a0e60, 0xe08b0e60,
+   0xe08c0e60, 0xe0840e60, 0xe0850e60, 0xe0860e60, 0xe0870e60, 0xe5880000,
+   0xe3a09302, 0xe2899801, 0xe2499010, 0xe89900ff, 0xe0800e61, 0xe0820e60,
+   0xe0830e60, 0xe0840e60, 0xe0850e60, 0xe0860e60, 0xe0870e60, 0xe5880004,
+   0xeafffffe,
+};
+
 struct cpu_case
 {
    const char *name;
@@ -755,6 +774,8 @@ static const struct cpu_case cases[] = {
          0xfc10, 0x87f0),
    CASE("block transfers",            code_block,         4, 0,
          0xa8203903, 0x5858e666),
+   CASE("block transfers over the end of VRAM and ROM", code_block_ends, 4, 0,
+         0x9bdbbf1e, 0x9bdf8ace),
    CASE("block store over code",      code_block_smc,     4, 0, 1, 2),
    CASE("palette block stores under a fade", code_fade_block, 8, 2,
          0xfc10, 0x87f0),

@@ -28,6 +28,8 @@ void x86_indirect_branch_arm(u32 address);
 void x86_indirect_branch_thumb(u32 address);
 void x86_indirect_branch_dual(u32 address);
 void execute_uncached_arm(u32 address);
+void x86_block_load(u32 address);
+void x86_block_store(u32 address);
 void execute_uncached_thumb(u32 address);
 
 /* Code in VRAM and where there is no memory is not translated: its entry only
@@ -1562,6 +1564,50 @@ u32 execute_store_cpsr_body()
   (bit_count[word >> 8] + bit_count[word & 0xFF])                             \
 
 
+/* Block transfers of several words. The stubs find where the memory at the address
+ * in a0 is, and set Z if that is not plain or if the block may get over its end.
+ * Then the words are transferred one by one. The last word of a store always is,
+ * to check for code there. */
+#define generate_block_inline(access_type, list, words)                       \
+  generate_function_call(x86_block_##access_type);                            \
+  x86_emit_j_filler(x86_condition_code_z, inline_slow);                       \
+  {                                                                           \
+    u32 r, count;                                                             \
+    for(r = 0, count = 0; r < 16 && count < (words); r++)                     \
+    {                                                                         \
+      if(((list) >> r) & 0x01)                                                \
+      {                                                                       \
+        generate_block_word_##access_type(r, count * 4);                      \
+        count++;                                                              \
+      }                                                                       \
+    }                                                                         \
+  }                                                                           \
+  x86_emit_jmp_filler(inline_done);                                           \
+  generate_branch_patch_conditional(inline_slow, translation_ptr)             \
+
+#define generate_block_word_load(r, disp)                                     \
+  x86_emit_mov_reg_mem(eax, ecx, (disp));                                     \
+  generate_store_reg(rv, r)                                                   \
+
+#define generate_block_word_store(r, disp)                                    \
+  generate_load_reg(a1, r);                                                   \
+  x86_emit_mov_mem_reg(edx, ecx, (disp))                                      \
+
+#define generate_block_inline_done()                                          \
+  if(inline_words)                                                            \
+  {                                                                           \
+    generate_branch_patch_unconditional(inline_done, translation_ptr);        \
+    inline_words = 0;                                                         \
+  }                                                                           \
+
+/* How many words to transfer inline: not less than two */
+#define block_inline_words(words)                                             \
+  ((words) >= 2 ? (words) : 0)                                                \
+
+#define arm_block_inline_words_load()  block_inline_words(word_bit_count(reg_list))
+#define arm_block_inline_words_store()                                        \
+  block_inline_words(word_bit_count(reg_list) - 1)                            \
+
 #define arm_block_memory_load()                                               \
   generate_load_pc(a1, pc);                                                   \
   generate_function_call(execute_load_u32);                                   \
@@ -1629,18 +1675,28 @@ u32 execute_store_cpsr_body()
   arm_decode_block_trans();                                                   \
   u32 offset = 0;                                                             \
   u32 i;                                                                      \
+  u32 inline_words = arm_block_inline_words_##access_type();                  \
+  u8 *inline_slow, *inline_done = NULL;                                       \
                                                                               \
   generate_load_reg(a0, rn);                                                  \
   arm_block_memory_offset_##offset_type();                                    \
   generate_and_imm(a0, ~0x03);                                                \
   generate_store_reg(a0, REG_SAVE3);                                          \
   arm_block_memory_writeback_pre_##access_type(writeback_type);               \
+  if(inline_words)                                                            \
+  {                                                                           \
+    generate_block_inline(access_type, reg_list, inline_words);               \
+  }                                                                           \
                                                                               \
   for(i = 0; i < 16; i++)                                                     \
   {                                                                           \
     if((reg_list >> i) & 0x01)                                                \
     {                                                                         \
       cycle_count++;                                                          \
+      if(offset && offset == inline_words * 4)                                \
+      {                                                                       \
+        generate_block_inline_done();      /* (The last word of a store) */   \
+      }                                                                       \
       generate_load_reg(a0, REG_SAVE3);                                       \
       generate_add_imm(a0, offset)                                            \
       if(reg_list & ~((2 << i) - 1))                                          \
@@ -1655,6 +1711,7 @@ u32 execute_store_cpsr_body()
     }                                                                         \
   }                                                                           \
                                                                               \
+  generate_block_inline_done();                                               \
   arm_block_memory_adjust_pc_##access_type();                                 \
 }                                                                             \
 
@@ -1926,6 +1983,21 @@ u32 execute_store_cpsr_body()
 #define thumb_block_address_postadjust_push_lr(base_reg)                      \
   generate_store_reg(a0, base_reg)                                            \
 
+/* What is transferred inline: with the PC or LR if there is one, but not the last
+ * word if it has to be checked for code */
+#define thumb_block_list_no()       reg_list
+#define thumb_block_list_up()       reg_list
+#define thumb_block_list_down()     reg_list
+#define thumb_block_list_pop_pc()   (reg_list | 0x8000)
+#define thumb_block_list_push_lr()  (reg_list | 0x4000)
+
+#define thumb_block_checked_load(post_op)     0
+#define thumb_block_checked_store(post_op)    thumb_block_checked_##post_op
+#define thumb_block_checked_no       1
+#define thumb_block_checked_up       1
+#define thumb_block_checked_down     1
+#define thumb_block_checked_push_lr  0
+
 #define thumb_block_memory_extra_no()                                         \
 
 #define thumb_block_memory_extra_up()                                         \
@@ -1938,6 +2010,7 @@ u32 execute_store_cpsr_body()
   generate_load_pc(a1, pc);                                                   \
   generate_function_call(execute_load_u32);                                   \
   generate_store_reg(rv, REG_PC);                                             \
+  generate_block_inline_done();                                               \
   generate_indirect_branch_cycle_update(thumb)                                \
 
 #define thumb_block_memory_extra_push_lr(base_reg)                            \
@@ -1983,18 +2056,31 @@ u32 execute_store_cpsr_body()
   thumb_decode_rlist();                                                       \
   u32 i;                                                                      \
   u32 offset = 0;                                                             \
+  u32 inline_words = block_inline_words(                                      \
+   word_bit_count(thumb_block_list_##post_op()) -                             \
+   thumb_block_checked_##access_type(post_op));                               \
+  u8 *inline_slow, *inline_done = NULL;                                       \
                                                                               \
   generate_load_reg(a0, base_reg);                                            \
   thumb_block_address_preadjust_##pre_op();                                   \
   thumb_block_address_postadjust_##post_op(base_reg);                         \
   generate_and_imm(a0, ~0x03);                                                \
   generate_store_reg(a0, REG_SAVE3);                                          \
+  if(inline_words)                                                            \
+  {                                                                           \
+    generate_block_inline(access_type, thumb_block_list_##post_op(),          \
+     inline_words);                                                           \
+  }                                                                           \
                                                                               \
   for(i = 0; i < 8; i++)                                                      \
   {                                                                           \
     if((reg_list >> i) & 0x01)                                                \
     {                                                                         \
       cycle_count++;                                                          \
+      if(offset && offset == inline_words * 4)                                \
+      {                                                                       \
+        generate_block_inline_done();      /* (The last word of a store) */   \
+      }                                                                       \
       if(offset)  /* The address of the first one is in a0 */                 \
       {                                                                       \
         generate_load_reg(a0, REG_SAVE3);                                     \
@@ -2013,6 +2099,7 @@ u32 execute_store_cpsr_body()
   }                                                                           \
                                                                               \
   thumb_block_memory_extra_##post_op();                                       \
+  generate_block_inline_done();                                               \
 }                                                                             \
 
 
