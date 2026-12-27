@@ -686,6 +686,22 @@ static const u32 code_run_indirect[] = {
    0xe28f0008, 0xe3a08402, 0xe3a01001, 0xe5881000, 0xe12fff10,
 };
 
+/* Code in IWRAM that writes an instruction of itself 2400000 times, for which the
+ * dynarecs leave it to the interpreter after a while.
+ *
+ *   (copies this to 0x03000000 and jumps to it, with r8 = 0x02000000)
+ *   mov r4, #0;  ldr r5, =2400000;  ldr r6, =(add r4, r4, #0)
+ * 1: and r7, r5, #7;  orr r7, r7, r6;  str r7, 2f
+ * 2: add r4, r4, #0;  subs r5, r5, #1;  bne 1b
+ *   str r4, [r8];  str r8, [r8, #4]
+ * 3: b 3b */
+static const u32 code_writes_itself[] = {
+   0xe3a08402, 0xe28f001c, 0xe3a01403, 0xe3a0200e, 0xe4903004, 0xe4813004,
+   0xe2522001, 0x1afffffb, 0xe3a00403, 0xe12fff10, 0xe3a04000, 0xe59f5024,
+   0xe59f6024, 0xe2057007, 0xe1877006, 0xe50f7004, 0xe2844000, 0xe2555001,
+   0x1afffff9, 0xe5884000, 0xe5888004, 0xeafffffe, 0x00249f00, 0xe2844000,
+};
+
 struct cpu_case
 {
    const char *name;
@@ -759,6 +775,7 @@ static const struct cpu_case cases[] = {
    CASE("the reserved condition",    code_run_reserved, 4, 0, 1, 0),
    CASE("long conditional code",     code_run_long, 4, 0, 1, 0),
    CASE("indirect branches only",     code_run_indirect, 4, 0, 1, 0),
+   CASE("code that writes itself",    code_writes_itself, 120, 0, 0x802c80, 0x02000000),
    CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
    CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
    CASE("flags over a branch and an interrupt, ARM",

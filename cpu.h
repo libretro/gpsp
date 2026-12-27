@@ -123,9 +123,18 @@ u32 function_cc update_gba_dynarec(int remaining_cycles);
 u32 function_cc update_gba_halt(int remaining_cycles);
 
 /* Whether the dynarecs translate code at an address: in the BIOS, RAM and ROM.
- * They leave the rest to execute_arm_uncached. */
+ * They leave the rest to execute_arm_uncached. For a while that can include the
+ * RAM, see flush_translation_cache_ram. */
+#define BLOCK_REGIONS     0x3F0D
+#define BLOCK_REGIONS_RAM 0x000C
+#ifdef HAVE_DYNAREC
+extern u32 block_regions;
+#else
+#define block_regions BLOCK_REGIONS
+#endif
+
 #define pc_has_blocks(pc)                                                     \
-  (((pc) >> 24) < 16 && ((0x3F0D >> ((pc) >> 24)) & 1))                       \
+  (((pc) >> 24) < 16 && ((block_regions >> ((pc) >> 24)) & 1))                \
 
 u32 check_and_raise_interrupts(void);
 cpu_alert_type check_interrupt(void);
@@ -187,6 +196,7 @@ extern u32 rom_branch_hash[ROM_BRANCH_HASH_SIZE];
 
 void flush_translation_cache_rom(void);
 void flush_translation_cache_ram(void);
+void clear_translation_cache_ram(void);
 void dump_translation_cache(void);
 void init_dynarec_caches(void);
 void flush_dynarec_caches(void);

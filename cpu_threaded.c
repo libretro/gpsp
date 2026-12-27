@@ -2651,7 +2651,7 @@ static void translation_cache_full(bool ram_region)
     link_blocks = false;
 
   if(ram_region)
-    flush_translation_cache_ram();
+    clear_translation_cache_ram();
   else
     flush_translation_cache_rom();
 }
@@ -2740,7 +2740,7 @@ u8 function_cc *block_lookup_translate_##type(u32 pc)                         \
                                                                               \
   block_lookup_address_pc_##type();                                           \
                                                                               \
-  switch(pcregion)                                                            \
+  switch(pc_has_blocks(pc) ? pcregion : 0)                                    \
   {                                                                           \
     case 0x2:                                                                 \
     case 0x3:                                                                 \
@@ -3601,7 +3601,43 @@ u32 function_cc transfer_stack_block(u32 list, u32 pc, u32 address)
 }
 #endif
 
+/* A store to code that was translated discards all blocks in RAM. A program that
+   does so all the time, mostly one that crashed, would only be translated again
+   and again. Time would hardly go on either, as what ran of the block until then
+   is not counted. So if that happens too often in a frame, the interpreter gets
+   the code in RAM for the next ones. */
+#define MAX_CODE_STORES  2048
+#define INTERPRET_FRAMES 60
+
+u32 block_regions = BLOCK_REGIONS;
+static u32 code_stores = 0;
+static u32 code_stores_frame = 0;
+
 void flush_translation_cache_ram(void)
+{
+  if(code_stores_frame != frame_counter)
+  {
+    code_stores_frame = frame_counter;
+    code_stores = 0;
+  }
+  if(++code_stores == MAX_CODE_STORES)
+    block_regions &= ~BLOCK_REGIONS_RAM;
+  clear_translation_cache_ram();
+}
+
+/* Runs a frame */
+u32 execute_arm_translate(u32 cycles)
+{
+  if(block_regions != BLOCK_REGIONS &&
+   frame_counter - code_stores_frame > INTERPRET_FRAMES)
+  {
+    block_regions = BLOCK_REGIONS;
+    clear_translation_cache_ram();
+  }
+  return execute_arm_translate_internal(cycles, &reg[0]);
+}
+
+void clear_translation_cache_ram(void)
 {
   ibtc_clear();
   /* Flushes RAM caches avoiding doing too much work (ie. wiping unused memory) */
@@ -3658,6 +3694,8 @@ void init_dynarec_caches(void)
   /* Initialize caches so that we can start initalizing the emitter. */
   link_blocks = true;
   cache_full_count = 0;
+  block_regions = BLOCK_REGIONS;
+  code_stores = 0;
   ibtc_clear();
   rom_translation_ptr = last_rom_translation_ptr = &rom_translation_cache[0];
   memset(rom_branch_hash, 0, sizeof(rom_branch_hash));
@@ -3681,6 +3719,6 @@ void flush_dynarec_caches(void)
   ewram_code_max = 0x40000;
   iwram_code_min = 0;
   iwram_code_max = 0x8000;
-  flush_translation_cache_ram();
+  clear_translation_cache_ram();
 }
 

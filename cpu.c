@@ -4574,7 +4574,8 @@ u32 function_cc execute_arm_uncached(u32 cycles)
 #ifdef HAVE_DYNAREC
   /* Interpreted routines may write I/EWRAM without the JIT's SMC handlers.
    * Discard those translations before returning to compiled execution. */
-  flush_translation_cache_ram();
+  if(block_regions & BLOCK_REGIONS_RAM)
+    clear_translation_cache_ram();
 #endif
   return result;
 }
