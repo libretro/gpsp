@@ -2360,6 +2360,14 @@ static void function_cc execute_swi(u32 pc)
   generate_branch_patch_conditional(jmpinst, translation_ptr);                \
 }
 
+/* Processes an event if it is time for it, and goes on */
+#define generate_event_check(type)                                            \
+{                                                                             \
+  u8 *event_checked;                                                          \
+  generate_branch_cycle_update(event_checked, pc);                            \
+  generate_branch_patch_unconditional(event_checked, translation_ptr);        \
+}                                                                             \
+
 #define generate_translation_gate(type)                                       \
   generate_load_pc(a0, pc);                                                   \
   generate_indirect_branch_no_cycle_update(type)                              \

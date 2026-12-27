@@ -238,12 +238,39 @@ defsymbl(x86_update_gba)
   or $1, %ecx
 .endm
 
+# A program that only has such branches gets no events from the direct ones. So
+# these look too, but only if the last one is long overdue.
+
+#define OVERDUE_CYCLES  -4096
+
+.macro indirect_check_events target
+  cmp $OVERDUE_CYCLES, REG_CYCLES
+  jl \target
+.endm
+
+indirect_event_arm:
+  and $~3, %eax
+  jmp indirect_event
+indirect_event_thumb:
+  and $~1, %eax
+indirect_event:
+  mov %eax, REG_PC(REG_BASE)
+  collapse_flags
+  mov REG_CYCLES, CARG1_REG
+  CALL_FUNC(update_gba_dynarec)
+  test %eax, %eax
+  js return_to_main
+  mov %eax, REG_CYCLES
+  and $0x7fff, REG_CYCLES
+  jmp lookup_pc
+
 # Indirect branch that will definitely go to ARM code, IE anything that
 # changes the PC in ARM mode except for BX and data processing to PC with
 # the S bit set.
 
 # arg0 (always in eax): GBA address to branch to
 defsymbl(x86_indirect_branch_arm)
+  indirect_check_events indirect_event_arm
   ibtc_key_arm
   ibtc_branch fnm(block_lookup_address_arm)
 
@@ -252,6 +279,7 @@ defsymbl(x86_indirect_branch_arm)
 
 # arg0 (always in eax): GBA address to branch to
 defsymbl(x86_indirect_branch_thumb)
+  indirect_check_events indirect_event_thumb
   ibtc_key_thumb
   ibtc_branch fnm(block_lookup_address_thumb)
 
@@ -265,10 +293,12 @@ defsymbl(x86_indirect_branch_dual)
   jnz 1f
   add $2, %eax                        # two LSB are cleared after
   andl $~0x20, REG_CPSR(REG_BASE)     # going to ARM mode
+  indirect_check_events indirect_event_arm
   ibtc_key_arm
   ibtc_branch fnm(block_lookup_address_arm)
 1:
   orl $0x20, REG_CPSR(REG_BASE)       # going to Thumb mode
+  indirect_check_events indirect_event_thumb
   ibtc_key_thumb
   ibtc_branch fnm(block_lookup_address_thumb)
 

@@ -334,9 +334,15 @@ void translate_icache_sync() {
       pc_address_block = load_gamepak_page(pc_region & 0x3FF);                \
   }                                                                           \
 
+/* The interpreter does nothing for the condition that is reserved (NV) */
+#define arm_nop_if_reserved()                                                 \
+  if((opcode >> 28) == 0x0F)                                                  \
+    opcode = 0xE1A00000   /* mov r0, r0 */                                    \
+
 #define translate_arm_instruction()                                           \
   check_pc_region(pc);                                                        \
   opcode = readaddress32(pc_address_block, (pc & 0x7FFF));                    \
+  arm_nop_if_reserved();                                                      \
   condition = block_data[block_data_position].condition;                      \
                                                                               \
   if((condition != last_condition) || (condition >= 0x20))                    \
@@ -2626,6 +2632,30 @@ static u32 deferred_exit_count = 0;
 static u32 deferred_exit_capacity = 0;
 static u32 translate_depth = 0;
 
+/* Blocks are linked to those that they branch to, which are translated along with
+   them. What a program that crashed runs can branch to so many that they do not
+   fit in the cache, or replace each other all the time. Then this is false, and
+   each is translated when it is run. */
+static bool link_blocks = true;
+static u32 cache_full_count = 0;     /* In one frame */
+static u32 cache_full_frame = 0;
+
+static void translation_cache_full(bool ram_region)
+{
+  if(cache_full_frame != frame_counter)
+  {
+    cache_full_frame = frame_counter;
+    cache_full_count = 0;
+  }
+  if(++cache_full_count == 3)
+    link_blocks = false;
+
+  if(ram_region)
+    flush_translation_cache_ram();
+  else
+    flush_translation_cache_rom();
+}
+
 u8 function_cc *block_lookup_translate_arm(u32 pc);
 u8 function_cc *block_lookup_translate_thumb(u32 pc);
 
@@ -2869,6 +2899,7 @@ u8 function_cc *block_lookup_address_thumb(u32 pc)
 
 #define arm_load_opcode()                                                     \
   opcode = readaddress32(pc_address_block, (block_end_pc & 0x7FFF));          \
+  arm_nop_if_reserved();                                                      \
   condition = opcode >> 28;                                                   \
                                                                               \
   opcode &= 0xFFFFFFF;                                                        \
@@ -3047,6 +3078,7 @@ u8 function_cc *block_lookup_address_thumb(u32 pc)
 
 #define MAX_BLOCK_SIZE   1024   // 2/4KiB blocks max
 #define MAX_EXITS          32   // This covers 99% blocks
+#define MAX_BLOCK_CODE (64 * 1024) // MIPS has branches of 128KiB at most
 
 block_data_type block_data[MAX_BLOCK_SIZE];
 block_exit_type block_exits[MAX_EXITS];
@@ -3076,6 +3108,7 @@ block_exit_type block_exits[MAX_EXITS];
 #define scan_block(type, smc_write_op)                                        \
 {                                                                             \
   __label__ block_end;                                                        \
+  block_ends = false;                                                         \
   /* Find the end of the block */                                             \
   do                                                                          \
   {                                                                           \
@@ -3123,7 +3156,10 @@ block_exit_type block_exits[MAX_EXITS];
         }                                                                     \
                                                                               \
         if(i < 0)                                                             \
+        {                                                                     \
+          block_ends = true;                                                  \
           break;                                                              \
+        }                                                                     \
       }                                                                       \
       if(block_exit_position == MAX_EXITS)                                    \
         break;                                                                \
@@ -3177,7 +3213,7 @@ if (ram_region) {                                                             \
     translation_ptr = rom_translation_ptr;                                    \
     if (translation_ptr > rom_translation_cache + ROM_TRANSLATION_CACHE_SIZE  \
                           - TRANSLATION_CACHE_LIMIT_THRESHOLD) {              \
-      flush_translation_cache_rom();                                          \
+      translation_cache_full(false);                                          \
       return false;                                                           \
     }                                                                         \
     generate_uncached_entry(type);                                            \
@@ -3198,11 +3234,13 @@ bool translate_block_arm(u32 pc, bool ram_region)
   u32 block_end_pc = pc;
   u32 block_exit_position = 0;
   s32 block_data_position = 0;
+  bool block_ends;      /* With a branch that is always taken */
   u32 branch_target;
   u32 cycle_count = 0;
   u8 *translation_target;
   u8 *backpatch_address = NULL;
   u8 *translation_ptr = NULL;
+  u8 *block_code;
   u8 *translation_cache_limit = NULL;
   s32 i;
   u32 flag_status;
@@ -3226,6 +3264,7 @@ bool translate_block_arm(u32 pc, bool ram_region)
      TRANSLATION_CACHE_LIMIT_THRESHOLD;
   }
 
+  block_code = translation_ptr;
   generate_block_prologue();
 
   /* This is a function because it's used a lot more than it might seem (all
@@ -3274,16 +3313,20 @@ bool translate_block_arm(u32 pc, bool ram_region)
     translate_arm_instruction();
     block_data_position++;
 
+    /* End the block here if its code gets too long */
+    if(translation_ptr - block_code > MAX_BLOCK_CODE && pc != block_end_pc)
+    {
+      block_end_pc = pc;
+      block_ends = false;
+    }
+
     /* If it went too far the cache needs to be flushed and the process
        restarted. Because we might already be nested several stages in
        a simple recursive call here won't work, it has to pedal out to
        the beginning. */
 
     if(translation_ptr > translation_cache_limit) {
-      if (ram_region)
-        flush_translation_cache_ram();
-      else
-        flush_translation_cache_rom();
+      translation_cache_full(ram_region);
       return false;
     }
 
@@ -3302,7 +3345,12 @@ bool translate_block_arm(u32 pc, bool ram_region)
   }
 
   /* Unconditionally generate translation targets. In case we hit one or
-     in the unlikely case that block was too big (and not finalized) */
+     in the unlikely case that block was too big (and not finalized). A
+     program can get here without any branch, so events are checked too. */
+  if(!block_ends || cycle_count)
+  {
+    generate_event_check(arm);
+  }
   generate_translation_gate(arm);
 
   for(i = 0; i < block_exit_position; i++)
@@ -3321,8 +3369,16 @@ bool translate_block_arm(u32 pc, bool ram_region)
     }
     else
     {
+      if(!link_blocks && branch_target != 0x00000008)
+      {
+        /* External branch, look it up each time */
+        generate_branch_patch_unconditional(block_exits[i].branch_source,
+         translation_ptr);
+        pc = branch_target;
+        generate_translation_gate(arm);
+      }
       /* External branch, queue for the outermost lookup to resolve */
-      if(!defer_external_exit(block_exits[i].branch_source,
+      else if(!defer_external_exit(block_exits[i].branch_source,
        branch_target, 0))
         return false;
     }
@@ -3348,11 +3404,13 @@ bool translate_block_thumb(u32 pc, bool ram_region)
   u32 block_end_pc = pc;
   u32 block_exit_position = 0;
   s32 block_data_position = 0;
+  bool block_ends;      /* With a branch that is always taken */
   u32 branch_target;
   u32 cycle_count = 0;
   u8 *translation_target;
   u8 *backpatch_address = NULL;
   u8 *translation_ptr = NULL;
+  u8 *block_code;
   u8 *translation_cache_limit = NULL;
   s32 i;
   u32 flag_status;
@@ -3375,6 +3433,7 @@ bool translate_block_thumb(u32 pc, bool ram_region)
        ROM_TRANSLATION_CACHE_SIZE - TRANSLATION_CACHE_LIMIT_THRESHOLD];
   }
 
+  block_code = translation_ptr;
   generate_block_prologue();
 
   /* This is a function because it's used a lot more than it might seem (all
@@ -3421,6 +3480,13 @@ bool translate_block_thumb(u32 pc, bool ram_region)
     translate_thumb_instruction();
     block_data_position++;
 
+    /* End the block here if its code gets too long */
+    if(translation_ptr - block_code > MAX_BLOCK_CODE && pc != block_end_pc)
+    {
+      block_end_pc = pc;
+      block_ends = false;
+    }
+
     /* If it went too far the cache needs to be flushed and the process
        restarted. Because we might already be nested several stages in
        a simple recursive call here won't work, it has to pedal out to
@@ -3428,10 +3494,7 @@ bool translate_block_thumb(u32 pc, bool ram_region)
 
     if(translation_ptr > translation_cache_limit)
     {
-      if (ram_region)
-        flush_translation_cache_ram();
-      else
-        flush_translation_cache_rom();
+      translation_cache_full(ram_region);
       return false;
     }
 
@@ -3445,7 +3508,12 @@ bool translate_block_thumb(u32 pc, bool ram_region)
   }
 
   /* Unconditionally generate translation targets. In case we hit one or
-     in the unlikely case that block was too big (and not finalized) */
+     in the unlikely case that block was too big (and not finalized). A
+     program can get here without any branch, so events are checked too. */
+  if(!block_ends || cycle_count)
+  {
+    generate_event_check(thumb);
+  }
   generate_translation_gate(thumb);
 
   for(i = 0; i < block_exit_position; i++)
@@ -3464,8 +3532,16 @@ bool translate_block_thumb(u32 pc, bool ram_region)
     }
     else
     {
+      if(!link_blocks && branch_target != 0x00000008)
+      {
+        /* External branch, look it up each time */
+        generate_branch_patch_unconditional(block_exits[i].branch_source,
+         translation_ptr);
+        pc = branch_target;
+        generate_translation_gate(thumb);
+      }
       /* External branch, queue for the outermost lookup to resolve */
-      if(!defer_external_exit(block_exits[i].branch_source,
+      else if(!defer_external_exit(block_exits[i].branch_source,
        branch_target, 1))
         return false;
     }
@@ -3580,6 +3656,8 @@ void flush_translation_cache_rom(void)
 void init_dynarec_caches(void)
 {
   /* Initialize caches so that we can start initalizing the emitter. */
+  link_blocks = true;
+  cache_full_count = 0;
   ibtc_clear();
   rom_translation_ptr = last_rom_translation_ptr = &rom_translation_cache[0];
   memset(rom_branch_hash, 0, sizeof(rom_branch_hash));

@@ -343,11 +343,40 @@ return_to_main:
   ori $5, $4, 1
 .endm
 
+# A program that only has such branches gets no events from the direct ones. So
+# these look too, but only if the last one is long overdue.
+
+.macro indirect_check_events target
+  slti $1, reg_cycles, -4096
+  bne $1, $0, \target
+  nop
+.endm
+
+indirect_event_arm:
+  srl $4, $4, 2
+  j indirect_event
+  sll $4, $4, 2                   # (delay slot)
+indirect_event_thumb:
+  srl $4, $4, 1
+  sll $4, $4, 1
+indirect_event:
+  sw $4, REG_PC($16)
+  collapse_flags
+  save_registers
+  move $4, reg_cycles
+  cfncall update_gba_dynarec, 0
+  bltz $2, return_to_main         # Exit if a frame is complete (bit 31 is set)
+  and reg_cycles, $2, 0x7FFF      # (delay slot)
+  j lookup_pc
+  nop
+
 defsymbl(mips_indirect_branch_arm)
+  indirect_check_events indirect_event_arm
   ibtc_key_arm
   ibtc_branch block_lookup_address_arm, 1
 
 defsymbl(mips_indirect_branch_thumb)
+  indirect_check_events indirect_event_thumb
   ibtc_key_thumb
   ibtc_branch block_lookup_address_thumb, 2
 
@@ -359,11 +388,13 @@ defsymbl(mips_indirect_branch_dual)
   addiu $1, $0, -33
   and $2, $2, $1                  # going to ARM mode
   sw $2, REG_CPSR($16)
+  indirect_check_events indirect_event_arm
   ibtc_key_arm
   ibtc_branch block_lookup_address_arm, 1
 1:
   ori $2, $2, 0x20                # going to Thumb mode
   sw $2, REG_CPSR($16)
+  indirect_check_events indirect_event_thumb
   ibtc_key_thumb
   ibtc_branch block_lookup_address_thumb, 2
 

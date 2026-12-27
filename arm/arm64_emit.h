@@ -1984,6 +1984,14 @@ static u8 *emit_block_load(u8 *translation_ptr, u32 rn, u32 reg_list,
   aa64_emit_cmpi(reg_r3, 0);                                                  \
   aa64_emit_csneg(reg_r3, reg_r3, reg_r3, ccode_ge);                          \
 
+/* Processes an event if it is time for it, and goes on */
+#define generate_event_check(type)                                            \
+{                                                                             \
+  u8 *event_checked;                                                          \
+  generate_branch_cycle_update(event_checked, pc);                            \
+  generate_branch_patch_unconditional(event_checked, translation_ptr);        \
+}                                                                             \
+
 #define generate_translation_gate(type)                                       \
   generate_load_pc(reg_a0, pc);                                               \
   generate_indirect_branch_no_cycle_update(type)                              \

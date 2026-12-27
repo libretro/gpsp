@@ -2219,6 +2219,14 @@ void *div6, *divarm7;
   cycle_count += 14 + 32;                                                     \
   generate_function_call(divarm7);
 
+/* Processes an event if it is time for it, and goes on */
+#define generate_event_check(type)                                            \
+{                                                                             \
+  u8 *event_checked;                                                          \
+  generate_branch_cycle_update(event_checked, pc, type);                      \
+  generate_branch_patch_unconditional(event_checked, translation_ptr);        \
+}                                                                             \
+
 #define generate_translation_gate(type)                                       \
   generate_update_pc(pc);                                                     \
   generate_indirect_branch_no_cycle_update(type)                              \

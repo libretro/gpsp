@@ -642,6 +642,50 @@ static const u32 code_wait[] = {
    0x03007ffc, 0x84000040, 0x040000d4, 0x02000100, 0x04000200,
 };
 
+/* What a program that crashed may run into: all of IWRAM has the same word. The core
+ * still has to return after each frame.
+ *
+ *   mov r8, #0x02000000;  mov r0, #1;  str r0, [r8]
+ *   ldr r0, =0x03000000;  ldr r1, =word;  ldr r2, =0x1F00
+ * 1: str r1, [r0], #4;  subs r2, r2, #1;  bne 1b
+ *   ldr r0, =entry;  bx r0
+ *
+ * The words are: andeq r0, r0, r0;  the same as Thumb code (lsl r0, r0, #0);  beq to
+ * the instruction after the next;  an instruction with the condition 15;  and
+ * ldmlsib r9, {r1-r5, r7, r8, r10, r12, lr}. */
+static const u32 code_run_nothing[] = {
+   0xe3a08402, 0xe3a00001, 0xe5880000, 0xe59f0018, 0xe59f1018, 0xe59f2018,
+   0xe4801004, 0xe2522001, 0x1afffffc, 0xe59f000c, 0xe12fff10, 0x03000000,
+   0x00000000, 0x00001f00, 0x03000000,
+};
+static const u32 code_run_nothing_thumb[] = {
+   0xe3a08402, 0xe3a00001, 0xe5880000, 0xe59f0018, 0xe59f1018, 0xe59f2018,
+   0xe4801004, 0xe2522001, 0x1afffffc, 0xe59f000c, 0xe12fff10, 0x03000000,
+   0x00000000, 0x00001f00, 0x03000001,
+};
+static const u32 code_run_branches[] = {
+   0xe3a08402, 0xe3a00001, 0xe5880000, 0xe59f0018, 0xe59f1018, 0xe59f2018,
+   0xe4801004, 0xe2522001, 0x1afffffc, 0xe59f000c, 0xe12fff10, 0x03000000,
+   0x0a000000, 0x00001f00, 0x03000000,
+};
+static const u32 code_run_reserved[] = {
+   0xe3a08402, 0xe3a00001, 0xe5880000, 0xe59f0018, 0xe59f1018, 0xe59f2018,
+   0xe4801004, 0xe2522001, 0x1afffffc, 0xe59f000c, 0xe12fff10, 0x03000000,
+   0xf0800001, 0x00001f00, 0x03000000,
+};
+static const u32 code_run_long[] = {
+   0xe3a08402, 0xe3a00001, 0xe5880000, 0xe59f0018, 0xe59f1018, 0xe59f2018,
+   0xe4801004, 0xe2522001, 0x1afffffc, 0xe59f000c, 0xe12fff10, 0x03000000,
+   0x993955be, 0x00001f00, 0x03000000,
+};
+
+/* Indirect branches only:  adr r0, t;  mov r8, #0x02000000;  mov r1, #1
+ *   str r1, [r8]
+ * t: bx r0 */
+static const u32 code_run_indirect[] = {
+   0xe28f0008, 0xe3a08402, 0xe3a01001, 0xe5881000, 0xe12fff10,
+};
+
 struct cpu_case
 {
    const char *name;
@@ -709,6 +753,12 @@ static const struct cpu_case cases[] = {
    CASE("jumps to the I/O registers", code_io_memory, 8, 0, 0x800, 0),
    CASE("loops that wait",            code_wait, 8, 3, 0xf87ee888, 4),
    CASE("loops that wait",            code_wait, 8, 4, 0xd4aec4ef, 4),
+   CASE("no branch in RAM",          code_run_nothing, 4, 0, 1, 0),
+   CASE("no branch in RAM, Thumb",   code_run_nothing_thumb, 4, 0, 1, 0),
+   CASE("more branches than fit",    code_run_branches, 4, 0, 1, 0),
+   CASE("the reserved condition",    code_run_reserved, 4, 0, 1, 0),
+   CASE("long conditional code",     code_run_long, 4, 0, 1, 0),
+   CASE("indirect branches only",     code_run_indirect, 4, 0, 1, 0),
    CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
    CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
    CASE("flags over a branch and an interrupt, ARM",

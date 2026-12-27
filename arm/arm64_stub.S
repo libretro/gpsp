@@ -240,11 +240,36 @@ defsymbl(a64_cheat_hook)
 #define ibtc_key_thumb()                                                     ;\
   orr w1, w0, #1                                                             ;\
 
+// A program that only has such branches gets no events from the direct ones. So
+// these look too, but only if the last one is long overdue.
+
+#define indirect_check_events(type)                                          ;\
+  cmn reg_cycles, #1, lsl #12             /* less than -4096?              */;\
+  b.mi indirect_event_##type                                                 ;\
+
+indirect_event_arm:
+  and w0, w0, #0xFFFFFFFC
+  b indirect_event
+indirect_event_thumb:
+  and w0, w0, #0xFFFFFFFE
+indirect_event:
+  str w0, [reg_base, #REG_PC]
+  consolidate_flags(w0)
+  store_registers()
+  mov w0, reg_cycles
+  bl update_gba_dynarec
+  tbnz w0, #31, return_to_main
+  and reg_cycles, w0, 0x7fff
+  ldr w0, [reg_base, #REG_PC]
+  b lookup_pc
+
 defsymbl(a64_indirect_branch_arm)
+  indirect_check_events(arm)
   ibtc_key_arm()
   ibtc_branch(arm)
 
 defsymbl(a64_indirect_branch_thumb)
+  indirect_check_events(thumb)
   ibtc_key_thumb()
   ibtc_branch(thumb)
 
@@ -254,11 +279,13 @@ defsymbl(a64_indirect_branch_dual)
   add w0, w0, #2                          // two LSB are cleared after
   and w2, w2, #0xFFFFFFDF                 // going to ARM mode
   str w2, [reg_base, #REG_CPSR]
+  indirect_check_events(arm)
   ibtc_key_arm()
   ibtc_branch(arm)
 1:
   orr w2, w2, #0x20                       // going to Thumb mode
   str w2, [reg_base, #REG_CPSR]
+  indirect_check_events(thumb)
   ibtc_key_thumb()
   ibtc_branch(thumb)
 

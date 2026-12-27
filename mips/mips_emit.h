@@ -1967,6 +1967,14 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
   mips_emit_subu(reg_r3, reg_r3, reg_a0);                                     \
 
 
+/* Processes an event if it is time for it, and goes on */
+#define generate_event_check(type)                                            \
+{                                                                             \
+  u8 *event_checked;                                                          \
+  generate_branch_cycle_update(event_checked, pc);                            \
+  generate_branch_patch_unconditional(event_checked, translation_ptr);        \
+}                                                                             \
+
 #define generate_translation_gate(type)                                       \
   generate_load_pc(reg_a0, pc);                                               \
   generate_indirect_branch_no_cycle_update(type)                              \
