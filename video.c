@@ -251,6 +251,7 @@ static s32 obj_line_left[4], obj_line_right[4];
 /* Active layers, back to front. Bit 2 is set for objects. */
 static u32 layer_order[8];
 static u32 layer_count;
+static u32 layer_mask;   /* The layers in there: bits 0 to 3 BGs, bit 4 OBJ */
 
 /* Brighten/darken work through a palette of 1024 colors, indexed by the
  * color index plus the 1st target bit: the lower half is the palette itself
@@ -1721,6 +1722,7 @@ static void order_layers(u32 layer_flags, u32 vcnt)
   u32 count = 0;
 
   layer_count = 0;
+  layer_mask = layer_flags & 0x0F;
   if (!layer_flags)
     return;
 
@@ -1736,8 +1738,10 @@ static void order_layers(u32 layer_flags, u32 vcnt)
 
     if ((layer_flags & 0x10) &&
         (obj_priority_count[priority][vcnt] || obj_resolve[vcnt] ||
-         obj_mosaic[vcnt]))
+         obj_mosaic[vcnt])) {
       layer_order[count++] = priority | 0x04;
+      layer_mask |= 0x10;
+    }
   }
   layer_count = count;
 }
@@ -1911,6 +1915,15 @@ static void render_backdrop(
     scanline[start] = pixcol;
 }
 
+/* The layers that alpha blending applies to. Only these (and semi-transparent
+ * objects) need the pixel that is below them. */
+SPECIALIZE u32 blending_layers(u32 enable_flags)
+{
+  const u32 bldcnt = read_ioreg(REG_BLDCNT);
+  return ((enable_flags & 0x20) &&
+          ((bldcnt >> 6) & 0x03) == COL_EFFECT_BLEND) ? (bldcnt & 0x1F) : 0;
+}
+
 /* Renders all the available and enabled layers (in tiled mode).
  * Walks the list of layers in visibility order and renders them in the
  * specified mode (taking into consideration the first layer, etc). */
@@ -1919,7 +1932,7 @@ SPECIALIZE void render_tile_layers(
   u32 start, u32 end, void *scanline, u32 enable_flags)
 {
   const u32 video_mode = read_ioreg(REG_DISPCNT) & 0x07;
-  const u32 bldcnt = read_ioreg(REG_BLDCNT);
+  const u32 blending = blending_layers(enable_flags);
   const bool has_trans_obj = obj_alpha_count[read_ioreg(REG_VCOUNT)] != 0;
   u32 base = 1, lnum;
 
@@ -1928,7 +1941,7 @@ SPECIALIZE void render_tile_layers(
     if (layer & 0x04) {
       if (enable_flags & 0x10) {
         /* Skip stacking if no blending can happen to this layer */
-        const bool blends = has_trans_obj || (bldcnt & 0x10);
+        const bool blends = has_trans_obj || (blending & 0x10);
 
         /* If it's the first layer, make sure to fill with backdrop color. */
         if (base)
@@ -1940,7 +1953,7 @@ SPECIALIZE void render_tile_layers(
       }
     }
     else if ((enable_flags >> layer) & 1) {
-      const bool blends = has_trans_obj || ((bldcnt >> layer) & 1);
+      const bool blends = ((blending >> layer) & 1) != 0;
       const pixmode mode =
         (bgmode == STACK32 && !blends) ? INDEX32 : bgmode;
 
@@ -1972,7 +1985,7 @@ SPECIALIZE void render_bitmap_layers(
   const bitmap_render_function *renderers,
   u32 start, u32 end, void *scanline, u32 enable_flags)
 {
-  const u32 bldcnt = read_ioreg(REG_BLDCNT);
+  const u32 blending = blending_layers(enable_flags);
   const bool has_trans_obj = obj_alpha_count[read_ioreg(REG_VCOUNT)] != 0;
   u32 lnum;
 
@@ -1983,13 +1996,13 @@ SPECIALIZE void render_bitmap_layers(
     if (layer & 0x04) {
       if (enable_flags & 0x10) {
         /* Skip stacking if no blending can happen to this layer */
-        const bool blends = has_trans_obj || (bldcnt & 0x10);
+        const bool blends = has_trans_obj || (blending & 0x10);
         render_objs_layer((objmode == STACK32 && !blends) ? INDEX32 : objmode,
                           layer & 0x3, start, end, scanline);
       }
     }
     else if (enable_flags & 0x04) {
-      const bool blends = has_trans_obj || (bldcnt & 0x04);
+      const bool blends = (blending & 0x04) != 0;
       const bool mosaic = (read_ioreg(REG_BG2CNT) & 0x40) &&
                           (read_ioreg(REG_MOSAIC) & 0xF);
       const bm_rendmode rendmode =
@@ -2059,21 +2072,32 @@ static void render_w_effects(
   const u32 video_mode = read_ioreg(REG_DISPCNT) & 0x07;
   const bool colors = (video_mode == 3 || video_mode == 5);
   const u32 bldcnt = read_ioreg(REG_BLDCNT);
-  const bool obj_blend = obj_alpha_count[read_ioreg(REG_VCOUNT)] != 0;
+  const u32 bldalpha = read_ioreg(REG_BLDALPHA);
+
+  /* Only the layers that are visible here (and the backdrop) can be targets */
+  const u32 visible = (layer_mask & enable_flags) | 0x20;
+
+  /* Blending needs a 2nd target */
+  const bool has_below = ((bldcnt >> 8) & visible) != 0;
+  bool obj_blend = has_below && (visible & 0x10) &&
+                   obj_alpha_count[read_ioreg(REG_VCOUNT)] != 0;
   u32 effect = COL_EFFECT_NONE;
   u32 tmp_buf[240];
 
   /* The window bits can disable effects. Without a 1st target layer no effect
    * will really happen. */
-  if ((enable_flags & 0x20) && (bldcnt & 0x3F))
+  if ((enable_flags & 0x20) && (bldcnt & visible))
     effect = (bldcnt >> 6) & 0x03;
 
-  if (effect == COL_EFFECT_BLEND) {
-    /* It needs a 2nd target too. If the 1st one is 100% opacity and the 2nd is
-     * 0%, just render regularly. */
-    if (!(bldcnt & 0x3F00) ||
-        (read_ioreg(REG_BLDALPHA) & 0x1F1F) == 0x001F)
+  if (effect <= COL_EFFECT_BLEND) {
+    /* If the 1st target is 100% opacity and the 2nd is 0%, just render
+     * regularly. With the other effects that is not the same: an object that
+     * blends does not get brighter or darker. */
+    const bool opaque = (bldalpha & 0x10) && !(bldalpha & 0x1F00);
+    if (!has_below || opaque)
       effect = COL_EFFECT_NONE;
+    if (opaque)
+      obj_blend = false;
   }
   else if (effect != COL_EFFECT_NONE) {
     /* If the factor is zero, it's the same as "regular" rendering. */

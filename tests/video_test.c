@@ -435,6 +435,11 @@ static void random_scene(u32 mode, u32 objs, int effects)
       write_ioreg(REG_BLDCNT,   rnd(0x4000));
       write_ioreg(REG_BLDALPHA, rnd(0x2000) & 0x1F1F);
       write_ioreg(REG_BLDY,     rnd(32));
+      /* Without a 2nd target that is visible, or with nothing of its color */
+      if (!rnd(4))
+         write_ioreg(REG_BLDCNT, (read_ioreg(REG_BLDCNT) & 0xFF) | (0x100 << off));
+      if (!rnd(4))
+         write_ioreg(REG_BLDALPHA, 0x10 | rnd(16));
    }
 
    /* The same layers and effects in and out of a window */
