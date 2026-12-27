@@ -353,7 +353,10 @@ static void model_line(u32 y, u16 *line)
    }
 }
 
-static void random_scene(u32 mode, u32 objs, int effects)
+/* Any registers, or those for something in particular */
+enum { SCENE_ANY, SCENE_BLEND_OBJECTS };
+
+static void random_scene(u32 mode, u32 objs, int effects, u32 what)
 {
    u32 i, off;
 
@@ -442,6 +445,15 @@ static void random_scene(u32 mode, u32 objs, int effects)
          write_ioreg(REG_BLDALPHA, 0x10 | rnd(16));
    }
 
+   /* Objects that blend, some of them, and mosaic of some others */
+   if (what == SCENE_BLEND_OBJECTS)
+   {
+      write_ioreg(REG_BLDCNT, 0x3F00);
+      write_ioreg(REG_BLDALPHA, rnd(16) | (1 + rnd(16)) << 8);
+      write_ioreg(REG_MOSAIC, (1 + rnd(15)) << 8);
+      return;
+   }
+
    /* The same layers and effects in and out of a window */
    if (rnd(2))
    {
@@ -494,22 +506,25 @@ static int check_scene(const char *what, u32 scene)
 
 int main(void)
 {
-   static const struct { const char *name; u32 mode, objs; int fx; } tests[] = {
-      { "text backgrounds",             0,   0, 0 },
-      { "text and affine backgrounds",  1,   0, 0 },
-      { "affine backgrounds",           2,   0, 0 },
-      { "bitmap, 240x160 colors",       3,   0, 0 },
-      { "bitmap, 240x160 palette",      4,   0, 0 },
-      { "bitmap, 160x128 colors",       5,   0, 0 },
-      { "a few objects",                0,  12, 0 },
-      { "many objects",                 0, 128, 0 },
-      { "objects over a bitmap",        4,  64, 0 },
-      { "effects, mode 0",              0,  64, 1 },
-      { "effects, mode 1",              1,  32, 1 },
-      { "effects, mode 2",              2,  64, 1 },
-      { "effects, mode 3",              3,  64, 1 },
-      { "effects, mode 4",              4,  64, 1 },
-      { "effects, mode 5",              5,  64, 1 }
+   static const struct { 
+      const char *name; u32 mode, objs; int fx; u32 what;
+   } tests[] = {
+      { "text backgrounds",             0,   0, 0, SCENE_ANY },
+      { "text and affine backgrounds",  1,   0, 0, SCENE_ANY },
+      { "affine backgrounds",           2,   0, 0, SCENE_ANY },
+      { "bitmap, 240x160 colors",       3,   0, 0, SCENE_ANY },
+      { "bitmap, 240x160 palette",      4,   0, 0, SCENE_ANY },
+      { "bitmap, 160x128 colors",       5,   0, 0, SCENE_ANY },
+      { "a few objects",                0,  12, 0, SCENE_ANY },
+      { "many objects",                 0, 128, 0, SCENE_ANY },
+      { "objects over a bitmap",        4,  64, 0, SCENE_ANY },
+      { "objects that blend",           0,  32, 0, SCENE_BLEND_OBJECTS },
+      { "effects, mode 0",              0,  64, 1, SCENE_ANY },
+      { "effects, mode 1",              1,  32, 1, SCENE_ANY },
+      { "effects, mode 2",              2,  64, 1, SCENE_ANY },
+      { "effects, mode 3",              3,  64, 1, SCENE_ANY },
+      { "effects, mode 4",              4,  64, 1, SCENE_ANY },
+      { "effects, mode 5",              5,  64, 1, SCENE_ANY }
    };
    int failed = 0;
    u32 i, scene;
@@ -520,7 +535,8 @@ int main(void)
       int fails = 0;
       for (scene = 0; scene < SCENES; scene++)
       {
-         random_scene(tests[i].mode, tests[i].objs, tests[i].fx);
+         random_scene(tests[i].mode, tests[i].objs, tests[i].fx,
+               tests[i].what);
          if (check_scene(tests[i].name, scene) && ++fails == 3)
             break;
       }

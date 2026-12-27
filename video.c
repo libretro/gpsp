@@ -1704,9 +1704,8 @@ static void order_obj(u32 video_mode)
       box->bottom = endy;
     }
 
-    /* With mosaic, the last pixel can stay for the rest of a step. */
     left  = MAX(obj_x, 0);
-    right = MIN(obj_x + obj_width + ((attr0 & 0x1000) ? 15 : 0), 240);
+    right = MIN(obj_x + obj_width, 240);
 
     /* Add the object to the list of each row. */
     for (; row < endy; row++) {
@@ -2098,9 +2097,12 @@ static void render_w_effects(
    * "regular" rendering. */
   const bool opaque = (bldalpha & 0x10) && !(bldalpha & 0x1F00);
 
-  /* Where semi-transparent objects can blend */
+  /* Where semi-transparent objects can blend. With mosaic, a pixel can stay for the
+   * rest of a step. That does not take mosaic of its own object: a transparent
+   * pixel of another one on top has the same effect. */
   const u32 left  = MAX(start, obj_alpha_left[vcount]);
-  const u32 right = MIN(end, obj_alpha_right[vcount]);
+  const u32 right = MIN(end, obj_alpha_right[vcount] +
+                             (obj_mosaic[vcount] ? 15U : 0U));
   const bool obj_blend = has_below && (visible & 0x10) && left < right;
   u32 effect = COL_EFFECT_NONE;
   u32 tmp_buf[240];
