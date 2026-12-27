@@ -1918,6 +1918,309 @@ u16 io_registers[512];
 #define cond_ge()  ((s32)(n_value ^ v_value) >= 0)
 #define cond_gt()  (z_value != 0 && cond_ge())
 
+/* Loops that wait for something to change, like a flag of an interrupt handler or
+ * VCOUNT. Between two calls of update_gba nothing changes what they read. So if a
+ * round of one leaves all registers as they were, the others until the next call do
+ * the same, and only their time matters.
+ *
+ * This is looked for after update_gba, when a program that waits is in its loop. It
+ * works on what is left to run: while there is some set aside, the main loop stops
+ * at idle_continue first. So it can run a round one instruction at a time. */
+#define IDLE_MAX_STEPS  24      /* Instructions of a round */
+#define IDLE_LOOK_AGAIN 256     /* Cycles */
+
+static struct
+{
+  s32 aside;          /* Cycles that are left, other than those to run now */
+  s32 round_cycles;   /* What was left at the start of the round, 0 if in none */
+  u32 round, steps;
+  u32 start;          /* Address of the loop */
+  u32 pause;          /* How many calls of update_gba not to look after */
+  u32 misses;         /* How often no loop was found, in a row */
+  u32 regs[16];       /* At the start of the round, with the CPSR instead of the PC */
+} idle_check;
+
+typedef enum { IDLE_NO, IDLE_YES, IDLE_LOAD } idle_type;
+
+/* Whether an instruction only changes registers and flags. For a load, this gives
+ * the address, with the registers as they are. */
+static idle_type idle_thumb(u32 opcode, u32 pc, u32 *address)
+{
+  const u32 base = reg[(opcode >> 3) & 7];
+  const u32 imm = (opcode >> 6) & 31;
+
+  switch(opcode >> 11)
+  {
+    case 0x08:                          /* ALU operations, high registers */
+      if((opcode & 0x700) == 0x700)     /* BX */
+        return IDLE_NO;
+      if((opcode & 0x487) == 0x487 && (opcode & 0x300) != 0x100)
+        return IDLE_NO;                 /* To the PC */
+      return IDLE_YES;
+    case 0x09:
+      *address = ((pc + 4) & ~3U) + (opcode & 0xFF) * 4;
+      return IDLE_LOAD;
+    case 0x0A:
+    case 0x0B:
+      *address = base + reg[imm & 7];
+      return ((opcode >> 9) & 7) < 3 ? IDLE_NO : IDLE_LOAD;
+    case 0x0D:
+      *address = base + imm * 4;
+      return IDLE_LOAD;
+    case 0x0F:
+      *address = base + imm;
+      return IDLE_LOAD;
+    case 0x11:
+      *address = base + imm * 2;
+      return IDLE_LOAD;
+    case 0x13:
+      *address = reg[REG_SP] + (opcode & 0xFF) * 4;
+      return IDLE_LOAD;
+    case 0x1A:
+    case 0x1B:                          /* Conditional branches */
+      return ((opcode >> 8) & 15) < 14 ? IDLE_YES : IDLE_NO;
+    case 0x14:
+    case 0x15:                          /* ADD to the PC or SP */
+    case 0x1C:                          /* B */
+      return IDLE_YES;
+    default:                            /* Shifts, ADD, SUB, MOV and CMP */
+      return (opcode >> 11) < 8 ? IDLE_YES : IDLE_NO;
+  }
+}
+
+static idle_type idle_arm(u32 opcode, u32 pc, u32 *address)
+{
+  const u32 rn = (opcode >> 16) & 15;
+  const u32 rm = opcode & 15;
+  const bool to_pc = ((opcode >> 12) & 15) == REG_PC;
+  u32 offset;
+
+  *address = (rn == REG_PC) ? pc + 8 : reg[rn];
+  switch((opcode >> 25) & 7)
+  {
+    case 0:
+      if((opcode & 0x90) == 0x90)
+      {
+        /* LDRH, LDRSB and LDRSH without writeback */
+        if((opcode & 0x01300000) != 0x01100000 || !(opcode & 0x60) || to_pc)
+          return IDLE_NO;
+        if(opcode & 0x00400000)
+          offset = ((opcode >> 4) & 0xF0) | rm;
+        else if(rm != REG_PC)
+          offset = reg[rm];
+        else
+          return IDLE_NO;
+        *address += (opcode & 0x00800000) ? offset : 0 - offset;
+        return IDLE_LOAD;
+      }
+      /* fallthrough */
+    case 1:
+      /* Data processing, but not MRS, MSR and BX */
+      return ((opcode & 0x01900000) == 0x01000000 || to_pc) ? IDLE_NO : IDLE_YES;
+    case 3:
+      if((opcode & 0xFF0) || rm == REG_PC)      /* Shifts */
+        return IDLE_NO;
+      /* fallthrough */
+    case 2:
+      /* LDR and LDRB without writeback */
+      if((opcode & 0x01300000) != 0x01100000 || to_pc)
+        return IDLE_NO;
+      offset = (opcode & 0x02000000) ? reg[rm] : opcode & 0xFFF;
+      *address += (opcode & 0x00800000) ? offset : 0 - offset;
+      return IDLE_LOAD;
+    case 5:
+      return (opcode & 0x01000000) ? IDLE_NO : IDLE_YES;    /* B, not BL */
+    default:
+      return IDLE_NO;
+  }
+}
+
+/* Whether what is at an address only changes in update_gba, or if the program
+ * writes to it. The devices of cartridges may do so when they are read. */
+static bool idle_address(u32 address)
+{
+  switch(address >> 24)
+  {
+    case 0x02: case 0x03: case 0x05: case 0x06: case 0x07:
+    case 0x09: case 0x0A: case 0x0B: case 0x0C:
+      return true;
+    case 0x04:
+      address &= 0xFFFFFC;
+      return address <= 0x04 ||                     /* DISPSTAT, VCOUNT */
+       (address >= 0x100 && address < 0x110) ||     /* Timers */
+       address == 0x130 ||                          /* KEYINPUT */
+       address == 0x200 || address == 0x208;        /* IE, IF, IME */
+    case 0x08:
+      return (address & 0xFFFFFF) >= 0x100;         /* Not the RTC and such */
+    default:
+      return false;
+  }
+}
+
+/* Classifies the instruction at an address, in the 32KB at code */
+static idle_type idle_instruction(const u8 *code, u32 pc, u32 *opcode,
+ u32 *address)
+{
+  if(reg[REG_CPSR] & 0x20)
+  {
+    *opcode = readaddress16(code, pc & 0x7FFF);
+    return idle_thumb(*opcode, pc, address);
+  }
+  *opcode = readaddress32(code, pc & 0x7FFF);
+  return idle_arm(*opcode, pc, address);
+}
+
+/* Whether there is a branch back to the PC or to a bit before it, with nothing up
+ * to there that a loop that waits does not have. */
+static bool idle_candidate(const u8 *code, u32 pc)
+{
+  const bool thumb = (reg[REG_CPSR] & 0x20) != 0;
+  const u32 size = thumb ? 2 : 4;
+  const u32 page = pc >> 15;
+  u32 at, opcode, address;
+
+  for(at = pc; at < pc + IDLE_MAX_STEPS * size && (at >> 15) == page; at += size)
+  {
+    bool branch, always;
+    u32 target;
+
+    if(idle_instruction(code, at, &opcode, &address) == IDLE_NO)
+      return false;
+    if(!thumb)
+    {
+      branch = ((opcode >> 25) & 7) == 5;
+      always = (opcode >> 28) == 0xE;
+      target = at + 8 + (u32)((s32)(opcode << 8) >> 6);
+    }
+    else
+    {
+      always = (opcode >> 11) == 0x1C;
+      branch = always || (opcode >> 12) == 0xD;
+      target = at + 4 + (always ? (u32)((s32)(opcode << 21) >> 20) :
+       (u32)((s8)opcode * 2));
+    }
+    if(branch && target <= pc)
+      return pc - target < IDLE_MAX_STEPS * size;
+    if(branch && always)
+      return false;
+  }
+  return false;
+}
+
+/* Runs one instruction if it is one that such a loop can have, else all that is
+ * left. Returns the cycles to run now. */
+static s32 idle_step(s32 cycles_remaining)
+{
+  const u8 *code = memory_map_read[(reg[REG_PC] >> 15) & 0x1FFF];
+  u32 opcode, address;
+  idle_type type = IDLE_NO;
+
+  if(cycles_remaining > 1 && idle_check.steps++ < IDLE_MAX_STEPS &&
+   ((reg[REG_PC] ^ idle_check.start) >> 15) == 0)
+    type = idle_instruction(code, reg[REG_PC], &opcode, &address);
+
+  if(type == IDLE_NO || (type == IDLE_LOAD && !idle_address(address)))
+  {
+    idle_check.round_cycles = 0;
+    return cycles_remaining;
+  }
+  idle_check.aside = cycles_remaining - 1;
+  return 1;
+}
+
+/* Looks for a loop at the PC, and starts a round of it. */
+static s32 idle_look(s32 cycles_remaining)
+{
+  const u32 pc = reg[REG_PC];
+  const u8 *code;
+
+  /* The BIOS stops the CPU to wait, and interrupts start in it. */
+  if((pc >> 24) == 0 || (pc >> 24) == 0x04 || !idle_address(pc) ||
+   (code = memory_map_read[pc >> 15]) == NULL || !idle_candidate(code, pc))
+  {
+    /* It may get to such a loop before the next call, so look again in a while.
+     * But a program that did not wait for some time mostly goes on like that:
+     * look less often then. */
+    if(++idle_check.misses > 16)
+      idle_check.pause = 7;
+    else if(cycles_remaining > IDLE_LOOK_AGAIN)
+    {
+      idle_check.aside = cycles_remaining - IDLE_LOOK_AGAIN;
+      return IDLE_LOOK_AGAIN;
+    }
+    return cycles_remaining;
+  }
+
+  /* Finding that a loop changes its registers takes longer. */
+  if(++idle_check.misses > 16)
+    idle_check.pause = 15;
+
+  /* What update_gba changed can take a few rounds to get to all registers. */
+  idle_check.round = (idle_check.misses > 16) ? 2 : 0;
+  idle_check.round_cycles = cycles_remaining;
+  idle_check.steps = 0;
+  idle_check.start = pc;
+  memcpy(idle_check.regs, reg, sizeof(idle_check.regs));
+  idle_check.regs[REG_PC] = reg[REG_CPSR];
+  return idle_step(cycles_remaining);
+}
+
+/* Goes on when the cycles to run now are over, but not those set aside. The PC and
+ * the CPSR have to be up to date. */
+static NO_INLINE s32 idle_continue(s32 cycles_remaining)
+{
+  cycles_remaining += idle_check.aside;
+  idle_check.aside = 0;
+
+  if(cycles_remaining <= 0)
+  {
+    idle_check.round_cycles = 0;
+    return cycles_remaining;
+  }
+  if(!idle_check.round_cycles)
+    return idle_look(cycles_remaining);
+
+  if(reg[REG_PC] == idle_check.start)
+  {
+    const s32 round_cycles = idle_check.round_cycles - cycles_remaining;
+    const u32 cpsr = idle_check.regs[REG_PC];
+
+    idle_check.regs[REG_PC] = reg[REG_PC];
+    if(cpsr == reg[REG_CPSR] && !memcmp(idle_check.regs, reg, sizeof(idle_check.regs)))
+    {
+      /* Skip as many as fit */
+      cycles_remaining %= round_cycles;
+      idle_check.round_cycles = 0;
+      idle_check.pause = idle_check.misses = 0;
+      return cycles_remaining;
+    }
+    if(++idle_check.round == 3)
+    {
+      idle_check.round_cycles = 0;
+      return cycles_remaining;
+    }
+    idle_check.round_cycles = cycles_remaining;
+    idle_check.steps = 0;
+    memcpy(idle_check.regs, reg, sizeof(idle_check.regs));
+    idle_check.regs[REG_PC] = reg[REG_CPSR];
+  }
+  return idle_step(cycles_remaining);
+}
+
+/* Starts to look for a loop after update_gba. The addresses that the overrides and
+ * the cheats have are compared with every PC, so these are left alone. */
+static INLINE s32 idle_begin(s32 cycles_remaining, u32 cheat_hook, u32 idle_loop)
+{
+  if(idle_check.pause)
+  {
+    idle_check.pause--;
+    return cycles_remaining;
+  }
+  if(cycles_remaining <= 1 || (cheat_hook & idle_loop) != 0xFFFFFFFF)
+    return cycles_remaining;
+  return idle_continue(cycles_remaining);
+}
+
 static u32 execute_arm_internal(u32 cycles, const bool uncached_only)
 {
   /* The flags: Z is set if z_value is 0, N and V are the upper bits of n_value
@@ -1950,6 +2253,8 @@ static u32 execute_arm_internal(u32 cycles, const bool uncached_only)
     /* Do not execute until CPU is active */
     if(reg[CPU_HALT_STATE] != CPU_ACTIVE)
     {
+       cycles_remaining += idle_check.aside;
+       idle_check.aside = 0;
        update_ret = update_gba(cycles_remaining);
        if(completed_frame(update_ret))
           return update_ret;
@@ -3389,14 +3694,7 @@ arm_cycles:
        fetch_cycles(arm, 1, false);
 
     } while(cycles_remaining > 0);
-
-    reg[REG_PC] = pc;
-    collapse_flags();
-    update_ret = update_gba(cycles_remaining);
-    if (completed_frame(update_ret))
-       return update_ret;
-    cycles_remaining = cycles_to_run(update_ret);
-    continue;
+    goto out_of_cycles;
 
 thumb_loop:
     pc = reg[REG_PC] & ~0x01;
@@ -3845,12 +4143,21 @@ thumb_cycles:
 
     } while(cycles_remaining > 0);
 
+out_of_cycles:
     reg[REG_PC] = pc;
     collapse_flags();
+    if(!uncached_only && idle_check.aside)
+    {
+       cycles_remaining = idle_continue(cycles_remaining);
+       if(cycles_remaining > 0)
+          continue;
+    }
     update_ret = update_gba(cycles_remaining);
     if (completed_frame(update_ret))
        return update_ret;
     cycles_remaining = cycles_to_run(update_ret);
+    if(!uncached_only)
+       cycles_remaining = idle_begin(cycles_remaining, cheat_hook, idle_loop);
     continue;
 
 leave_uncached:
@@ -3880,6 +4187,8 @@ alert:
        check_and_raise_interrupts();
     if(cpu_alert & CPU_ALERT_HALT)
     {
+       cycles_remaining += idle_check.aside;
+       idle_check.aside = 0;
        update_ret = update_gba(cycles_remaining);
        if (completed_frame(update_ret))
           return update_ret;

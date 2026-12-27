@@ -579,6 +579,53 @@ static const u32 code_io_memory[] = {
    0x112fff10, 0xe5882000, 0xeafffffe,
 };
 
+/* Waits in several ways, and counts how often a loop runs after each of them, for
+ * four frames. So the result depends on when a wait ends, to a few cycles. Word 0
+ * has the counts, word 1 the number of frames.
+ *
+ *   (IRQ and SYS stacks; r9 = 0x03000000, r10 = 0x04000000, r11 = 0x02000000,
+ *    r6 = r7 = 0; V-blank interrupt enabled; timer 0 runs, with 1024 cycles)
+ * frame:
+ *   mov r0, #0;  str r0, [r9]
+ * 1: ldr r0, [r9];  cmp r0, #0;  beq 1b            (set by the handler)
+ *   count until line 200
+ * 1: ldrh r0, [r10, #6];  cmp r0, #20;  bne 1b
+ *   count until line 25;  mov r2, #0;  mov r3, #0;  mov r4, #0
+ * 1: mov r4, r3;  mov r3, r2;  ldrh r2, [r10, #4];  tst r4, #2;  beq 1b
+ *   add r7, r2, r7, ror #27;  count until line 50
+ *   add r1, r10, #0x100;  ldrh r5, [r1]
+ * 1: ldrh r0, [r1];  cmp r0, r5;  beq 1b
+ *   count until line 70
+ *   (Thumb, r0 = 0x04000000)
+ * 1: ldrh r1, [r0, #6];  cmp r1, #90;  bne 1b
+ *   count until line 100
+ *   add r6, r6, #1;  cmp r6, #4;  blt frame
+ *   str r7, [r11];  str r6, [r11, #4]
+ * 1: b 1b
+ *
+ * Counting until a line is, in ARM and in Thumb state:
+ *   mov r3, #0
+ * 1: add r3, r3, #1;  ldrh r0, [r10, #6];  cmp r0, #line;  bne 1b
+ *   add r7, r3, r7, ror #27 */
+static const u32 code_wait[] = {
+   0xe3a00012, 0xe121f000, 0xe59fd15c, 0xe3a0001f, 0xe121f000, 0xe59fd154,
+   0xe3a0a301, 0xe3a0b402, 0xe3a09403, 0xe59f0148, 0xe59f1148, 0xe5810000,
+   0xe3a00008, 0xe1ca00b4, 0xe28a8c02, 0xe3a00001, 0xe1c800b0, 0xe1c800b8,
+   0xe3a00883, 0xe28a1c01, 0xe5810000, 0xe3a07000, 0xe3a06000, 0xe3a00000,
+   0xe5890000, 0xe5990000, 0xe3500000, 0x0afffffc, 0xe3a03000, 0xe2833001,
+   0xe1da00b6, 0xe35000c8, 0x1afffffb, 0xe0837de7, 0xe1da00b6, 0xe3500014,
+   0x1afffffc, 0xe3a03000, 0xe2833001, 0xe1da00b6, 0xe3500019, 0x1afffffb,
+   0xe0837de7, 0xe3a02000, 0xe3a03000, 0xe3a04000, 0xe1a04003, 0xe1a03002,
+   0xe1da20b4, 0xe3140002, 0x0afffffa, 0xe0827de7, 0xe3a03000, 0xe2833001,
+   0xe1da00b6, 0xe3500032, 0x1afffffb, 0xe0837de7, 0xe28a1c01, 0xe1d150b0,
+   0xe1d100b0, 0xe1500005, 0x0afffffc, 0xe3a03000, 0xe2833001, 0xe1da00b6,
+   0xe3500046, 0x1afffffb, 0xe0837de7, 0xe28f0001, 0xe12fff10, 0x06002004,
+   0x295a88c1, 0x2300d1fc, 0x88c13301, 0xd1fb2964, 0x4700a000, 0xe0837de7,
+   0xe2866001, 0xe3560004, 0xbaffffc5, 0xe58b7000, 0xe58b6004, 0xeafffffe,
+   0xe59f0024, 0xe1d010b2, 0xe1c010b2, 0xe3a01001, 0xe3a00403, 0xe5801000,
+   0xe12fff1e, 0x03007fa0, 0x03007f00, 0x08000210, 0x03007ffc, 0x04000200,
+};
+
 struct cpu_case
 {
    const char *name;
@@ -643,6 +690,7 @@ static const struct cpu_case cases[] = {
    CASE("jump past the memory map",   code_high_pc,   4, 0, 1, 0),
    CASE("jumps to where there is no memory", code_no_memory, 8, 0, 0x800, 0),
    CASE("jumps to the I/O registers", code_io_memory, 8, 0, 0x800, 0),
+   CASE("loops that wait",            code_wait, 8, 3, 0x06c7c7d3, 4),
    CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
    CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
    CASE("flags over a branch and an interrupt, ARM",
