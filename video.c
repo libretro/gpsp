@@ -64,6 +64,7 @@ typedef enum
   INDEX16,    /* 16 bit: the index, to apply dark/bright later */
   INDEX32,    /* 32 bit: the index */
   STACK32,    /* 32 bit: the index, with the one that was there above it */
+  FRONT,      /* 16 bit: the color, if nothing was rendered there before */
   PIXCOPY,    /* 16 bit: the pixel one line below. For the object window */
   RESOLVE     /* 32 bit: the index and the priority. For all objects at once */
 } pixmode;
@@ -249,6 +250,12 @@ static bool obj_line_ready;
 /* Where each priority can be in the line: a bit for every 8 pixels of the screen */
 static u32 obj_line_blocks[4];
 
+/* When a line is rendered from front to back, this has the pixels that are done
+ * already. It has 4 bits for each, which is as much as they have in a tile, and 8
+ * more pixels at both sides of the screen, that count as done. */
+static u32 front_done[1 + 240 / 8 + 1];
+static const u16 *front_line;
+
 /* Active layers, back to front. Bit 2 is set for objects. */
 static u32 layer_order[8];
 static u32 layer_count;
@@ -348,6 +355,61 @@ SPECIALIZE void write_bg_run(
   }
 }
 
+/* Writes a pixel for FRONT, dst is where it is. */
+SPECIALIZE void write_front_pixel(u16 *dst, u32 color)
+{
+  const u32 x = (u32)(dst - front_line) + 8;
+  const u32 bits = 0xFU << ((x % 8) * 4);
+  if (!(front_done[x / 8] & bits)) {
+    front_done[x / 8] |= bits;
+    *dst = color;
+  }
+}
+
+/* Renders 8 pixels of 4 bits each for FRONT: all of them take part in one operation,
+ * to find those that are seen. shift is where the first one is in done. If this is
+ * the last layer, at the bottom, nothing has to know what it covers. */
+SPECIALIZE void write_front_pixels(
+  const int last, u16 *dst, u32 *done, u32 shift, u32 pixels, bool flip,
+  const t_palette *pal)
+{
+  const u32 above = (done[0] >> shift) | ((done[1] << 1) << (31 - shift));
+  u32 i;
+
+  if (above == ~0U)
+    return;
+  if (flip) {
+    pixels = ((pixels >> 4) & 0x0F0F0F0F) | ((pixels & 0x0F0F0F0F) << 4);
+    pixels = ((pixels >> 8) & 0x00FF00FF) | ((pixels & 0x00FF00FF) << 8);
+    pixels = (pixels >> 16) | (pixels << 16);
+  }
+  if (!last) {
+    u32 opaque = pixels | (pixels >> 1);
+    opaque = ((opaque | (opaque >> 2)) & 0x11111111) * 0xF;
+    done[0] |= opaque << shift;
+    done[1] |= (opaque >> 1) >> (31 - shift);
+    if ((opaque & ~above) == ~0U) {
+      for (i = 0; i < 8; i++)
+        dst[i] = pal->color[(pixels >> (i*4)) & 0xF];
+      return;
+    }
+  }
+  /* Often only one side of it is seen. */
+  pixels &= ~above;
+  if (pixels & 0xFFFF)
+    for (i = 0; i < 4; i++) {
+      const u32 pval = (pixels >> (i*4)) & 0xF;
+      if (pval)
+        dst[i] = pal->color[pval];
+    }
+  if (pixels >> 16)
+    for (i = 4; i < 8; i++) {
+      const u32 pval = (pixels >> (i*4)) & 0xF;
+      if (pval)
+        dst[i] = pal->color[pval];
+    }
+}
+
 /* Same for an object. An object that covers another one replaces it.
  *
  * To resolve them, objects are written from the first to the last one. The one
@@ -379,6 +441,8 @@ SPECIALIZE void write_obj_pixel(const pixmode mode,
       PIX16(dst, x) = attr | pval;
     else if (mode == INDEX32)
       PIX32(dst, x) = attr | pval;
+    else if (mode == FRONT)
+      write_front_pixel(&PIX16(dst, x), pal->color[pval]);
     else if (mode == PIXCOPY)
       PIX16(dst, x) = PIX16(dst, x + GBA_SCREEN_PITCH);
     else {
@@ -603,6 +667,69 @@ SPECIALIZE void render_text_fast(
     render_tile_part(mode, isbase, is8bpp, dst, 0, cnt, eswap16(*pos.map_ptr),
                      pos.tile_base, pos.vflip_off, px_comb, pal, backdrop);
 }
+
+/* Renders a full tile row of a 4bpp background for FRONT. */
+SPECIALIZE void render_front_tile(
+  const int last, u16 *dst, u32 *done, u32 shift,
+  u32 tile, const t_textpos *pos, const t_palette *pal)
+{
+  const u8 *tile_ptr = &pos->tile_base[(tile & 0x3FF) * 32];
+  u32 tilepix;
+
+  if (tile & 0x800)
+    tile_ptr += pos->vflip_off;
+  tilepix = eswap32(*(const u32*)tile_ptr);
+  if (tilepix)
+    write_front_pixels(last, dst, done, shift, tilepix, (tile & 0x400) != 0,
+                       SUB_PALETTE(pal, (tile >> 12) << 4));
+}
+
+SPECIALIZE void render_text_front(
+  const int last, u32 layer, u16 *scanline, const t_palette *pal)
+{
+  t_textpos pos;
+  const u16 *map_ptr, *map_end;
+  u32 *done;
+  u32 shift, tiles;
+
+  locate_text_line(0, &pos, layer, 0, read_ioreg(REG_VCOUNT));
+
+  /* The first tile can start up to 7 pixels before the screen. */
+  shift    = ((8 - pos.hoffset % 8) % 8) * 4;
+  done     = &front_done[shift ? 0 : 1];
+  tiles    = shift ? 31 : 30;
+  scanline -= pos.hoffset % 8;
+  map_ptr  = pos.map_ptr;
+  map_end  = map_ptr + MIN(tiles, 32 - pos.hoffset / 8);
+  tiles   -= map_end - map_ptr;
+
+  for (;;) {
+    for (; map_ptr != map_end; map_ptr++, done++, scanline += 8)
+      render_front_tile(last, scanline, done, shift, eswap16(*map_ptr), &pos,
+                        pal);
+    if (!tiles)
+      break;
+    /* Continue from the next map block */
+    map_ptr = pos.second_ptr;
+    map_end = map_ptr + tiles;
+    tiles   = 0;
+  }
+}
+
+static void text_front(u32 layer, u16 *scanline, const t_palette *pal)
+{
+  render_text_front(0, layer, scanline, pal);
+}
+
+static void text_front_last(u32 layer, u16 *scanline, const t_palette *pal)
+{
+  render_text_front(1, layer, scanline, pal);
+}
+
+static void (*const text_front_renderers[2])(
+  u32 layer, u16 *scanline, const t_palette *pal) = {
+  text_front, text_front_last
+};
 
 /* Looks up a pixel of a tile row. */
 SPECIALIZE u32 tile_pixel(
@@ -1148,7 +1275,13 @@ SPECIALIZE void render_obj_tile(
   } else {
     u32 tilepix = eswap32(*(const u32*)tile_ptr);
     /* Can skip all pixels if the row is just transparent */
-    if (tilepix || mode == RESOLVE)
+    if (mode == FRONT) {
+      const u32 x = (u32)((u16*)dst - front_line) + 8;
+      if (tilepix)
+        write_front_pixels(0, (u16*)dst, &front_done[x / 8], (x % 8) * 4,
+                           tilepix, hflip, pal);
+    }
+    else if (tilepix || mode == RESOLVE)
       for (i = 0; i < 8; i++)
         write_obj_pixel(mode, dst, i,
                         (tilepix >> (hflip ? 28 - i*4 : i*4)) & 0xF, attr, pal);
@@ -1371,7 +1504,7 @@ SPECIALIZE void render_sprite(
 SPECIALIZE void read_obj_state(const pixmode mode, t_objstate *state)
 {
   state->px_comb =
-    (mode == FULLCOLOR || mode == PIXCOPY) ? 0 : color_flags(4);
+    (mode == FULLCOLOR || mode == PIXCOPY || mode == FRONT) ? 0 : color_flags(4);
   /* Semi-transparent objects have an extra bit, to always blend. If the effect
    * is blending they are a 1st target too, so that one bit tells it for all. */
   state->semitran =
@@ -1454,7 +1587,8 @@ SPECIALIZE void render_obj(
     render_sprite(mode, 0, &obji, is_affine, start, end, scanline, pal);
 }
 
-/* Renders the objects of a line that have a given priority (back to front). */
+/* Renders the objects of a line that have a given priority (back to front, other
+ * than for FRONT). */
 SPECIALIZE void render_objs(
   const pixmode mode,
   u32 priority, u32 start, u32 end, void *scanline, const t_palette *pal)
@@ -1465,6 +1599,12 @@ SPECIALIZE void render_objs(
   t_objstate state;
 
   read_obj_state(mode, &state);
+  if (mode == FRONT) {
+    s32 i;
+    for (i = 0; i < objn; i++)
+      render_obj(mode, objlist[i], &state, start, end, scanline, pal);
+    return;
+  }
   while (--objn >= 0)
     render_obj(mode, objlist[objn], &state, start, end, scanline, pal);
 }
@@ -1546,6 +1686,25 @@ SPECIALIZE void render_resolved_objs(const pixmode mode,
   u32 blocks = obj_line_blocks[priority];
   u32 left = 0;
 
+  if (mode == FRONT) {
+    /* The pixels of a block are in one place of front_done. */
+    u32 *done = &front_done[1];
+    for (; blocks; blocks >>= 1, done++, left += 8) {
+      const u32 above = *done;
+      u32 bits, x;
+      if (!(blocks & 1) || above == ~0U)
+        continue;
+      for (x = left, bits = 0xF; x < left + 8; x++, bits <<= 4) {
+        const u32 pix = obj_line[RESOLVE_MARGIN + x];
+        if ((pix >> 16) == priority && !(above & bits)) {
+          *done |= bits;
+          PIX16(scanline, x) = pal->color[pix & 0x1FF];
+        }
+      }
+    }
+    return;
+  }
+
   while (blocks) {
     u32 right, x, last;
     for (; !(blocks & 0xF); blocks >>= 4)
@@ -1582,18 +1741,20 @@ objs_renderer(FULLCOLOR)
 objs_renderer(INDEX16)
 objs_renderer(INDEX32)
 objs_renderer(STACK32)
+objs_renderer(FRONT)
 objs_renderer(PIXCOPY)
 
 resolved_objs_renderer(FULLCOLOR)
 resolved_objs_renderer(INDEX16)
 resolved_objs_renderer(INDEX32)
 resolved_objs_renderer(STACK32)
+resolved_objs_renderer(FRONT)
 
 /* Regular ones, then those for lines that have to be resolved */
-static const tile_render_function objs_renderers[2][4] = {
-  { objs_FULLCOLOR, objs_INDEX16, objs_INDEX32, objs_STACK32 },
+static const tile_render_function objs_renderers[2][5] = {
+  { objs_FULLCOLOR, objs_INDEX16, objs_INDEX32, objs_STACK32, objs_FRONT },
   { resolved_objs_FULLCOLOR, resolved_objs_INDEX16,
-    resolved_objs_INDEX32, resolved_objs_STACK32 }
+    resolved_objs_INDEX32, resolved_objs_STACK32, resolved_objs_FRONT }
 };
 
 /* Renders the objects of a line that have a given priority, or show with it. */
@@ -2159,6 +2320,41 @@ static void render_w_effects(
   merge_blend(effect, start, end, scanline, tmp_buf);
 }
 
+/* Renders a line with four text backgrounds and no effects from front to back. Many
+ * pixels are covered with that many of them, and this does not render those. It
+ * does not have all that the regular renderers have: returns false if a background
+ * needs that. */
+static bool render_front_to_back(u16 *scanline, bool objs)
+{
+  u32 layers = 4;
+  u32 i;
+
+  for (i = 0; i < 4; i++) {
+    const u32 bg_control = read_ioreg(REG_BGxCNT(i));
+    if ((bg_control & 0x80) || text_line_overruns(i, bg_control) ||
+        ((bg_control & 0x40) && (read_ioreg(REG_MOSAIC) & 0xFF)))
+      return false;
+  }
+
+  fill_backdrop(FULLCOLOR, 0, 240, scanline);
+  memset(front_done, 0, sizeof(front_done));
+  front_done[0] = front_done[31] = ~0U;
+  front_line = scanline;
+
+  for (i = layer_count; i > 0; i--) {
+    const u32 layer = layer_order[i - 1];
+    if (!(layer & 0x04)) {
+      /* Only what is at the bottom covers nothing */
+      layers--;
+      text_front_renderers[(layers || (objs && i > 1)) ? 0 : 1](
+        layer, scanline, FULL_PALETTE);
+    }
+    else if (objs)
+      render_objs_layer(FRONT, layer & 0x3, 0, 240, scanline);
+  }
+  return true;
+}
+
 /* Renders a full scanline, given an enable_flags mask (for which layers and
  * effects are enabled). */
 static void render_scanline_conditional(
@@ -2173,8 +2369,12 @@ static void render_scanline_conditional(
 
     /* Most of the time there are no effects at all. */
     if (!(read_ioreg(REG_BLDCNT) & 0x3F) &&
-        !obj_alpha_right[read_ioreg(REG_VCOUNT)])
-      renderers->fullcolor(start, end, scanline, enable_flags);
+        !obj_alpha_right[read_ioreg(REG_VCOUNT)]) {
+      if (video_mode || end - start < 240 ||
+          (layer_mask & enable_flags & 0x0F) != 0x0F ||
+          !render_front_to_back(scanline, (enable_flags & 0x10) != 0))
+        renderers->fullcolor(start, end, scanline, enable_flags);
+    }
     else
       render_w_effects(start, end, scanline, enable_flags, renderers);
   }

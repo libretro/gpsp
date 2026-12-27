@@ -354,7 +354,7 @@ static void model_line(u32 y, u16 *line)
 }
 
 /* Any registers, or those for something in particular */
-enum { SCENE_ANY, SCENE_BLEND_OBJECTS };
+enum { SCENE_ANY, SCENE_BLEND_OBJECTS, SCENE_FOUR_LAYERS };
 
 static void random_scene(u32 mode, u32 objs, int effects, u32 what)
 {
@@ -445,6 +445,19 @@ static void random_scene(u32 mode, u32 objs, int effects, u32 what)
          write_ioreg(REG_BLDALPHA, 0x10 | rnd(16));
    }
 
+   /* Four backgrounds of 16 colors, without anything that has an effect */
+   if (what == SCENE_FOUR_LAYERS)
+   {
+      write_ioreg(REG_DISPCNT, (read_ioreg(REG_DISPCNT) & ~7) | 0x0F00);
+      write_ioreg(REG_BLDCNT, rnd(0x40) << 8);
+      for (i = 0; i < 4; i++)
+         write_ioreg(REG_BGxCNT(i), read_ioreg(REG_BGxCNT(i)) & ~0xC0);
+      for (i = 0; i < 128; i++)
+         if ((eswap16(oam_ram[i * 4]) & 0x0C00) == 0x0400)
+            oam_ram[i * 4] &= eswap16(0xF3FF);
+      return;
+   }
+
    /* Objects that blend, some of them, and mosaic of some others */
    if (what == SCENE_BLEND_OBJECTS)
    {
@@ -519,6 +532,8 @@ int main(void)
       { "many objects",                 0, 128, 0, SCENE_ANY },
       { "objects over a bitmap",        4,  64, 0, SCENE_ANY },
       { "objects that blend",           0,  32, 0, SCENE_BLEND_OBJECTS },
+      { "four backgrounds",             0,   0, 0, SCENE_FOUR_LAYERS },
+      { "four backgrounds, objects",    0,  64, 0, SCENE_FOUR_LAYERS },
       { "effects, mode 0",              0,  64, 1, SCENE_ANY },
       { "effects, mode 1",              1,  32, 1, SCENE_ANY },
       { "effects, mode 2",              2,  64, 1, SCENE_ANY },
