@@ -236,7 +236,8 @@ static const u8 active_layers[] = {
 /* Objects of each line by priority (4 for the object window) */
 static u8 obj_priority_list[5][160][128];
 static u8 obj_priority_count[5][160];
-static u8 obj_alpha_count[160];
+/* The part of each line that the semi-transparent objects are in, if any */
+static u8 obj_alpha_left[160], obj_alpha_right[160];
 
 /* The objects of some lines are resolved into obj_line when the line is drawn:
  * those where an object overlaps a previous one with a worse priority, and
@@ -1623,7 +1624,8 @@ static void order_obj(u32 video_mode)
   memset(obj_resolve, 0, sizeof(obj_resolve));
   memset(obj_mosaic, 0, sizeof(obj_mosaic));
   memset(obj_priority_count, 0, sizeof(obj_priority_count));
-  memset(obj_alpha_count, 0, sizeof(obj_alpha_count));
+  memset(obj_alpha_left, 240, sizeof(obj_alpha_left));
+  memset(obj_alpha_right, 0, sizeof(obj_alpha_right));
   memset(rend_cycles, 0, sizeof(rend_cycles));
 
   for (obj_num = 0; obj_num < 128; obj_num++, oam_ptr++) {
@@ -1631,6 +1633,7 @@ static void order_obj(u32 video_mode)
     const u32 obj_shape = attr0 >> 14;
     const u32 obj_mode = (attr0 >> 10) & 0x03;
     u32 attr1, attr2, priority, cycles, row, endy, i;
+    s32 left, right;
     const u8 *obj_dim;
     s32 obj_x, obj_y, obj_width, obj_height;
 
@@ -1695,6 +1698,10 @@ static void order_obj(u32 video_mode)
       box->bottom = endy;
     }
 
+    /* With mosaic, the last pixel can stay for the rest of a step. */
+    left  = MAX(obj_x, 0);
+    right = MIN(obj_x + obj_width + ((attr0 & 0x1000) ? 15 : 0), 240);
+
     /* Add the object to the list of each row. */
     for (; row < endy; row++) {
       const u32 row_cycles = rend_cycles[row];
@@ -1705,9 +1712,11 @@ static void order_obj(u32 video_mode)
         obj_priority_count[priority][row] = cnt + 1;
         if ((attr0 & 0x1000) && obj_mode != OBJ_MOD_WINDOW)
           obj_mosaic[row] = 1;
-        /* Mark the row as having semi-transparent objects */
-        if (obj_mode == OBJ_MOD_SEMITRAN)
-          obj_alpha_count[row] = 1;
+        /* Note where the row has semi-transparent objects */
+        if (obj_mode == OBJ_MOD_SEMITRAN) {
+          obj_alpha_left[row]  = MIN(obj_alpha_left[row], left);
+          obj_alpha_right[row] = MAX(obj_alpha_right[row], right);
+        }
       }
     }
   }
@@ -1933,7 +1942,7 @@ SPECIALIZE void render_tile_layers(
 {
   const u32 video_mode = read_ioreg(REG_DISPCNT) & 0x07;
   const u32 blending = blending_layers(enable_flags);
-  const bool has_trans_obj = obj_alpha_count[read_ioreg(REG_VCOUNT)] != 0;
+  const bool has_trans_obj = obj_alpha_right[read_ioreg(REG_VCOUNT)] != 0;
   u32 base = 1, lnum;
 
   for (lnum = 0; lnum < layer_count; lnum++) {
@@ -1986,7 +1995,7 @@ SPECIALIZE void render_bitmap_layers(
   u32 start, u32 end, void *scanline, u32 enable_flags)
 {
   const u32 blending = blending_layers(enable_flags);
-  const bool has_trans_obj = obj_alpha_count[read_ioreg(REG_VCOUNT)] != 0;
+  const bool has_trans_obj = obj_alpha_right[read_ioreg(REG_VCOUNT)] != 0;
   u32 lnum;
 
   fill_backdrop(bgmode, start, end, scanline);
@@ -2071,16 +2080,22 @@ static void render_w_effects(
 {
   const u32 video_mode = read_ioreg(REG_DISPCNT) & 0x07;
   const bool colors = (video_mode == 3 || video_mode == 5);
+  const u32 vcount = read_ioreg(REG_VCOUNT);
   const u32 bldcnt = read_ioreg(REG_BLDCNT);
   const u32 bldalpha = read_ioreg(REG_BLDALPHA);
 
   /* Only the layers that are visible here (and the backdrop) can be targets */
   const u32 visible = (layer_mask & enable_flags) | 0x20;
-
-  /* Blending needs a 2nd target */
   const bool has_below = ((bldcnt >> 8) & visible) != 0;
-  bool obj_blend = has_below && (visible & 0x10) &&
-                   obj_alpha_count[read_ioreg(REG_VCOUNT)] != 0;
+
+  /* If the 1st target is 100% opacity and the 2nd is 0%, a blend is the same as
+   * "regular" rendering. */
+  const bool opaque = (bldalpha & 0x10) && !(bldalpha & 0x1F00);
+
+  /* Where semi-transparent objects can blend */
+  const u32 left  = MAX(start, obj_alpha_left[vcount]);
+  const u32 right = MIN(end, obj_alpha_right[vcount]);
+  const bool obj_blend = has_below && (visible & 0x10) && left < right;
   u32 effect = COL_EFFECT_NONE;
   u32 tmp_buf[240];
 
@@ -2089,15 +2104,9 @@ static void render_w_effects(
   if ((enable_flags & 0x20) && (bldcnt & visible))
     effect = (bldcnt >> 6) & 0x03;
 
-  if (effect <= COL_EFFECT_BLEND) {
-    /* If the 1st target is 100% opacity and the 2nd is 0%, just render
-     * regularly. With the other effects that is not the same: an object that
-     * blends does not get brighter or darker. */
-    const bool opaque = (bldalpha & 0x10) && !(bldalpha & 0x1F00);
+  if (effect == COL_EFFECT_BLEND) {
     if (!has_below || opaque)
       effect = COL_EFFECT_NONE;
-    if (opaque)
-      obj_blend = false;
   }
   else if (effect != COL_EFFECT_NONE) {
     /* If the factor is zero, it's the same as "regular" rendering. */
@@ -2110,9 +2119,23 @@ static void render_w_effects(
     }
   }
 
-  if (effect == COL_EFFECT_NONE && !obj_blend) {
-    renderers->fullcolor(start, end, scanline, enable_flags);
-    return;
+  if (effect == COL_EFFECT_NONE) {
+    /* An opaque blend matters with brighten/darken only: objects that blend do
+     * not get brighter or darker. */
+    if (!obj_blend || opaque) {
+      renderers->fullcolor(start, end, scanline, enable_flags);
+      return;
+    }
+    /* Only the part with those objects needs the pixels below them, but parts
+     * that are too small are not worth it. */
+    if (left - start >= 48) {
+      renderers->fullcolor(start, left, scanline, enable_flags);
+      start = left;
+    }
+    if (end - right >= 48) {
+      renderers->fullcolor(right, end, scanline, enable_flags);
+      end = right;
+    }
   }
 
   if (colors) {
@@ -2142,7 +2165,7 @@ static void render_scanline_conditional(
 
     /* Most of the time there are no effects at all. */
     if (!(read_ioreg(REG_BLDCNT) & 0x3F) &&
-        !obj_alpha_count[read_ioreg(REG_VCOUNT)])
+        !obj_alpha_right[read_ioreg(REG_VCOUNT)])
       renderers->fullcolor(start, end, scanline, enable_flags);
     else
       render_w_effects(start, end, scanline, enable_flags, renderers);
