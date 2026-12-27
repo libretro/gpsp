@@ -2735,8 +2735,6 @@ static bool process_deferred_exits(void)
 u8 function_cc *block_lookup_translate_##type(u32 pc)                         \
 {                                                                             \
   u8 pcregion = (pc >> 24);                                                   \
-  u16 *location;                                                              \
-  u32 block_tag;                                                              \
                                                                               \
   block_lookup_address_pc_##type();                                           \
                                                                               \
