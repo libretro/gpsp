@@ -894,6 +894,58 @@ SPECIALIZE void render_text_mosaic(
   }
 }
 
+/* Affine backgrounds. Coordinates have 8 fractional bits. */
+
+/* Whether a segment is completely within a background. If both ends of it are,
+ * then all that is between them is. */
+static bool affine_within(s32 source_x, s32 source_y, s32 dx, s32 dy,
+  u32 width, u32 height, u32 x, u32 end)
+{
+  const s32 last = (s32)end - 1;
+  return (u32)(source_x + (s32)x * dx) < (width << 8) &&
+         (u32)(source_y + (s32)x * dy) < (height << 8) &&
+         (u32)(source_x + last * dx) < (width << 8) &&
+         (u32)(source_y + last * dy) < (height << 8);
+}
+
+/* Clips a segment to the part that is within a size, in one direction. */
+static void clip_affine_axis(s32 source, s32 step, s32 size, s32 *x, s32 *end)
+{
+  s32 first = 0, stop = 240;
+
+  if (step > 0) {
+    if (source < 0)
+      first = (step - 1 - source) / step;
+    stop = (source < size) ? (size - 1 - source) / step + 1 : 0;
+  }
+  else if (step < 0) {
+    if (source >= size)
+      first = (source - size) / -step + 1;
+    stop = (source >= 0) ? source / -step + 1 : 0;
+  }
+  else if (source < 0 || source >= size)
+    stop = 0;
+
+  *x   = MAX(*x, first);
+  *end = MIN(*end, stop);
+}
+
+/* Clips a segment to the part that is within a background, which has no gaps: so
+ * none of its pixels has to be checked. source_x and source_y are for the first
+ * pixel of the screen. */
+static void clip_affine(s32 source_x, s32 source_y, s32 dx, s32 dy,
+  u32 width, u32 height, u32 *x, u32 *end)
+{
+  s32 first = *x, stop = *end;
+
+  if (affine_within(source_x, source_y, dx, dy, width, height, *x, *end))
+    return;
+  clip_affine_axis(source_x, dx, width << 8, &first, &stop);
+  clip_affine_axis(source_y, dy, height << 8, &first, &stop);
+  *x   = MIN((u32)first, *end);
+  *end = MAX(stop, (s32)*x);
+}
+
 /* Affine tiled backgrounds */
 
 /* Affine background rendering logic, from x to end.
@@ -911,8 +963,7 @@ SPECIALIZE void render_affine_line(
   const s32 dx = (s16)read_ioreg(REG_BGxPA(layer));
   const s32 dy = (s16)read_ioreg(REG_BGxPC(layer));
 
-  u32 source_x = affine_reference_x[layer - 2] + (x * dx);
-  u32 source_y = affine_reference_y[layer - 2] + (x * dy);
+  u32 source_x, source_y;
 
   /* Maps are squared, four sizes available (128x128 to 1024x1024). The pitch
    * is the log2 of the tiles per row (from 16 to 128) */
@@ -920,23 +971,21 @@ SPECIALIZE void render_affine_line(
   const u32 map_pitch = map_size + 4;
 
   if (!wrap) {
-    /* Skip the pixels outside of the background, until we reach its edge */
-    if (!rotate && (source_y >> 8) >= map_dim) {
-      if (isbase)
-        fill_backdrop(mode, x, end, scanline);
+    /* What is outside of the background only matters for the base layer. */
+    u32 first = x, stop = end;
+    clip_affine(affine_reference_x[layer - 2], affine_reference_y[layer - 2],
+                dx, dy, map_dim, map_dim, &first, &stop);
+    if (isbase) {
+      fill_backdrop(mode, x, first, scanline);
+      fill_backdrop(mode, stop, end, scanline);
+    }
+    x   = first;
+    end = stop;
+    if (x >= end)
       return;
-    }
-    while (x < end) {
-      if ((source_x >> 8) < map_dim && (!rotate || (source_y >> 8) < map_dim))
-        break;
-      if (isbase)
-        write_backdrop(mode, scanline, x, backdrop);
-      source_x += dx;
-      if (rotate)
-        source_y += dy;
-      x++;
-    }
   }
+  source_x = affine_reference_x[layer - 2] + (x * dx);
+  source_y = affine_reference_y[layer - 2] + (x * dy);
 
   /* Without rotation the row in the map and in its tiles is always the same */
   if (!rotate) {
@@ -954,8 +1003,6 @@ SPECIALIZE void render_affine_line(
       pix_x &= map_dim - 1;
       pix_y &= map_dim - 1;
     }
-    else if (pix_x >= map_dim || (rotate && pix_y >= map_dim))
-      break;
 
     /* Find the 8x8 tile in the map, then the 8 bit color within the tile */
     if (rotate) {
@@ -971,11 +1018,6 @@ SPECIALIZE void render_affine_line(
     if (rotate)
       source_y += dy;
   }
-
-  /* Complete the line on the right, if we ran out over the bg edge.
-   * Only necessary for the base layer, otherwise we can safely finish. */
-  if (!wrap && isbase)
-    fill_backdrop(mode, x, end, scanline);
 }
 
 /* The same with horizontal mosaic. The first pixel of each step is seen in all
@@ -1031,10 +1073,16 @@ static void render_affine(const affine_render_function *renderers,
   u32 bg_control = read_ioreg(REG_BGxCNT(layer));
   bool has_mosaic = (bg_control & 0x40) && (read_ioreg(REG_MOSAIC) & 0xF);
   bool has_rotation = read_ioreg(REG_BGxPC(layer)) != 0;
+  const u32 map_dim = 128 << ((bg_control >> 14) & 0x03);
 
-  u32 fidx = has_mosaic ? 4 :
-             ((bg_control >> 12) & 0x2) |      /* Wraps around */
-             (has_rotation ? 0x1 : 0);
+  /* It can be set to wrap around, but not do that in this segment. */
+  const bool wraps = (bg_control & 0x2000) && !has_mosaic &&
+    !affine_within(affine_reference_x[layer - 2], affine_reference_y[layer - 2],
+                   (s16)read_ioreg(REG_BGxPA(layer)),
+                   (s16)read_ioreg(REG_BGxPC(layer)),
+                   map_dim, map_dim, start, end);
+
+  u32 fidx = has_mosaic ? 4 : (wraps ? 0x2 : 0) | (has_rotation ? 0x1 : 0);
 
   renderers[fidx](layer, start, end,
     &vram[((bg_control >> 8) & 0x1F) * 2048], (bg_control >> 14) & 0x03,
@@ -1162,15 +1210,12 @@ SPECIALIZE void render_bitmap(
     cnt = MIN(end - start, width - source_x);
   } else {
     /* Find the "inside" of the bitmap */
-    while (start < end) {
-      if ((source_x >> 8) < width &&
-          (rendmode != ROTATED || (source_y >> 8) < height))
-        break;
-      source_x += dx;
-      if (rendmode == ROTATED)
-        source_y += dy;
-      start++;
-    }
+    clip_affine(affine_reference_x[0], affine_reference_y[0], dx, dy,
+                width, height, &start, &end);
+    if (start >= end)
+      return;
+    source_x = affine_reference_x[0] + (start * dx);
+    source_y = affine_reference_y[0] + (start * dy);
     cnt = end - start;
   }
 
@@ -1184,12 +1229,9 @@ SPECIALIZE void render_bitmap(
     u32 pixel = 0;
 
     if (rendmode != BLIT) {
-      /* Stop at the end of the bitmap */
       const u32 pixel_x = source_x >> 8;
       const u32 pixel_y = source_y >> 8;
       pixel = (rendmode == ROTATED ? pixel_y * width : 0) + pixel_x;
-      if (pixel_x >= width || (rendmode == ROTATED && pixel_y >= height))
-        break;
     }
 
     if (video_mode == 4)
@@ -1456,15 +1498,22 @@ SPECIALIZE void render_affine_object(
       source_y += dy;
   }
 
+  /* The same from the other side: what is inside has no gaps */
+  if (x < end) {
+    u32 last_x = source_x + (end - 1 - x) * dx;
+    u32 last_y = source_y + (end - 1 - x) * dy;
+    while ((last_x >> 8) >= obj_dimw || (rotate && (last_y >> 8) >= obj_dimh)) {
+      last_x -= dx;
+      last_y -= dy;
+      end--;
+    }
+  }
+
   /* Draw sprite pixels by looking them up first. Lookup address is tricky! */
   for (; x < end; x++) {
     u32 pixel_x = source_x >> 8;
     u32 pixel_y = source_y >> 8;
     u32 row_offset, tile_offset, pval;
-
-    /* Check if we run out of the sprite, then we can safely abort. */
-    if (pixel_x >= obj_dimw || (rotate && pixel_y >= obj_dimh))
-      return;
 
     row_offset =
       base_tile +                               /* Character base */
