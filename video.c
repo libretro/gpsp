@@ -1372,11 +1372,7 @@ SPECIALIZE void render_obj_tile(
   const u8 *tile_ptr = &vram[0x10000 + (tile_offset & 0x7FFF)];
   u32 i, j;
 
-  if (is8bpp && mode == FRONT) {
-    const u32 x = (u32)((u16*)dst - front_line) + 8;
-    write_front_pixels8(0, (u16*)dst, &front_done[x / 8], (x % 8) * 4,
-                        tile_ptr, hflip, pal);
-  } else if (is8bpp) {
+  if (is8bpp) {
     for (j = 0; j < 8; j += 4) {
       u32 tilepix = eswap32(*(const u32*)&tile_ptr[hflip ? 4 - j : j]);
       if (tilepix || mode == RESOLVE)
@@ -1387,13 +1383,7 @@ SPECIALIZE void render_obj_tile(
   } else {
     u32 tilepix = eswap32(*(const u32*)tile_ptr);
     /* Can skip all pixels if the row is just transparent */
-    if (mode == FRONT) {
-      const u32 x = (u32)((u16*)dst - front_line) + 8;
-      if (tilepix)
-        write_front_pixels(0, (u16*)dst, &front_done[x / 8], (x % 8) * 4,
-                           tilepix, hflip, pal);
-    }
-    else if (tilepix || mode == RESOLVE)
+    if (tilepix || mode == RESOLVE)
       for (i = 0; i < 8; i++)
         write_obj_pixel(mode, dst, i,
                         (tilepix >> (hflip ? 28 - i*4 : i*4)) & 0xF, attr, pal);
@@ -1447,6 +1437,37 @@ SPECIALIZE void render_object(
   if (mode != RESOLVE && cnt)
     render_obj_tile_part(mode, is8bpp, hflip, dst, 0, cnt,
                          tile_offset, attr, pal);
+}
+
+/* The same for FRONT, to all of the line. Tiles that are partly out of the screen
+ * need nothing else, as that counts as done. */
+SPECIALIZE void render_object_front(
+  const int is8bpp, const int hflip, s32 x, u32 width, u16 *scanline,
+  u32 tile_offset, const t_palette *pal)
+{
+  const s32 tile_size_off = hflip ? -TILE_SIZE(is8bpp) : TILE_SIZE(is8bpp);
+  const s32 end = MIN(x + (s32)width, 240);
+  const u32 shift = (x & 7) * 4;
+  u32 *done;
+
+  if (x < 0) {
+    const s32 tiles = -x / 8;
+    tile_offset += tiles * tile_size_off;
+    x += tiles * 8;
+  }
+  done = &front_done[(x + 8) / 8];
+  scanline += x;
+
+  for (; x < end; x += 8, done++, scanline += 8, tile_offset += tile_size_off) {
+    const u8 *tile_ptr = &vram[0x10000 + (tile_offset & 0x7FFF)];
+    if (is8bpp)
+      write_front_pixels8(0, scanline, done, shift, tile_ptr, hflip, pal);
+    else {
+      const u32 tilepix = eswap32(*(const u32*)tile_ptr);
+      if (tilepix)
+        write_front_pixels(0, scanline, done, shift, tilepix, hflip, pal);
+    }
+  }
 }
 
 /* Renders an affine sprite row to screen.
@@ -1600,6 +1621,16 @@ SPECIALIZE void render_sprite(
       else
         render_object(mode, 0, hflip, obji->obj_x, obji->obj_w,
                       scanline, tile_offset, attr, pal);
+      return;
+    }
+
+    if (mode == FRONT) {
+      if (hflip)
+        render_object_front(is8bpp, 1, obji->obj_x, obji->obj_w,
+                            (u16*)scanline, tile_offset, pal);
+      else
+        render_object_front(is8bpp, 0, obji->obj_x, obji->obj_w,
+                            (u16*)scanline, tile_offset, pal);
       return;
     }
 
