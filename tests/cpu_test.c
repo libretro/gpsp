@@ -735,6 +735,17 @@ static const u32 code_block_other[] = {
    0xe5887004, 0xeafffffe,
 };
 
+/* Sound with a timer that overflows in each cycle. All that matters is that frames
+ * still end: the first word is stored before a wait for VBlank, and the second one
+ * after it. */
+static const u32 code_fast_fifo[] = {
+   0xe3a00301, 0xe3a08402, 0xe3a01080, 0xe1c018b4, 0xe3a01c0b, 0xe381100f,
+   0xe1c018b2, 0xe3a02302, 0xe58020bc, 0xe28030a0, 0xe58030c0, 0xe3a014b6,
+   0xe3811501, 0xe3811004, 0xe58010c4, 0xe3e014ff, 0xe3c1187f, 0xe5801100,
+   0xe3a01001, 0xe5881000, 0xe1d010b6, 0xe35100a0, 0x1afffffc, 0xe3a01002,
+   0xe5881004, 0xeafffffe,
+};
+
 struct cpu_case
 {
    const char *name;
@@ -792,6 +803,7 @@ static const struct cpu_case cases[] = {
          0x9bdbbf1e, 0x9bdf8ace),
    CASE("block stores to other memory", code_block_other, 4, 0,
          0x23646964, 1),
+   CASE("a sound FIFO that is too fast", code_fast_fifo, 4, 0, 1, 2),
    CASE("block store over code",      code_block_smc,     4, 0, 1, 2),
    CASE("palette block stores under a fade", code_fade_block, 8, 2,
          0xfc10, 0x87f0),

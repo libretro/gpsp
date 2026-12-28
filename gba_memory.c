@@ -189,10 +189,20 @@ static void sound_control_x(u32 value)
    write_ioreg(REG_SOUNDCNT_X, value);
 }
 
+/* How far a sample of a FIFO moves in the output: the rate of the timer over that of
+ * the output. A timer can overflow in each cycle. That would be 256, which does not
+ * fit: it would be 0, and sound_timer would never get to the end of the sample. */
+#define MAX_FREQUENCY_STEP 0xFF000000U
+
+static fixed8_24 timer_frequency_step(u32 timer_reload)
+{
+  const u64 step = ((u64)GBC_BASE_RATE_INT << 24) /
+                   ((u64)sound_frequency * MAX(timer_reload, 1));
+  return (fixed8_24)MIN(step, MAX_FREQUENCY_STEP);
+}
+
 #define sound_update_frequency_step(timer_number)                             \
-  timer[timer_number].frequency_step =                                        \
-   (fixed8_24)(((u64)GBC_BASE_RATE_INT << 24) /                               \
-    ((u64)sound_frequency * (timer_reload)))                                  \
+  timer[timer_number].frequency_step = timer_frequency_step(timer_reload)     \
 
 /* Main */
 extern timer_type timer[4];
@@ -203,7 +213,7 @@ static const u32 prescale_table[] = { 0, 6, 8, 10 };
  * gs->rate (the ioreg copy goes stale when the sweep unit mutates the rate);
  * noise recomputes from REG_SOUND4CNT_H (bits 0-2 and 4-7 survive the 0x40FF
  * write mask). Timer steps use reload << prescale as in count_timer /
- * trigger_timer; zero reloads are skipped. */
+ * trigger_timer. */
 void sound_frequency_changed(void)
 {
    u32 i;
@@ -218,8 +228,7 @@ void sound_frequency_changed(void)
    for(i = 0; i < 2; i++)
    {
       u32 timer_reload = timer[i].reload << timer[i].prescale;
-      if(timer_reload)
-         sound_update_frequency_step(i);
+      sound_update_frequency_step(i);
    }
 }
 
