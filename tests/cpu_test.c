@@ -721,6 +721,20 @@ static const u32 code_block_ends[] = {
    0xeafffffe,
 };
 
+/* Block stores to memory that is not RAM: the palette and OAM get the words, and the
+ * ROM stays as it is. The first word is the sum of what is there, each rotated.
+ *
+ *   (r1-r4 = 0x11, 0x22, 0x33, 0x44)
+ *   stmia r9, {r1-r4};  stmia r10, {r1-r4};  stmia r11, {r1-r4}
+ *   (r9 = 0x05000000, r10 = 0x07000000, r11 = 0x08001000) */
+static const u32 code_block_other[] = {
+   0xe3a08402, 0xe3a01011, 0xe3a02022, 0xe3a03033, 0xe3a04044, 0xe3a09405,
+   0xe889001e, 0xe3a0a407, 0xe88a001e, 0xe3a0b302, 0xe28bba01, 0xe88b001e,
+   0xe3a00000, 0xe3a05004, 0xe4996004, 0xe0860e60, 0xe49a6004, 0xe0860e60,
+   0xe49b6004, 0xe0860e60, 0xe2555001, 0x1afffff7, 0xe5880000, 0xe3a07001,
+   0xe5887004, 0xeafffffe,
+};
+
 struct cpu_case
 {
    const char *name;
@@ -776,6 +790,8 @@ static const struct cpu_case cases[] = {
          0xa8203903, 0x5858e666),
    CASE("block transfers over the end of VRAM and ROM", code_block_ends, 4, 0,
          0x9bdbbf1e, 0x9bdf8ace),
+   CASE("block stores to other memory", code_block_other, 4, 0,
+         0x23646964, 1),
    CASE("block store over code",      code_block_smc,     4, 0, 1, 2),
    CASE("palette block stores under a fade", code_fade_block, 8, 2,
          0xfc10, 0x87f0),

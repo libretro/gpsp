@@ -576,6 +576,55 @@ defsymbl(mips_stack_block)
   jr $ra
   addu $5, $2, $0
 
+# The same for loads from any address. They are nearly always in memory that has a
+# pointer for each 32KB.
+
+defsymbl(mips_block_load)
+  srl $1, $6, 24
+  addiu $2, $1, -2                # regions 2 to 12, but not 4 (I/O)
+  sltiu $2, $2, 11
+  beq $2, $0, 2b
+  addiu $2, $1, -4
+  beq $2, $0, 2b
+  andi $1, $6, 0x7FFC
+  sltiu $2, $1, 0x7FC4            # up to 16 words fit
+  beq $2, $0, 2b
+  srl $2, $6, 15
+  sll $2, $2, 2
+  addu $2, $2, $16
+  lw $2, -0x8000($2)              # the map is right before the registers
+  beq $2, $0, 2b
+  addu $1, $1, $2
+  lw $2, (0x1800-0x8000)($16)     # iwram+0x8000, from the map as well
+  jr $ra
+  subu $5, $1, $2
+
+# Finds where the words of a block store go.
+# $6: address (aligned)
+# returns a pointer in $5, or 0 if that is not RAM or VRAM, or less than 16 words
+# before the end of 32KB
+
+defsymbl(mips_block_store)
+  srl $1, $6, 24
+  addiu $2, $1, -2
+  sltiu $2, $2, 2
+  bne $2, $0, 1f                  # EWRAM or IWRAM
+  addiu $2, $1, -6
+  bne $2, $0, 9f                  # not VRAM
+1:
+  andi $1, $6, 0x7FFF
+  sltiu $2, $1, 0x7FC4            # up to 16 words fit
+  beq $2, $0, 9f
+  srl $2, $6, 15
+  sll $2, $2, 2
+  addu $2, $2, $16
+  lw $5, -0x8000($2)              # the map of what is read is the same for these
+  jr $ra
+  addu $5, $5, $1
+9:
+  jr $ra
+  addu $5, $0, $0
+
 # $4: pc to restore to
 # returns in $4
 

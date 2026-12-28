@@ -64,6 +64,8 @@ void mips_cheat_hook(void);
 u32 execute_spsr_restore(u32 address);
 void mips_execute_block_user(u32 opcode, u32 pc);
 void mips_stack_block(u32 list, u32 pc, u32 address);
+void mips_block_load(u32 list, u32 pc, u32 address);
+void mips_block_store(u32 zero0, u32 zero1, u32 address);
 void execute_store_cpsr(u32 new_cpsr, u32 store_mask);
 void execute_store_spsr(u32 new_spsr, u32 store_mask);
 
@@ -1444,6 +1446,70 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
   mips_emit_addu(reg_a1, reg_a1, reg_a0);                                     \
 }                                                                             \
 
+/* The same for loads that are not through SP, which mips_block_load looks at */
+#define generate_block_pointer_load(list)                                     \
+{                                                                             \
+  generate_load_imm(reg_a0, (list));                                          \
+  generate_load_pc(reg_a1, pc);                                               \
+  generate_function_call_swap_delay(mips_block_load);                         \
+  mips_emit_lui(reg_a0, ((u32)(iwram + 0x8000 + 0x8000) >> 16));              \
+  mips_emit_addu(reg_a1, reg_a1, reg_a0);                                     \
+}                                                                             \
+
+/* It is only worth it for more than one word, and stores find out themselves */
+#define block_inline_load(list)    (word_bit_count(((list) & 0xFFFF)) > 1)
+#define block_inline_store(list)   0
+#define generate_block_pointer_store(list)
+
+/* How many words to store inline: not less than two. The last one of a block has to
+ * be checked for code. */
+static u32 block_inline_words(u32 reg_list)
+{
+  const u32 words = word_bit_count(reg_list);
+  return words > 2 ? words - 1 : 0;
+}
+
+/* Stores the first words of a block, from the address in reg_a2 on, if
+ * mips_block_store finds that it is all in plain memory. Else this goes on after
+ * it, with code that stores them one by one, and *stored is the branch to the end
+ * of that. */
+static u8 *emit_block_store(u8 *translation_ptr, u32 reg_list, u32 words,
+  u32 **stored)
+{
+  u32 *is_other;
+  u32 i, offset = 0;
+
+  if (!words)
+    return translation_ptr;
+
+  mips_emit_jal(mips_absolute_offset(mips_block_store));
+  mips_emit_nop();
+  is_other = (u32*)translation_ptr;
+  mips_emit_b(beq, reg_a1, reg_zero, 0);
+  mips_emit_nop();
+
+  for (i = 0; words; i++) {
+    if (!((reg_list >> i) & 1))
+      continue;
+    if (--words == 0) {
+      /* The last one is in the delay slot */
+      *stored = (u32*)translation_ptr;
+      mips_emit_b(beq, reg_zero, reg_zero, 0);
+    }
+    mips_emit_sw(arm_to_mips_reg[i], reg_a1, offset);
+    offset += 4;
+  }
+  *is_other |= ((u32*)translation_ptr - is_other - 1) & 0xFFFF;
+  return translation_ptr;
+}
+
+#define emit_block_stored()                                                   \
+  if(offset && offset == inline_words * 4)                                    \
+    *stored |= ((u32*)translation_ptr - stored - 1) & 0xFFFF                  \
+
+#define block_store_words_load(list)    0
+#define block_store_words_store(list)   block_inline_words(list)
+
 #define generate_stack_pointer_load(list)                                     \
   generate_stack_pointer((list))                                              \
 
@@ -1467,9 +1533,16 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
   arm_block_memory_offset_##offset_type();                                    \
   arm_block_memory_writeback_pre_##access_type(writeback_type);               \
                                                                               \
-  if(rn == REG_SP)                                                            \
+  if(rn == REG_SP || block_inline_##access_type(reg_list))                    \
   {                                                                           \
-    generate_stack_pointer_##access_type(reg_list);                           \
+    if(rn == REG_SP)                                                          \
+    {                                                                         \
+      generate_stack_pointer_##access_type(reg_list);                         \
+    }                                                                         \
+    else                                                                      \
+    {                                                                         \
+      generate_block_pointer_##access_type(reg_list);                         \
+    }                                                                         \
     offset = (u32)(iwram + 0x8000) & 0xFFFF;                                  \
                                                                               \
     for(i = 0; i < 16; i++)                                                   \
@@ -1488,13 +1561,18 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
   else                                                                        \
   {                                                                           \
     emit_align_reg(reg_a2, 2);                                                \
+    u32 *stored = NULL;                                                       \
+    u32 inline_words = block_store_words_##access_type(reg_list);             \
     block_memory_pc_##access_type();                                          \
+    translation_ptr = emit_block_store(translation_ptr, reg_list,             \
+                                       inline_words, &stored);                \
                                                                               \
     for(i = 0; i < 16; i++)                                                   \
     {                                                                         \
       if((reg_list >> i) & 0x01)                                              \
       {                                                                       \
         cycle_count++;                                                        \
+        emit_block_stored();                                                  \
         mips_emit_addiu(reg_a0, reg_a2, offset);                              \
         if(reg_list & ~((2 << i) - 1))                                        \
         {                                                                     \
@@ -1799,9 +1877,16 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
   thumb_block_address_preadjust_##pre_op(base_reg);                           \
   thumb_block_address_postadjust_##post_op(base_reg);                         \
                                                                               \
-  if(base_reg == REG_SP)                                                      \
+  if(base_reg == REG_SP || block_inline_##access_type(reg_list))              \
   {                                                                           \
-    generate_stack_pointer_##access_type(thumb_stack_list_##post_op());       \
+    if(base_reg == REG_SP)                                                    \
+    {                                                                         \
+      generate_stack_pointer_##access_type(thumb_stack_list_##post_op());     \
+    }                                                                         \
+    else                                                                      \
+    {                                                                         \
+      generate_block_pointer_##access_type(reg_list);                         \
+    }                                                                         \
     offset = (u32)(iwram + 0x8000) & 0xFFFF;                                  \
                                                                               \
     for(i = 0; i < 8; i++)                                                    \
@@ -1819,13 +1904,18 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
   else                                                                        \
   {                                                                           \
     emit_align_reg(reg_a2, 2);                                                \
+    u32 *stored = NULL;                                                       \
+    u32 inline_words = block_store_words_##access_type(reg_list);             \
     block_memory_pc_##access_type();                                          \
+    translation_ptr = emit_block_store(translation_ptr, reg_list,             \
+                                       inline_words, &stored);                \
                                                                               \
     for(i = 0; i < 8; i++)                                                    \
     {                                                                         \
       if((reg_list >> i) & 0x01)                                              \
       {                                                                       \
         cycle_count++;                                                        \
+        emit_block_stored();                                                  \
         mips_emit_addiu(reg_a0, reg_a2, offset);                              \
         if(reg_list & ~((2 << i) - 1))                                        \
         {                                                                     \
