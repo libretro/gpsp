@@ -585,6 +585,9 @@ static const u8 gba_header_logo[156] = {
       if(!pc_address_block || ((pc >> 24) & 0xF) == 0x04)                     \
         pc_address_block = load_gamepak_page((pc >> 15) & 0x3FF);             \
       pc_code = (uintptr_t)pc_address_block - pc_block;                       \
+                                                                              \
+      if(fetched_left)                                                        \
+        take_fetched()                                                        \
     }                                                                         \
     reg[REG_PC] = pc;                                                         \
                                                                               \
@@ -593,6 +596,44 @@ static const u8 gba_header_logo[156] = {
       process_cheats();                                                       \
   }                                                                           \
 
+/* When an instruction stores, the CPU has already fetched the next two. If it
+ * stores to one of those, the old one still runs, unless a branch comes first. The
+ * games of the Classic NES Series check that when they start, with code in VRAM.
+ * fetched[] keeps both, and until they have run the PC is not in pc_block, so that
+ * check_pc_region gets here for each of them. Only single halfword and word stores
+ * to VRAM look for this: there are many more to work RAM, and no game was found that
+ * needs it. */
+#define keep_fetched(size, address, step)                                     \
+{                                                                             \
+  if((u32)((address) + size / 8 - 1 - pc - (step)) < 2 * (step) + size / 8 - 1 \
+     && (pc & 0x7FFF) + 3 * (step) <= 0x8000)                                 \
+  {                                                                           \
+    const u8 *next = pc_address_block + (pc & 0x7FFF) + (step);               \
+    if(fetched_left)                                                          \
+      fetched[0] = fetched[1];                                                \
+    else                                                                      \
+      memcpy(&fetched[0], next, step);                                        \
+    memcpy(&fetched[1], next + (step), step);                                 \
+    fetched_left = 2;                                                         \
+    fetched_step = step;                                                      \
+    fetched_pc = pc + (step);                                                 \
+    pc_block = pc_base = ~pc;                                                 \
+  }                                                                           \
+}                                                                             \
+
+#define take_fetched()                                                        \
+{                                                                             \
+  if(pc == fetched_pc)                                                        \
+  {                                                                           \
+    pc_code = (uintptr_t)&fetched[2 - fetched_left] - pc;                     \
+    pc_block = pc_base = ~pc;                                                 \
+    fetched_pc += fetched_step;                                               \
+    fetched_left--;                                                           \
+  }                                                                           \
+  else                                                                        \
+    fetched_left = 0;                                                         \
+}                                                                             \
+
 /* The time to fetch the instruction at the PC, which is now the next one. After
  * a branch it is a non sequential and a sequential fetch. If it is in the same
  * block, and there is time left, it is executed next. */
@@ -600,7 +641,10 @@ static const u8 gba_header_logo[156] = {
   if(pc_moved())                                                              \
   {                                                                           \
     if(branch)                                                                \
+    {                                                                         \
       cycles_remaining -= ws_cyc_nseq[(pc >> 24) & 0xF][wide];                \
+      fetched_left = 0;                                                       \
+    }                                                                         \
     cycles_remaining -= ws_cyc_seq[(pc >> 24) & 0xF][wide];                   \
     if(pc == idle_loop && cycles_remaining > 0)                               \
       cycles_remaining = 0;                                                   \
@@ -995,6 +1039,8 @@ static INLINE bool io_read_requires_handler(u32 address)
   {                                                                           \
     cycles_remaining -= ws_cyc_nseq[_address >> 24][(size - 8) / 16];         \
     STATS_MEMORY_ACCESS(write, type, _address >> 24);                         \
+    if((_address >> 24) == 0x06)                                              \
+      keep_fetched(size, _address, step)                                      \
     address##size(ram_pointer(_address), 0) = eswap##size((type)(value));     \
     cpu_alert = CPU_ALERT_NONE;                                               \
   }                                                                           \
@@ -2593,6 +2639,8 @@ static u32 execute_arm_internal(u32 cycles, const bool uncached_only)
   const u8 *pc_address_block;
   uintptr_t pc_code = 0;   /* The memory, less the address of the block */
   const u8 *fetch_seq = ws_cyc_seq[0], *fetch_nseq = ws_cyc_nseq[0];
+  /* What the CPU fetched before a store changed it, see keep_fetched */
+  u32 fetched[2], fetched_pc = 0, fetched_step = 0, fetched_left = 0;
   u32 update_ret, cpu_alert;
 
   /* The instruction, its operands and temporary values */
@@ -4047,7 +4095,7 @@ arm_next:
 arm_cycles:
        fetch_cycles(arm, 1, false);
 
-    } while(cycles_remaining > 0);
+    } while(cycles_remaining > 0 || fetched_left);
     goto out_of_cycles;
 
 thumb_loop:
@@ -4495,7 +4543,7 @@ thumb_next:
 thumb_cycles:
        fetch_cycles(thumb, 0, false);
 
-    } while(cycles_remaining > 0);
+    } while(cycles_remaining > 0 || fetched_left);
 
 out_of_cycles:
     reg[REG_PC] = pc;
