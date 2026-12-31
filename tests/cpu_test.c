@@ -702,6 +702,31 @@ static const u32 code_writes_itself[] = {
    0x1afffff9, 0xe5884000, 0xe5888004, 0xeafffffe, 0x00249f00, 0xe2844000,
 };
 
+/* Code in VRAM that stores to the instructions after the store. The next two have
+ * been fetched by then, so the old ones run, but after a branch the new ones do.
+ *
+ *   (copies this to 0x06000000 and jumps to it, with r8 = 0x02000000)
+ *   mov r4, #0;  mov r6, #2;  ldr r1, =(add r4, r4, #16)
+ * 1: str r1, 2f;  add r4, r4, #1
+ * 2: add r4, r4, #2                              (the old one, the first time)
+ *   str r1, 3f;  add r4, r4, #1;  add r4, r4, #1
+ * 3: add r4, r4, #4                              (always the new one)
+ *   subs r6, r6, #1;  bne 1b
+ *   str r1, 4f;  b 4f
+ * 4: add r4, r4, #8                              (the new one)
+ *   str r4, [r8]
+ *   (the same in Thumb state, to [r8, #4])
+ * 5: b 5b */
+static const u32 code_fetched[] = {
+   0xe3a08402, 0xe28f001c, 0xe3a01406, 0xe3a0201f, 0xe4903004, 0xe4813004,
+   0xe2522001, 0x1afffffb, 0xe3a00406, 0xe12fff10, 0xe3a04000, 0xe3a06002,
+   0xe59f1038, 0xe58f1000, 0xe2844001, 0xe2844002, 0xe58f1004, 0xe2844001,
+   0xe2844001, 0xe2844004, 0xe2566001, 0x1afffff6, 0xe58f1000, 0xeaffffff,
+   0xe2844008, 0xe5884000, 0xe28f0005, 0xe12fff10, 0xe2844010, 0x26022400,
+   0xa2024909, 0xa506a303, 0x34018011, 0x80193402, 0x34013401, 0x3e013404,
+   0x46c0d1f6, 0xe7ff8029, 0x46403408, 0xe7fe6044, 0x46c03410,
+};
+
 /* Block transfers over the end of VRAM, which goes on at 0x06010000 then, and of the
  * 64KB of this ROM. The words are the sums of what was loaded, each rotated.
  *
@@ -825,6 +850,7 @@ static const struct cpu_case cases[] = {
    CASE("long conditional code",     code_run_long, 4, 0, 1, 0),
    CASE("indirect branches only",     code_run_indirect, 4, 0, 1, 0),
    CASE("code that writes itself",    code_writes_itself, 120, 0, 0x802c80, 0x02000000),
+   CASE("stores to fetched code",     code_fetched,       4, 0, 72, 72),
    CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
    CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
    CASE("flags over a branch and an interrupt, ARM",
